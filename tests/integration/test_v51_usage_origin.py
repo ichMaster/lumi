@@ -9,27 +9,29 @@ from datetime import UTC, datetime
 import pytest
 from fastapi.testclient import TestClient
 
-from core import cache_log
+from core import cache_log, ledgers
 from core.agent import Core
 from core.config import load_config
 from core.llm import MockLLMClient
 from server.app import create_app
 from server.brain import BrainHost
+from server.voice import VoiceSetup
 from state.local_store import JsonRepository
 from tui.remote import CLI_PREFIX, TUI_PREFIX, RemoteCore
+from voice.tts import MockTTS
 
 TOKEN = "origin-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 THOUGHT = "море шумить у тиші"
 
 
-def _world(tmp_path, schedule: str = "", **cfg_kw):
+def _world(tmp_path, schedule: str = "", *, voice: VoiceSetup | None = None, **cfg_kw):
     clock = lambda: datetime(2026, 11, 21, 12, 0, tzinfo=UTC)  # noqa: E731
     llm = MockLLMClient(f"{THOUGHT}\nЕМОЦІЯ: tender",
                         states={"reply": "Я тут", "emotion": "tender", "intensity": 0.6})
     core = Core(llm=llm, repository=JsonRepository(tmp_path / "s.json"), canon="Ти — Лілі.", model="m",
                 clock=clock, mood_enabled=False, cache_monitor=True, cache_log_path=tmp_path / "cache-log.jsonl")
-    app = create_app(core, token=TOKEN, env="dev", version="5.1.0")
+    app = create_app(core, token=TOKEN, env="dev", version="5.1.0", voice=voice)
     (tmp_path / "schedule.toml").write_text(schedule, encoding="utf-8")
     settings = {
         "scheduler": bool(schedule), "schedule_path": tmp_path / "schedule.toml",
@@ -109,3 +111,31 @@ def test_the_clients_name_themselves_with_their_prefix():
     cli = RemoteCore("http://127.0.0.1:1", "t", client=object(), client_prefix=CLI_PREFIX)
     assert tui.client_id.startswith("tui-") and cli.client_id.startswith("cli-")
     assert len(tui.client_id) == len("tui-") + 12
+
+
+# --- her voice: the line is queued under the turn's origin (code review #1) ----------------------------------------
+
+def _voice(tmp_path) -> VoiceSetup:
+    return VoiceSetup(tts=MockTTS(), root=tmp_path / "voice", switch_path=tmp_path / "voice.json", first=True,
+                      ledger=tmp_path / ledgers.MEDIA_LEDGER)
+
+
+def _tts(tmp_path) -> list:
+    return [(r["origin"], r["channel"]) for r in ledgers.read_records(tmp_path / ledgers.MEDIA_LEDGER)
+            if r["service"] == "tts"]
+
+
+@pytest.mark.parametrize(("client_id", "channel"), [("desktop-1a2b3c4d", "window"), (CLI_PREFIX + "abc", "cli")])
+def test_her_voiced_reply_to_a_client_turn_records_the_turn_and_its_channel(tmp_path, client_id, channel):
+    _, app, _, _ = _world(tmp_path, voice=_voice(tmp_path))
+    res = TestClient(app).post("/v1/turn", json={"text": "привіт"}, headers={**AUTH, "X-Lumi-Client": client_id})
+    assert res.status_code == 200 and res.json()["voice"]
+    assert app.state.service.voicer.drain(5)
+    assert _tts(tmp_path) == [("turn", channel)]
+
+
+def test_her_voiced_reply_to_a_telegram_line_records_the_turn_through_telegram(tmp_path):
+    _, app, host, _ = _world(tmp_path, voice=_voice(tmp_path))
+    host._inbox_turn({"id": 1, "text": "привіт з телеграму"})
+    assert app.state.service.voicer.drain(5)
+    assert _tts(tmp_path) == [("turn", "telegram")]

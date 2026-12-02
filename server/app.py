@@ -595,17 +595,18 @@ class _Service:
                 }
             if self.outbox is not None and self.outbox.mirror_user:
                 self.mirror(mirror_user, req.text)  # your line → Telegram first, as in-process keyboard turns
-            # v5.1 (LUMI-340): the owner's turn, through the channel the client id names (desktop- → window, …)
+            # v5.1 (LUMI-340): the owner's turn, through the channel the client id names (desktop- → window, …) —
+            # her line too: the voicer captures the origin when the line is queued (code review #1)
             with usage_origin.usage_origin(usage_origin.ORIGIN_TURN, usage_origin.channel_of(origin)):
                 result = self.core.reply(req.text, self.session, images=req.images, **hooks)
-            voice_id = self.voicer.new_id()  # v4.6: taken now — the message names it, the voice push follows
-            self.bus.publish("turn", {"emotion": result.emotion.value, "intensity": result.intensity,
-                                      "theme": self.core.theme, "origin": origin})
-            self.publish_message("user", req.text, "client", origin=origin,
-                                 pictures=req.sandbox_images)  # v4.5: the pictures you showed her
-            self.publish_message("lili", result.reply, "client", state=result, origin=origin,
-                                 pictures=turn_pictures(self.core), voice=voice_id)
-            self.her_line(result, getattr(self.core, "last_speech", None), voice_id)
+                voice_id = self.voicer.new_id()  # v4.6: taken now — the message names it, the voice push follows
+                self.bus.publish("turn", {"emotion": result.emotion.value, "intensity": result.intensity,
+                                          "theme": self.core.theme, "origin": origin})
+                self.publish_message("user", req.text, "client", origin=origin,
+                                     pictures=req.sandbox_images)  # v4.5: the pictures you showed her
+                self.publish_message("lili", result.reply, "client", state=result, origin=origin,
+                                     pictures=turn_pictures(self.core), voice=voice_id)
+                self.her_line(result, getattr(self.core, "last_speech", None), voice_id)
             record.result = self.turn_payload(result, origin, received=record.received, voice=voice_id)
         except LLMError as exc:  # the model failed — a readable error, the session stays usable
             log.warning("turn failed: %s", exc)

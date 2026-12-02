@@ -149,15 +149,16 @@ class BrainHost:
             try:
                 service.last_input = self._clock()  # a Telegram / dictated line is real input
                 service.publish_message("user", record["text"], source)
-                # v5.1 (LUMI-340): the owner's turn through Telegram (a voice note too)
+                # v5.1 (LUMI-340): the owner's turn through Telegram (a voice note too) — her line too: the voicer
+                # captures the origin when the line is queued (code review #1)
                 with usage_origin.usage_origin(usage_origin.ORIGIN_TURN, usage_origin.CHANNEL_TELEGRAM):
                     state = self._core.reply(record["text"], service.session)
-                voice_id = service.voicer.new_id()  # v4.6: the message names it, the voice push follows
-                service.bus.publish("turn", {"emotion": state.emotion.value, "intensity": state.intensity,
-                                             "theme": self._core.theme, "origin": None})
-                service.publish_message("lili", state.reply, source, state=state,
-                                        pictures=turn_pictures(self._core), voice=voice_id)  # v4.2
-                service.her_line(state, getattr(self._core, "last_speech", None), voice_id)
+                    voice_id = service.voicer.new_id()  # v4.6: the message names it, the voice push follows
+                    service.bus.publish("turn", {"emotion": state.emotion.value, "intensity": state.intensity,
+                                                 "theme": self._core.theme, "origin": None})
+                    service.publish_message("lili", state.reply, source, state=state,
+                                            pictures=turn_pictures(self._core), voice=voice_id)  # v4.2
+                    service.her_line(state, getattr(self._core, "last_speech", None), voice_id)
             except Exception:  # noqa: BLE001 — one bad line never stops the bus
                 log.exception("inbox turn failed")
             finally:
