@@ -12,7 +12,16 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**4.8.1 — Her voice plays to the end** (version 4 complete; version 3 complete, last 3.4.1).
+**5.1.0 — Usage analytics** (version 5; version 4 complete, last 4.8.1).
+- The **admin panel** (`lumi-admin`, LAN only) has a new shell from the v5 design: two areas, the server and the agent,
+  both themes, an instance switcher with prod in red, and every view the panel had before.
+- **Usage:** what she costs by day and month, with the forecast to the month's end, split by provider, model, kind,
+  origin (your turn, a scheduled row, the room, housekeeping) and channel (the window, Telegram, the terminal client,
+  the CLI); her voice, the dictation, her pictures and the web lookup are counted beside the model calls; CSV export.
+- **Tools:** each of her tools with its calls, failures, durations and last error.
+- The history outlives the instance's ledgers: the panel keeps a daily rollup for 400 days.
+
+**4.8.1 — Her voice plays to the end** (version 4).
 A fix on 4.8.0: WebKit sometimes paused her voice in `Lili.app` by itself, mostly when the window was in the
 background, and the play button showed ▶ with the time where it stopped. The window now plays on after a pause
 the owner did not ask for, and macOS App Nap is off while the window is open. ❚❚, Esc and the Mac's media keys
