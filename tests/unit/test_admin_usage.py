@@ -90,6 +90,27 @@ def test_a_day_is_closed_once_and_a_rerun_changes_nothing(world):
     assert days == {"2026-11-07", "2026-11-08"}  # Nov 9 had no model or media record → nothing (a gap)
 
 
+def test_a_day_closed_again_after_a_stop_before_its_state_is_held_once(world):
+    rollups, inst = world  # code review #3: the panel stopped after a close's rows, before its state.json
+    rollups.run()
+    usage_file = rollups.usage_path("prod").read_text()
+    tools_file = rollups.tools_path("prod").read_text()
+    (rollups.home / us.USAGE_DIR / us.STATE_FILE).unlink()
+    assert rollups.run() == {"prod": 3}  # the same days closed again
+    assert rollups.usage_path("prod").read_text() == usage_file
+    assert rollups.tools_path("prod").read_text() == tools_file
+
+
+def test_a_request_between_a_close_and_its_state_counts_each_day_once(world):
+    rollups, inst = world  # code review #3: the rows are written, state.json not yet
+    rollups.run()
+    usage, tools = us.usage_view(rollups, [inst], range_name="7d"), us.tools_view(rollups, [inst], range_name="7d")
+    (rollups.home / us.USAGE_DIR / us.STATE_FILE).write_text(json.dumps({"prod": "2026-11-06"}), encoding="utf-8")
+    mid = us.usage_view(rollups, [inst], range_name="7d")
+    assert (mid["total"], mid["calls"], mid["turns"]) == (usage["total"], usage["calls"], usage["turns"])
+    assert us.tools_view(rollups, [inst], range_name="7d")["tools"] == tools["tools"]
+
+
 def test_a_closed_day_outlives_the_instance_trim(world):
     rollups, inst = world
     rollups.run()

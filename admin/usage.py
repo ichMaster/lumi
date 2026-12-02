@@ -343,9 +343,12 @@ class Rollups:
 
     @staticmethod
     def _append(path: Path, rows: list[dict], floor: str) -> None:
-        """Add a closed day's rows and drop the rows older than ``floor``; rewritten atomically, only on a change."""
+        """Add the closed days' rows — **replacing** any rows those days already have, so a day closed again (the panel
+        stopped between these rows and ``state.json``) is still there once — and drop the rows older than ``floor``;
+        rewritten atomically, only on a change."""
         old = _read_jsonl(path)
-        kept = [r for r in old if str(r.get("day", "")) >= floor]
+        days = {str(r.get("day", "")) for r in rows}
+        kept = [r for r in old if str(r.get("day", "")) >= floor and str(r.get("day", "")) not in days]
         if len(kept) != len(old) or rows:
             _write_atomic(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept + rows))
 
@@ -361,12 +364,16 @@ class Rollups:
         live_from = max(since, (date.fromisoformat(last) + timedelta(days=1)).isoformat() if last else since)
         if live_from <= until:
             ttl = self.ttl_of(inst)
+            # a day the rollup already holds is never counted live too (a request between a close's rows and its
+            # state.json — code review #3)
+            held_usage = {str(r.get("day", "")) for r in usage}
+            held_tools = {str(r.get("day", "")) for r in tools}
             calls = _by_day(r for r in read_since(inst.data / CACHE_LOG, live_from, tz) if r["_day"] <= until)
             media = _by_day(r for r in read_since(inst.data / MEDIA_LEDGER, live_from, tz) if r["_day"] <= until)
             trecs = _by_day(r for r in read_since(inst.data / TOOLS_LEDGER, live_from, tz) if r["_day"] <= until)
-            for d in sorted(set(calls) | set(media)):
+            for d in sorted((set(calls) | set(media)) - held_usage):
                 usage += usage_rows(d, calls.get(d, []), media.get(d, []), ttl)
-            for d in sorted(trecs):
+            for d in sorted(set(trecs) - held_tools):
                 tools += tool_rows(d, trecs[d])
         tag = {"instance": inst.name}
         return [r | tag for r in usage], [r | tag for r in tools]
