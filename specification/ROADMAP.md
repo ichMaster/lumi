@@ -2224,7 +2224,7 @@ a manual DoD check.
 
 ### v5.2 — The health monitor: history, incidents, the containers
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-346…351).
 
 **Goal:** the owner sees how healthy each instance has been, not only now — uptime, incidents, trends — and how the
 containers live.
