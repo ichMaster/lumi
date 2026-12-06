@@ -176,7 +176,10 @@ def test_the_box(tmp_path):
     assert b["uptime_s"] == 12345 and b["load"] == [0.5, 0.4, 0.3]
     assert b["memory"] == {"total": 16000000 * 1024, "available": 8000000 * 1024}
     assert str(tmp_path) in b["disks"] and b["disks"][str(tmp_path)]["free"] > 0
-    assert rd.box([], proc=tmp_path / "none") == {"uptime_s": None, "load": None, "memory": None, "disks": {}}
+    empty = rd.box([], proc=tmp_path / "none")
+    assert {k: empty[k] for k in ("uptime_s", "load", "memory", "disks")} == {"uptime_s": None, "load": None,
+                                                                             "memory": None, "disks": {}}
+    assert empty["kernel"] and empty["cores"]  # v5.2: no /proc → os.uname() and os.cpu_count()
 
 
 

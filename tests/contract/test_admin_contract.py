@@ -7,7 +7,10 @@
    planted into a log line, the admin token, and a value the panel itself sets) appear in no response body and not in
    ``audit.jsonl``;
 4. an invalid value, a stale preview and an unconfirmed prod write never reach a file;
-5. (v5.2) an incident's first red detail is redacted: a secret in a red check's detail never reaches the incidents.
+5. (v5.2) an incident's first red detail is redacted: a secret in a red check's detail never reaches the incidents;
+6. (v5.2) the monitoring is read-only: the Docker seam issues **only GET** over a whole health run and sample;
+7. (v5.2) no ``Env``, no ``Mounts``, no binds, no foreign label and no health-probe output of a container's inspect
+   reaches ``/api/containers*``, ``/api/box``, ``/api/overview`` or the panel's container files.
 """
 
 from __future__ import annotations
@@ -53,6 +56,9 @@ CALLS = [
     # v5.2 (LUMI-346) — the health history and the incidents
     ("GET", "/api/health?range=7d", None), ("GET", "/api/health?range=30d", None), ("GET", "/api/incidents", None),
     ("GET", "/api/incidents?instance=dev&range=90d", None), ("GET", "/api/incidents/dev-20990101-000000", None),
+    # v5.2 (LUMI-347) — the containers and the box
+    ("GET", "/api/containers", None), ("GET", "/api/containers/dev/server?range=7d", None),
+    ("GET", "/api/containers/box/admin", None), ("GET", "/api/box", None), ("GET", "/api/box?range=7d", None),
 ]
 
 
@@ -60,6 +66,7 @@ CALLS = [
 def world(tmp_path):
     app, cfg, runner, servers, health = build_world(tmp_path)
     health.run_once()
+    app.state.samples.run()
     return TestClient(app), app, cfg, tmp_path
 
 
@@ -94,7 +101,8 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/tools": "/api/agents/lili/tools",
                  "/api/agents/{agent}/{instance}/usage": "/api/agents/lili/prod/usage",
                  "/api/agents/{agent}/{instance}/tools": "/api/agents/lili/dev/tools",
-                 "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000"}
+                 "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000",
+                 "/api/containers/{group}/{service}": "/api/containers/dev/server"}
     assert {templates.get(r, r) for r in api_routes} <= called  # a new route must join CALLS (and this contract)
     for method, path, body in CALLS:
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic x"},
@@ -165,3 +173,56 @@ def test_5_v5_2_a_secret_in_a_red_detail_never_reaches_an_incident(world, monkey
         r = client.get(f"/api/incidents/{incident_id}", headers=AUTH)
         assert r.status_code == 200 and secret not in r.text and "•••" in r.text
     assert secret not in (cfg.home / "incidents-open.json").read_text(encoding="utf-8")
+
+
+def _docker_world(tmp_path):
+    """The world with the real runner over an in-memory Docker API (the seven containers, inspects with secrets)."""
+    from admin import containers as ct
+    from admin import health as hl
+    from admin import samples as sm
+    from admin.app import create_app
+    from tests._admin_world import NOW, FakeDocker, redact_all, seven_containers
+
+    _app, cfg, _runner, servers, _health = build_world(tmp_path)
+    docker = FakeDocker()
+    seven_containers(docker)
+    docker.inspects["lumi-dev-server"]["State"]["Health"] = {"Status": "healthy", "Log": [{"Output": "PROBE-SECRET"}]}
+    runner = ct.DockerRunner({i.name: i.project for i in cfg.instances}, docker)
+    samples = sm.Samples(cfg.home, runner, cfg.instances, clock=lambda: NOW, proc=tmp_path / "no-proc")
+    health = hl.HealthRunner(list(cfg.instances), cfg.home / "health.jsonl", http=servers,
+                             services=lambda inst: runner.list(inst.name), clock=lambda: NOW,
+                             redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for,
+                             on_run=lambda _latest: samples.run())
+    app = create_app(cfg, runner, health, http=servers, clock=lambda: NOW, background=False, samples=samples)
+    return TestClient(app), docker, health, cfg
+
+
+def test_6_v5_2_the_monitoring_sends_docker_only_get_requests(tmp_path):
+    client, docker, health, _cfg = _docker_world(tmp_path)
+    health.run_once()  # the checks, then the sample (on_run)
+    docker.inspects["lumi-dev-server"]["State"].update(Status="exited", ExitCode=137, OOMKilled=True,
+                                                         FinishedAt="2026-11-10T12:59:00Z")
+    health.run_once()
+    for path in ("/api/containers", "/api/containers/dev/server", "/api/box", "/api/overview", "/api/health"):
+        assert client.get(path, headers=AUTH).status_code == 200, path
+    assert docker.calls and {method for method, _ in docker.calls} == {"GET"}
+    assert any("/stats?" in path for _, path in docker.calls)
+
+
+def test_7_v5_2_no_env_mounts_or_foreign_label_of_an_inspect_reaches_a_response(tmp_path):
+    from tests._admin_world import BIND_SECRET, ENV_SECRET, LABEL_SECRET, MOUNT_SECRET
+
+    client, _docker, health, cfg = _docker_world(tmp_path)
+    health.run_once()
+    health.run_once()
+    never = [ENV_SECRET, "ENV-SECRET-0099", LABEL_SECRET, MOUNT_SECRET, "MOUNT-SECRET", BIND_SECRET, "BIND-SECRET",
+             "PROBE-SECRET", '"Env"', '"Mounts"', '"Binds"', "com.example.note"]
+    for path in ("/api/containers", "/api/containers/dev/server", "/api/containers/dev/server?range=7d",
+                 "/api/containers/box/admin", "/api/box", "/api/box?range=7d", "/api/overview", "/api/services",
+                 "/api/incidents"):
+        r = client.get(path, headers=AUTH)
+        assert r.status_code == 200 and [s for s in never if s in r.text] == [], path
+    for f in cfg.home.rglob("*"):
+        if f.is_file():
+            text = f.read_text(encoding="utf-8", errors="replace")
+            assert [s for s in never if s in text] == [], f

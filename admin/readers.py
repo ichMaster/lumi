@@ -429,7 +429,11 @@ def _read(path: Path) -> str | None:
 
 def box(paths: Iterable[Path], *, proc: Path = Path("/proc")) -> dict[str, Any]:
     """The box: uptime, load, memory (``/proc`` — the host's, also inside a container) and disk free under each
-    given path. A missing source → ``None``."""
+    given path; v5.2 the kernel and the cores (the host's too: a container shares its kernel and sees its CPUs —
+    ``/proc`` first, else ``os.uname()`` / ``os.cpu_count()``). A missing source → ``None``."""
+    kernel = (_read(proc / "sys" / "kernel" / "osrelease") or "").strip() or os.uname().release
+    cpuinfo = _read(proc / "cpuinfo")
+    cores = sum(1 for line in cpuinfo.splitlines() if line.split(":")[0].strip() == "processor") if cpuinfo else 0
     uptime = _read(proc / "uptime")
     load = _read(proc / "loadavg")
     mem: dict[str, int] = {}
@@ -449,4 +453,6 @@ def box(paths: Iterable[Path], *, proc: Path = Path("/proc")) -> dict[str, Any]:
         "load": [float(x) for x in load.split()[:3]] if load else None,
         "memory": {"total": mem.get("MemTotal"), "available": mem.get("MemAvailable")} if mem else None,
         "disks": disks,
+        "kernel": kernel or None,
+        "cores": cores or os.cpu_count(),
     }

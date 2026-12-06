@@ -6,6 +6,12 @@ One real implementation, :class:`DockerRunner`: the Docker Engine API over ``/va
 services and the three actions exist. :func:`check_action` is the pure rule every action passes first — an action
 on **prod** needs the typed confirmation ``prod``. Docker unreachable → ``unknown``, never an exception to the
 caller of :meth:`DockerRunner.list`.
+
+v5.2 (LUMI-347): :meth:`DockerRunner.sample` reads each container of a group — an instance's three services, or the
+``box`` group (the panel's own container, compose project ``lumi-admin``) — with **GET requests only**: its inspect and
+one stats sample (``stats?stream=false&one-shot=true``). :func:`reduce_inspect` and :func:`reduce_stats` build the
+kept fields one by one, so a container's ``Env``, its ``Mounts``, its binds and any other label never leave this
+module. The panel's own container is sampled, never acted on.
 """
 
 from __future__ import annotations
@@ -24,6 +30,10 @@ PROD_CONFIRM = "prod"
 STOP_GRACE_S = 300  # the compose stop_grace_period: SIGTERM → her session close (summary + facts) → exit
 CLEAN_EXITS = {0, 137, 143}  # a clean exit, SIGKILL after the grace, SIGTERM — all a stop, not a crash
 LOG_TAIL_MAX = 2000
+PANEL_PROJECT = "lumi-admin"  # deploy/admin/compose.yaml `name:` — the panel's own compose project
+PANEL_SERVICE = "admin"
+PANEL_GROUP = "box"  # the Containers view's group for the panel itself
+STATS_TIMEOUT_S = 5.0
 
 
 class Refused(Exception):
@@ -47,6 +57,8 @@ class ContainerRunner(Protocol):
     def list(self, instance: str) -> dict[str, dict]: ...
     def act(self, instance: str, service: str, action: str, confirm: str | None = None) -> dict: ...
     def logs(self, instance: str, service: str, tail: int = 200) -> list[str]: ...
+    def groups(self) -> list[str]: ...  # v5.2: the instances, then the box (the panel itself)
+    def sample(self, group: str) -> dict[str, dict]: ...  # v5.2: GET only — the reduced inspect + one stats sample
 
 
 # --- the Docker Engine API over a unix socket -------------------------------------------------------------------
@@ -125,16 +137,87 @@ def _uptime(started_at: str | None, now: datetime) -> int | None:
     return max(0, int((now - start).total_seconds()))
 
 
+# --- v5.2: what a sample keeps (pure; built field by field — never Env, Mounts, binds or other labels) ------------
+
+
+def docker_time(ts: Any) -> str | None:
+    """A Docker timestamp (``2026-11-19T21:52:08.123456789Z``) → ISO seconds in UTC; the zero time → ``None``."""
+    if not isinstance(ts, str) or not ts or ts.startswith("0001"):
+        return None
+    try:
+        return datetime.fromisoformat(ts[:19] + "+00:00").isoformat(timespec="seconds")
+    except ValueError:
+        return None
+
+
+def _ports(ins: dict) -> list[str]:
+    bound = ((ins.get("NetworkSettings") or {}).get("Ports") or {})
+    out = []
+    for port, binds in sorted(bound.items()):
+        for b in binds or []:
+            if isinstance(b, dict):
+                out.append(f"{b.get('HostIp') or '*'}:{b.get('HostPort')} → {port}")
+    return out
+
+
+def reduce_inspect(ins: dict) -> dict[str, Any]:
+    """The fields of an inspect the panel keeps (see the module doc)."""
+    st = ins.get("State") or {}
+    labels = (ins.get("Config") or {}).get("Labels") or {}
+    health = st.get("Health") if isinstance(st.get("Health"), dict) else {}
+    policy = ((ins.get("HostConfig") or {}).get("RestartPolicy") or {}).get("Name")
+    return {"state": _state(ins), "health": health.get("Status") or None,
+            "started_at": docker_time(st.get("StartedAt")), "finished_at": docker_time(st.get("FinishedAt")),
+            "restart_count": ins.get("RestartCount"), "exit_code": st.get("ExitCode"),
+            "oom_killed": bool(st.get("OOMKilled")), "image": labels.get("io.lumi.build"),
+            "created": docker_time(ins.get("Created")), "restart_policy": policy or None, "ports": _ports(ins),
+            "name": (ins.get("Name") or "").lstrip("/")}
+
+
+def _int(value: Any) -> int | None:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def reduce_stats(stats: dict) -> dict[str, Any]:
+    """The cumulative counters of one stats sample: the CPU (the container's and the system's, the online CPUs), the
+    memory used (the usage minus the page cache: ``inactive_file`` on cgroup v2, ``cache`` on v1) and its limit, the
+    network and block I/O bytes."""
+    cpu = stats.get("cpu_stats") or {}
+    usage = cpu.get("cpu_usage") or {}
+    online = _int(cpu.get("online_cpus")) or len(usage.get("percpu_usage") or []) or None
+    mem = stats.get("memory_stats") or {}
+    inner = mem.get("stats") or {}
+    cache = _int(inner.get("inactive_file")) if "inactive_file" in inner else _int(inner.get("cache"))
+    used = _int(mem.get("usage"))
+    rx = tx = 0
+    nets = stats.get("networks") or {}
+    for net in nets.values():
+        rx += _int((net or {}).get("rx_bytes")) or 0
+        tx += _int((net or {}).get("tx_bytes")) or 0
+    rd = wr = 0
+    for row in (stats.get("blkio_stats") or {}).get("io_service_bytes_recursive") or []:
+        op = str((row or {}).get("op", "")).lower()
+        if op == "read":
+            rd += _int(row.get("value")) or 0
+        elif op == "write":
+            wr += _int(row.get("value")) or 0
+    return {"cpu_total": _int(usage.get("total_usage")), "cpu_system": _int(cpu.get("system_cpu_usage")),
+            "cpu_online": online, "mem_used": None if used is None else max(0, used - (cache or 0)),
+            "mem_limit": _int(mem.get("limit")), "net_rx": rx if nets else None, "net_tx": tx if nets else None,
+            "blk_read": rd, "blk_write": wr}
+
+
 class DockerRunner:
     """The panel's runner: each instance's compose project → its three services, through :class:`DockerAPI`."""
 
-    def __init__(self, projects: dict[str, str], api: DockerAPI | None = None, *, clock=lambda: datetime.now(UTC)):
+    def __init__(self, projects: dict[str, str], api: DockerAPI | None = None, *, clock=lambda: datetime.now(UTC),
+                 panel_project: str = PANEL_PROJECT):
         self.projects = projects  # instance → compose project (lumi-prod / lumi-dev)
         self.api = api or DockerAPI()
         self.clock = clock
+        self.panel_project = panel_project
 
-    def _containers(self, instance: str) -> dict[str, dict]:
-        project = self.projects[instance]
+    def _found(self, project: str, services: tuple[str, ...]) -> dict[str, dict]:
         filters = urllib.parse.quote(json.dumps({"label": [f"com.docker.compose.project={project}"]}))
         out: dict[str, dict] = {}
         for c in self.api.json(f"/containers/json?all=1&filters={filters}"):
@@ -142,8 +225,52 @@ class DockerRunner:
             if labels.get("com.docker.compose.project") != project:
                 continue  # trust the labels we read, not only the filter
             service = labels.get("com.docker.compose.service")
-            if service in SERVICES:
+            if service in services:
                 out[service] = c
+        return out
+
+    def _containers(self, instance: str) -> dict[str, dict]:
+        return self._found(self.projects[instance], SERVICES)
+
+    def groups(self) -> list[str]:
+        return [*self.projects, PANEL_GROUP]
+
+    def _group(self, group: str) -> tuple[str, tuple[str, ...]] | None:
+        if group == PANEL_GROUP:
+            return self.panel_project, (PANEL_SERVICE,)
+        return (self.projects[group], SERVICES) if group in self.projects else None
+
+    def sample(self, group: str) -> dict[str, dict]:
+        """v5.2: per container of the group, the reduced inspect plus (while it runs) one stats sample — GET only.
+        Docker unreachable → every container ``unknown``; one failing → that one ``unknown``; never an exception."""
+        spec = self._group(group)
+        if spec is None:
+            return {}
+        project, services = spec
+        try:
+            found = self._found(project, services)
+        except (OSError, ValueError, http.client.HTTPException):
+            return {s: {"state": "unknown"} for s in services}
+        out: dict[str, dict] = {}
+        for service in services:
+            c = found.get(service)
+            if c is None:
+                out[service] = {"state": "missing"}
+                continue
+            try:
+                kept = reduce_inspect(self.api.json(f"/containers/{c['Id']}/json"))
+            except (OSError, ValueError, http.client.HTTPException):
+                out[service] = {"state": "unknown"}
+                continue
+            if kept["state"] == "running":
+                try:
+                    status, body = self.api.request("GET", f"/containers/{c['Id']}/stats?stream=false&one-shot=true",
+                                                    timeout=STATS_TIMEOUT_S)
+                    if status == 200:
+                        kept |= reduce_stats(json.loads(body))
+                except (OSError, ValueError, http.client.HTTPException):
+                    pass  # the state without figures for this minute
+            out[service] = kept
         return out
 
     def list(self, instance: str) -> dict[str, dict]:
@@ -201,13 +328,30 @@ class DockerRunner:
 
 
 class FakeRunner:
-    """An in-memory runner for tests and local runs: the three services per instance, start / stop / restart."""
+    """An in-memory runner for tests and local runs: the three services per instance, start / stop / restart; v5.2
+    the box group (the panel) and :meth:`sample` (the state, plus whatever a test puts in ``samples``)."""
 
     def __init__(self, instances: list[str]) -> None:
+        self.instances = list(instances)
         self.state = {(i, s): "running" for i in instances for s in SERVICES}
         self.restarts = {(i, s): 0 for i in instances for s in SERVICES}
         self.calls: list[tuple[str, str, str]] = []
         self.log_lines: dict[tuple[str, str], list[str]] = {}
+        self.samples: dict[tuple[str, str], dict] = {}  # (group, service) → fields merged into its sample
+
+    def groups(self) -> list[str]:
+        return [*self.instances, PANEL_GROUP]
+
+    def sample(self, group: str) -> dict[str, dict]:
+        services = (PANEL_SERVICE,) if group == PANEL_GROUP else SERVICES if group in self.instances else ()
+        out = {}
+        for s in services:
+            state = "running" if group == PANEL_GROUP else self.state[(group, s)]
+            out[s] = {"state": state, "health": None, "started_at": None, "finished_at": None,
+                      "restart_count": 0 if group == PANEL_GROUP else self.restarts[(group, s)], "exit_code": 0,
+                      "oom_killed": False, "image": "test", "created": None, "restart_policy": "unless-stopped",
+                      "ports": [], "name": f"lumi-{group}-{s}-1"} | self.samples.get((group, s), {})
+        return out
 
     def list(self, instance: str) -> dict[str, dict]:
         if not any(i == instance for i, _ in self.state):

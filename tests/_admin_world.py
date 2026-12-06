@@ -4,12 +4,14 @@ a fake HTTP client for their servers, the admin config. No network, no Docker, n
 from __future__ import annotations
 
 import json
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from admin import containers as ct
 from admin import health as hl
 from admin import readers as rd
+from admin import samples as sm
 from admin.app import create_app
 from admin.registry import AdminConfig
 
@@ -95,12 +97,100 @@ def build_world(tmp_path: Path):
     runner = ct.FakeRunner(["prod", "dev"])
     runner.log_lines[("dev", "server")] = ["serving on 0.0.0.0:8766", f"oops {SECRETS['dev']['server.token']}"]
     servers = FakeServers()
+    samples = sm.Samples(cfg.home, runner, instances, clock=lambda: NOW, proc=tmp_path / "no-proc")  # v5.2
     health = hl.HealthRunner(list(instances), cfg.home / "health.jsonl", http=servers,
                              services=lambda inst: runner.list(inst.name), clock=lambda: NOW,
-                             redact=lambda _name, text: redact_all(cfg, text))
-    app = create_app(cfg, runner, health, http=servers, clock=lambda: NOW, background=False)
+                             redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for)
+    app = create_app(cfg, runner, health, http=servers, clock=lambda: NOW, background=False, samples=samples)
     app.state.health = health
     return app, cfg, runner, servers, health
 
 
 AUTH = {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+
+
+# --- v5.2 (LUMI-347): a Docker Engine API in memory ----------------------------------------------------------------
+
+ENV_SECRET = "LUMI_SERVER_TOKEN=ENV-SECRET-0099"
+LABEL_SECRET = "LABEL-SECRET-0098"
+MOUNT_SECRET = "/home/ich/lumi/prod/MOUNT-SECRET-0097"
+BIND_SECRET = "/srv/BIND-SECRET-0096:/x"
+
+
+def docker_inspect(cid: str, project: str, service: str, *, status: str = "running", exit_code: int = 0,
+                   oom: bool = False, started: str = "2026-11-10T12:00:00.123456789Z",
+                   finished: str = "0001-01-01T00:00:00Z", restarts: int = 0, health: str | None = None) -> dict:
+    """A container's inspect as Docker gives it — with the fields the panel must never return (``Env``, ``Mounts``,
+    the binds, a foreign label)."""
+    state = {"Status": status, "ExitCode": exit_code, "OOMKilled": oom, "StartedAt": started, "FinishedAt": finished}
+    if health:
+        state["Health"] = {"Status": health, "Log": [{"Output": "probe output"}]}
+    return {"Id": cid, "Name": f"/{project}-{service}-1", "Created": "2026-11-01T10:00:00.5Z", "RestartCount": restarts,
+            "State": state,
+            "Config": {"Env": [ENV_SECRET], "Labels": {"com.docker.compose.project": project,
+                                                       "com.docker.compose.service": service,
+                                                       "io.lumi.build": "v5.1.0", "com.example.note": LABEL_SECRET}},
+            "Mounts": [{"Source": MOUNT_SECRET, "Destination": "/data"}],
+            "HostConfig": {"Binds": [BIND_SECRET], "RestartPolicy": {"Name": "unless-stopped"}},
+            "NetworkSettings": {"Ports": {"8765/tcp": [{"HostIp": "192.168.1.197", "HostPort": "8765"}]}}}
+
+
+def docker_stats(cpu: int, system: int, *, mem: int = 200_000_000, inactive: int = 50_000_000, rx: int = 1000,
+                 tx: int = 2000, rd: int = 300, wr: int = 400, limit: int = 1_000_000_000) -> dict:
+    """One stats sample (cgroup v2)."""
+    return {"cpu_stats": {"cpu_usage": {"total_usage": cpu}, "system_cpu_usage": system, "online_cpus": 4},
+            "memory_stats": {"usage": mem, "limit": limit, "stats": {"inactive_file": inactive}},
+            "networks": {"eth0": {"rx_bytes": rx, "tx_bytes": tx}},
+            "blkio_stats": {"io_service_bytes_recursive": [{"major": 8, "op": "read", "value": rd},
+                                                           {"major": 8, "op": "write", "value": wr}]}}
+
+
+class FakeDocker:
+    """The Docker Engine API in memory: the containers (by id → inspect) and their stats; every request's method and
+    path is recorded; ``down`` takes the daemon away."""
+
+    def __init__(self) -> None:
+        self.inspects: dict[str, dict] = {}
+        self.stats: dict[str, dict] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.down = False
+        self.broken: set[str] = set()  # ids whose inspect fails (a 500)
+
+    def add(self, cid: str, project: str, service: str, stats: dict | None = None, **kw) -> None:
+        self.inspects[cid] = docker_inspect(cid, project, service, **kw)
+        if stats is not None:
+            self.stats[cid] = stats
+
+    def request(self, method: str, path: str, *, timeout: float | None = None) -> tuple[int, bytes]:
+        self.calls.append((method, path))
+        if self.down:
+            raise OSError("no docker daemon")
+        url = urllib.parse.urlsplit(path)
+        parts = url.path.strip("/").split("/")
+        if method == "GET" and url.path == "/containers/json":
+            project = json.loads(urllib.parse.parse_qs(url.query)["filters"][0])["label"][0].split("=", 1)[1]
+            rows = [{"Id": cid, "Labels": ins["Config"]["Labels"]} for cid, ins in self.inspects.items()
+                    if ins["Config"]["Labels"]["com.docker.compose.project"] == project]
+            return 200, json.dumps(rows).encode()
+        if len(parts) == 3 and parts[1] in self.broken:
+            return 500, b"{}"
+        if method == "GET" and len(parts) == 3 and parts[0] == "containers" and parts[1] in self.inspects:
+            if parts[2] == "json":
+                return 200, json.dumps(self.inspects[parts[1]]).encode()
+            if parts[2] == "stats" and parts[1] in self.stats:
+                return 200, json.dumps(self.stats[parts[1]]).encode()
+        return 404, b"{}"
+
+    def json(self, path: str):
+        status, body = self.request("GET", path)
+        if status != 200:
+            raise OSError(f"docker GET {path} → {status}")
+        return json.loads(body)
+
+
+def seven_containers(docker: FakeDocker, cpu: int = 1_000_000_000, system: int = 100_000_000_000) -> None:
+    """The box's seven containers: prod's and dev's three services and the panel."""
+    for project in ("lumi-prod", "lumi-dev"):
+        for service in ct.SERVICES:
+            docker.add(f"{project}-{service}", project, service, stats=docker_stats(cpu, system))
+    docker.add("lumi-admin-admin", ct.PANEL_PROJECT, ct.PANEL_SERVICE, stats=docker_stats(cpu, system))

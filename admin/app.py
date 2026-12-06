@@ -34,6 +34,7 @@ from admin import guard as gd
 from admin import health as hl
 from admin import history as hs
 from admin import readers as rd
+from admin import samples as sm
 from admin import usage as us
 from admin.alerts import Alerts
 from admin.audit import AUDIT_FILE, Audit
@@ -74,9 +75,11 @@ def _str(payload: Any, key: str) -> str | None:
 def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRunner, *,
                http: hl.Http = hl.urllib_http, clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
                background: bool = True, proc: Path = Path("/proc"), audit: Audit | None = None,
-               alerts: Alerts | None = None, rollups: us.Rollups | None = None) -> FastAPI:
+               alerts: Alerts | None = None, rollups: us.Rollups | None = None,
+               samples: sm.Samples | None = None) -> FastAPI:
     audit = audit or Audit(cfg.home / AUDIT_FILE, clock=clock)
     rollups = rollups or us.Rollups(cfg.home, cfg.instances, clock=clock)  # v5.1: the usage + tool rollups
+    samples = samples or sm.Samples(cfg.home, runner, cfg.instances, clock=clock, proc=proc)  # v5.2: the containers
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
         task = asyncio.create_task(health.loop()) if background else None
@@ -87,6 +90,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                 task.cancel()
 
     app = FastAPI(title="Lumi admin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.samples = samples
 
     def require_token(authorization: str = Header(default="")) -> None:
         scheme, _, given = authorization.partition(" ")
@@ -160,8 +164,9 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                            for r in health.latest.get(inst.name, [])],
             })
         status = alerts_status()
+        running, total = samples.running()
         return {"now": now.isoformat(timespec="seconds"), "instances": out,
-                "box": rd.box([i.root for i in cfg.instances], proc=proc),
+                "box": rd.box([i.root for i in cfg.instances], proc=proc) | {"running": running, "total": total},
                 "alerts": {k: status.get(k) for k in ("on", "why", "instances", "failing")}}
 
     @app.get("/api/health", dependencies=guarded)
@@ -189,6 +194,29 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         if found is None:
             raise HTTPException(status_code=404, detail=f"unknown incident {incident_id!r}")
         return found
+
+    # --- v5.2: the containers and the box (LUMI-347) -------------------------------------------------------------
+
+    def sample_range_or_422(name: str) -> str:
+        if name not in sm.RANGES:
+            raise HTTPException(status_code=422, detail=f"range must be one of {', '.join(sm.RANGES)}")
+        return name
+
+    @app.get("/api/containers", dependencies=guarded)
+    def containers() -> dict:
+        return samples.containers_view(clock())
+
+    @app.get("/api/containers/{group}/{service}", dependencies=guarded)
+    def container(group: str, service: str, range: str = "24h") -> dict:  # noqa: A002 — the query's own name
+        sample_range_or_422(range)
+        found = samples.container_view(group, service, range, clock())
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"unknown container {group}/{service}")
+        return found
+
+    @app.get("/api/box", dependencies=guarded)
+    def box(range: str = "24h") -> dict:  # noqa: A002
+        return samples.box_view(sample_range_or_422(range), clock())
 
     @app.get("/api/services", dependencies=guarded)
     def services() -> dict:

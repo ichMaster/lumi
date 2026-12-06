@@ -410,3 +410,35 @@ def test_v5_2_a_stopped_dev_server_is_one_incident_and_each_health_range_answers
     assert client.get("/api/incidents?range=7d", headers=AUTH).status_code == 422
     assert client.get("/api/incidents?instance=staging", headers=AUTH).status_code == 404
     assert client.get("/api/incidents/dev-nope", headers=AUTH).status_code == 404
+
+
+def test_v5_2_the_containers_and_the_box_over_the_fake_runner_with_stats(world):
+    from tests._admin_world import docker_stats
+
+    client, runner, _servers, _health = world
+    samples = client.app.state.samples
+    for cpu, system in ((1_000_000_000, 100_000_000_000), (1_600_000_000, 112_000_000_000)):
+        runner.samples[("dev", "server")] = ct.reduce_stats(docker_stats(cpu, system))
+        samples.run()
+    data = client.get("/api/containers", headers=AUTH).json()
+    assert [g["group"] for g in data["groups"]] == ["prod", "dev", "box"] and (data["running"], data["total"]) == (7, 7)
+    dev = {c["service"]: c for c in data["groups"][1]["containers"]}
+    assert set(dev) == set(ct.SERVICES) and dev["server"]["cpu"] == 20.0 and dev["server"]["mem"] == 150_000_000
+    assert len(dev["server"]["spark"]["cpu"]) == 48 and dev["server"]["actions"] is True
+    one = client.get("/api/containers/dev/server?range=7d", headers=AUTH).json()
+    assert one["facts"]["restart_policy"] == "unless-stopped" and one["facts"]["oom_kills_30d"] == 0
+    assert len(one["series"]["points"]) == 168
+    assert set(one["series"]["points"][-1]) >= {"cpu", "mem", "limit", "rx", "tx", "rd", "wr"}
+    assert client.get("/api/containers/box/admin", headers=AUTH).json()["actions"] is False
+    for path in ("/api/containers/dev/nope", "/api/containers/staging/server", "/api/containers/box/server"):
+        assert client.get(path, headers=AUTH).status_code == 404, path
+    assert client.get("/api/containers/dev/server?range=30d", headers=AUTH).status_code == 422
+    box = client.get("/api/box?range=24h", headers=AUTH).json()
+    assert {"kernel", "cores", "running", "total", "load", "memory", "disks"} <= set(box["facts"])
+    assert box["facts"]["running"] == 7 and len(box["series"]["points"]) == 96
+    assert client.get("/api/box?range=1y", headers=AUTH).status_code == 422
+    overview = client.get("/api/overview", headers=AUTH).json()["box"]
+    assert overview["running"] == 7 and overview["total"] == 7 and overview["cores"] and "kernel" in overview
+    runner.act("dev", "telegram-inbound", "stop")
+    samples.run()
+    assert client.get("/api/overview", headers=AUTH).json()["box"]["running"] == 6
