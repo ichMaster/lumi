@@ -73,7 +73,8 @@ def _str(payload: Any, key: str) -> str | None:
 
 
 def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRunner, *,
-               http: hl.Http = hl.urllib_http, clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
+               http: hl.Http = hl.urllib_http, post: hl.Http = hl.urllib_post,
+               clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
                background: bool = True, proc: Path = Path("/proc"), audit: Audit | None = None,
                alerts: Alerts | None = None, rollups: us.Rollups | None = None,
                samples: sm.Samples | None = None) -> FastAPI:
@@ -292,6 +293,37 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         failed = {s: r for s, r in restarted.items() if r.startswith("failed")}
         record(action, inst.name, target, "done" + (f"; restart {failed}" if failed else ""), result["changes"])
         return result | {"restarted": restarted}
+
+    # --- v5.2: the model probe (LUMI-348) — the panel's one paid call, behind the button that names it --------------
+
+    def _text(value: Any) -> str | None:
+        return str(value)[:120] if isinstance(value, str) and value else None
+
+    @app.post("/api/health/{instance}/probe", dependencies=guarded)
+    def probe(instance: str) -> dict:
+        """One call to the instance's reply model through its server (``POST /v1/probe`` with its token, read here and
+        never returned): a ``probe`` row in ``health.jsonl``, one audit line, the result. No typed confirmation — the
+        button says it costs one call. A probe already running there → 409."""
+        inst = instance_or_404(instance)
+        token = rd.server_token(inst)
+        if not token:
+            raise HTTPException(status_code=409, detail=f"{inst.name} has no server.token to probe with")
+        status, body, _ms = post(f"{inst.url.rstrip('/')}/v1/probe", {"Authorization": f"Bearer {token}"})
+        if status == 409:
+            raise HTTPException(status_code=409, detail=f"a probe is already running on {inst.name}")
+        if status == 200 and isinstance(body, dict):
+            ms = body.get("ms")
+            result = {"ok": body.get("ok") is True, "model": _text(body.get("model")),
+                      "ms": int(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else None,
+                      "answer": redact_all(str(body.get("answer") or ""))[:80], "error": _text(body.get("error"))}
+        else:
+            result = {"ok": False, "model": None, "ms": None, "answer": "",
+                      "error": f"HTTP {status}" if status else "unreachable"}
+        stamp = clock().isoformat(timespec="seconds")
+        health.store.add({"ts": stamp, "instance": inst.name,
+                          "probe": {k: result[k] for k in ("ok", "model", "ms", "error")}})
+        record("probe", inst.name, "model", "done" if result["ok"] else "failed")
+        return result | {"ts": stamp}
 
     @app.get("/api/settings/{instance}", dependencies=guarded)
     def settings_view(instance: str) -> dict:

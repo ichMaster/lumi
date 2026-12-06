@@ -46,7 +46,7 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real Docker
 
     health = hl.HealthRunner(list(cfg.instances), cfg.home / "health.jsonl",
                              services=lambda inst: runner.list(inst.name), on_run=after_run, redact=redact,
-                             events=samples.events_for)
+                             events=samples.events_for, agent_lock=cfg.agent_lock)
     app = create_app(cfg, runner, health, alerts=alerts, rollups=rollups, samples=samples)
     import uvicorn
 

@@ -752,15 +752,46 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
             body["agora"] = AGORA_API  # v3.1: the agora space API version, only while the space is on
         return body
 
+    # v5.2 (LUMI-348): when the room last called this server (since it started) — for the admin panel's room check
+    room_calls: dict[str, str | None] = {"last_observe": None, "last_poll": None}
+
+    def _stamp() -> str:
+        return core.clock().isoformat(timespec="seconds")
+
+    def _with_room(state: dict[str, Any]) -> dict[str, Any]:
+        """v5.2: ``agora`` ``{last_observe, last_poll}`` on a server with the space on (absent otherwise — the state
+        byte-identical then); ``last_observe`` falls back to the newest stored room line."""
+        if space is None:
+            return state
+        last_line = getattr(space, "last_line_ts", None)
+        observed = room_calls["last_observe"] or (last_line() if callable(last_line) else None)
+        return {**state, "agora": {"last_observe": observed, "last_poll": room_calls["last_poll"]}}
+
     @app.get("/v1/state", dependencies=guarded)
     def state() -> dict[str, Any]:
         """The current state — fresh when idle; while a turn runs, the last consistent snapshot."""
         if not service.lock.acquire(blocking=False):
-            return service.last_state
+            return _with_room(service.last_state)
         try:
-            return service.publish_state()
+            return _with_room(service.publish_state())
         finally:
             service.lock.release()
+
+    # --- v5.2 LUMI-348: the admin panel's model probe — owner only, one at a time, never the turn lock ---------------
+    probe_lock = threading.Lock()
+
+    @app.post("/v1/probe", dependencies=guarded)
+    def probe() -> dict[str, Any]:
+        """One short call to her reply model (``Core.probe_model``): ``{ok, model, ms, answer, error}``. It answers
+        while a turn runs (the probe never takes the turn lock); a second probe meanwhile → ``409``; a failing model
+        → ``ok: false`` with the exception's type, never a 5xx."""
+        if not probe_lock.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="a probe is already running")
+        try:
+            with usage_origin.usage_origin(usage_origin.ORIGIN_PROBE):
+                return core.probe_model()
+        finally:
+            probe_lock.release()
 
     # --- v4.1 LUMI-302: her sandbox for the window's views — read-only, never the turn lock, never a model call ---
     def _files_root() -> Path:
@@ -1105,6 +1136,7 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
                 if when.tzinfo is None:  # Q9: with its offset — a naive ts would sort as UTC (code review #5)
                     raise HTTPException(status_code=422, detail="a line's ts carries its offset (Q9)")
             stored, known = space.observe([ObservedLine(ln.id, ln.speaker, ln.text, ln.ts) for ln in req.lines])
+            room_calls["last_observe"] = _stamp()  # v5.2: the room called (the panel's room check)
             return {"stored": stored, "known": known}
 
     if space is not None:
@@ -1124,6 +1156,7 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
             when Lumi's guards allow, runs in the background for a later poll). The room's own route."""
             if who != "room":
                 raise HTTPException(status_code=403, detail="the initiative is the room's own route")
+            room_calls["last_poll"] = _stamp()  # v5.2: the room called (the panel's room check)
             try:
                 offer = space.poll_initiative()
             except Exception:  # noqa: BLE001 — a poll is always answerable: nothing to say

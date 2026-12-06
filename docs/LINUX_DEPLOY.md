@@ -448,8 +448,21 @@ From the Mac: `http://192.168.1.197:8767`, and paste the token (`ssh slate-serve
 shows it to you). The page keeps it for the browser tab only (`sessionStorage`).
 
 **Update** to a new release: the same `up -d` with the new `LUMI_IMAGE_TAG` (re-stage `deploy/admin/` first if the
-release changed it — v2.11 did: the mounts and the agent lock). The deploy agent doesn't manage the panel.
+release changed it — v2.11 did: the mounts and the agent lock; v5.2 does: the deploy agent's whole folder
+`~/lumi/deploy` is mounted read-only at `/deploy` instead of its lock file alone, so re-stage, then `up -d` — compose
+recreates the container with the new mount). The deploy agent doesn't manage the panel.
 **Stop:** `docker compose -p lumi-admin down`.
+
+**The health checks (v5.2).** Thirteen per instance, each with its threshold beside it: the eight of v2.10 plus
+`deploy` (the agent's last tick — `state.json`'s age — its last deploy of the instance, and its lock: red when held
+past 30 minutes), `archive` (prod's newest `backups/data-*.tar.gz`: amber when none or past 30 days), `drift` (a
+release waiting for `confirm`, or dev's `main` failing CI), `room` (when the Agora room last called the server;
+never red) and `voice` (her voice or dictation on without its key — whether a key is there, never its value).
+`telegram` also reads the outbound's `send failed` lines: amber on one in the last hour, red only after 10 minutes
+of failures with records waiting. **Probe the model** on the Health view makes **one** real call to that instance's
+reply model through its server (`POST /v1/probe`, the owner's token) — the only paid call the panel can make; the
+answer, the time and the model are shown, one `probe` record lands in the instance's `cache-log.jsonl`, and the
+panel's audit names it.
 
 ### Changing settings from the panel (v2.11)
 
@@ -507,7 +520,7 @@ The Health tab says whether alerts are on, and why not.
 | the `server` check red for a healthy instance | the panel can't reach the instance's published port | `curl` the URL from `admin.yaml` on the box; the instance's `deploy/compose/<i>.env` |
 | the `state` check amber | no `server.token` in the instance's `secrets.yaml` | migrate the instance (§2b) |
 | a 401 in the page | the token was refused | sign out, paste the token again |
-| `docker compose up`: `bind source path does not exist: …/deploy/agent.lock` | no deploy agent on this box yet | install the agent first (§The deploy agent), or `touch ~/lumi/deploy/agent.lock` |
+| `docker compose up`: `bind source path does not exist: …/deploy` (v5.2; `…/deploy/agent.lock` before) | no deploy agent on this box yet | install the agent first (§The deploy agent), or `mkdir -p ~/lumi/deploy && touch ~/lumi/deploy/agent.lock` |
 | an apply: `a deploy step is running` | the deploy agent holds its lock (a deploy, its stable minute, a rollback) | wait a minute, apply again |
 | an apply: `Permission denied` | the instance folder isn't the box user's (uid 1000) | `sudo chown ich: ~/lumi/<i> ~/lumi/<i>/settings.yaml ~/lumi/<i>/secrets.yaml` |
 | the Health tab: `alerts are off — no alerts.chat_id …` / `… telegram_token …` | the alerts block or the admin bot token is missing | §Alerts through the admin bot |

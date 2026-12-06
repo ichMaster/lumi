@@ -100,7 +100,10 @@ def test_the_room_never_moves_his_totals_or_his_last_state(tmp_path):
     client.post("/v1/observe", json=ROOM_LINES, headers=ROOM_AUTH)
     client.post("/v1/turn", json=ROOM_TURN, headers=ROOM_AUTH)
     after = (core.last_emotion, core.last_stats, core.totals, client.get("/v1/state", headers=OWNER_AUTH).json())
+    # v5.2 (LUMI-348): the state's `agora` is the room's own field — when it last called — and moves with it
+    room_before, room_after = before[3].pop("agora"), after[3].pop("agora")
     assert after == before
+    assert room_before["last_observe"] is None and room_after["last_observe"] is not None
 
 
 def test_his_new_session_never_closes_the_rooms(tmp_path):

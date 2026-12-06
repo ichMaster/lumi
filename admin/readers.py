@@ -417,6 +417,78 @@ def data_size(inst: Instance, *, clock: Callable[[], float] = time.monotonic) ->
     return total
 
 
+# --- v5.2 (LUMI-348): the deploy agent, the archives, the outbound's failures, the voice keys ---------------------
+
+ARCHIVE_GLOB = "data-*.tar.gz"  # the deploy agent's (and prod_update.py's) data archive naming
+SEND_FAILED = "send failed"  # telegram/outbound.py's line when a send to Telegram failed (it retries the next pass)
+
+
+def deploy_state(lock: Path | str | None, *, now: datetime) -> dict[str, Any] | None:
+    """The deploy agent's ``state.json`` beside its lock (``~/lumi/deploy``, mounted read-only at ``/deploy``): its
+    content and its age (every tick saves it). ``None`` with no agent on this box (no lock configured, no file)."""
+    if lock is None:
+        return None
+    path = Path(lock).parent / "state.json"
+    try:
+        mtime = path.stat().st_mtime
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {"age_s": max(0, int(now.timestamp() - mtime)), "state": data}
+
+
+def newest_archive(inst: Instance, *, now: datetime) -> dict[str, Any] | None:
+    """The newest data archive of the instance (``<root>/backups/data-*.tar.gz``): its name, age and size; ``None``
+    when there is none."""
+    found = []
+    try:
+        for path in (inst.root / "backups").glob(ARCHIVE_GLOB):
+            st = path.stat()
+            found.append((st.st_mtime, path.name, st.st_size))
+    except OSError:
+        return None
+    if not found:
+        return None
+    mtime, name, size = max(found)
+    return {"name": name, "age_s": max(0, int(now.timestamp() - mtime)), "size": size}
+
+
+def outbound_failures(inst: Instance, *, now: datetime, hours: float = 1.0) -> list[dict[str, Any]]:
+    """The outbound daemon's failed sends to Telegram in the last ``hours`` (``telegram-outbound.log``), oldest
+    first: ``{ts, reason}`` with every secret redacted (a Telegram error can carry the bot's token in its URL)."""
+    redact = redactor(inst)
+    floor = now - timedelta(hours=hours)
+    out = []
+    for raw in tail_lines(inst.data / LOG_SOURCES["telegram-outbound"], 1_000_000):
+        rec = parse_log_line(raw)
+        if rec is None or SEND_FAILED not in rec["message"]:
+            continue
+        when = _line_when(rec, now.tzinfo)
+        if when is None or when < floor:
+            continue
+        reason = rec["message"].split("): ", 1)[-1] if "): " in rec["message"] else rec["message"]
+        out.append({"ts": when.isoformat(timespec="seconds"), "reason": redact(reason)[:200]})
+    return out
+
+
+def voice_config(inst: Instance) -> dict[str, Any]:
+    """Which voice features the instance's settings turn on and whether each one's key is there — **presence
+    only**: a key's value is never read out of this function."""
+    values = instance_settings(inst)
+
+    def present(key: str) -> bool:
+        return bool((values.get(key) or "").strip())
+
+    provider = (values.get("LUMI_STT_PROVIDER") or "deepgram").strip().lower()
+    stt_key = {"deepgram": "DEEPGRAM_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY"}.get(provider)
+    return {"telegram_voice": _on(values.get("LUMI_TELEGRAM_VOICE")),
+            "tts_ready": present("ELEVENLABS_API_KEY") and present("LUMI_VOICE_ID"),
+            "dictation": _on(values.get("LUMI_DICTATION")), "stt_provider": provider,
+            "stt_ready": provider == "whisper" or (stt_key is not None and present(stt_key))}
+
+
 # --- the box ----------------------------------------------------------------------------------------------------
 
 

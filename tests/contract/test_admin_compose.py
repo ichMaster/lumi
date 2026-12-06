@@ -1,7 +1,8 @@
 """v2.10 LUMI-257 — the admin panel's compose contract, read from the files (Docker's parser runs in
 ``scripts/compose_check.sh``): one service from the Lumi image, no image default, the Docker socket, published on
 the LAN address only, nothing secret. v2.11 LUMI-264: the instance folders writable (settings + history) with each
-``data/`` read-only on top, the deploy agent's lock read-only, nothing else writable but the panel's own folder."""
+``data/`` read-only on top, the deploy agent's lock read-only, nothing else writable but the panel's own folder. v5.2
+LUMI-348: the deploy agent's whole folder read-only (its lock, ``state.json``, ``deploy.log``)."""
 
 from __future__ import annotations
 
@@ -47,10 +48,11 @@ def test_the_data_roots_are_read_only_under_the_writable_instance_folders():
     assert SVC["environment"]["LUMI_ADMIN_HOME"] == "/admin"
 
 
-def test_the_deploy_agents_lock_is_mounted_read_only_and_named():
-    [lock] = [v for v in SVC["volumes"] if isinstance(v, dict)]
-    assert lock == {"type": "bind", "source": "${LUMI_HOME_DIR}/deploy/agent.lock", "target": "/deploy/agent.lock",
-                    "read_only": True, "bind": {"create_host_path": False}}
+def test_the_deploy_agents_folder_is_mounted_read_only_and_its_lock_named():
+    # v5.2 (LUMI-348): the whole folder (agent.lock, state.json, deploy.log), still read-only, replaces the lock's file
+    [deploy] = [v for v in SVC["volumes"] if isinstance(v, dict)]
+    assert deploy == {"type": "bind", "source": "${LUMI_HOME_DIR}/deploy", "target": "/deploy",
+                      "read_only": True, "bind": {"create_host_path": False}}
     assert SVC["environment"]["LUMI_AGENT_LOCK"] == "/deploy/agent.lock"
 
 

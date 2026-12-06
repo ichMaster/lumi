@@ -36,6 +36,7 @@ ORIGIN_TURN = "turn"
 ORIGIN_IDLE = "idle"
 ORIGIN_ROOM = "room"
 ORIGIN_INITIATIVE = "initiative"
+ORIGIN_PROBE = "probe"  # v5.2 (LUMI-348): the admin panel's "probe the model" button
 
 # The model calls that are housekeeping whatever started the work around them (the ``kind`` of a cache-log record).
 HOUSEKEEPING_KINDS = frozenset({"mood", "session-start", "session-close", "compaction", "fact"})

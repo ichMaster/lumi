@@ -214,11 +214,14 @@ class HealthStore:
         self.clock = clock
         self.rotated = self.path.with_name(self.path.name + ".1")  # v2.10's rotation, folded back once
         self.minutes: list[Minute] = []
+        self.probes: dict[str, dict] = {}  # v5.2 (LUMI-348): each instance's last probe row {ts, ok, model, ms, error}
         for line in _read_lines(self.rotated) + _read_lines(self.path):
             row = _parse(line)
             m = _minute(row) if row is not None else None
             if m is not None:
                 self.minutes.append(m)
+            elif row is not None:
+                self._note_probe(row)
         self.minutes.sort(key=lambda m: m.when)
         self.hours: list[dict] = [r for line in _read_lines(self.home / HOURLY_FILE)
                                   if (r := _parse(line)) is not None and _when(r.get("hour")) is not None]
@@ -236,6 +239,14 @@ class HealthStore:
         m = _minute(row)
         if m is not None:
             self.minutes.append(m)
+        else:
+            self._note_probe(row)
+
+    def _note_probe(self, row: dict) -> None:
+        probe = row.get("probe")
+        if isinstance(probe, dict) and isinstance(row.get("instance"), str):
+            self.probes[row["instance"]] = {"ts": row.get("ts"),
+                                            **{k: probe.get(k) for k in ("ok", "model", "ms", "error")}}
 
     def closed_through(self) -> dict[str, str]:
         try:

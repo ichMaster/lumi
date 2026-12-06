@@ -24,7 +24,12 @@ def _f(**kw) -> h.Facts:
                 last_call_age_s=300, model_failures_1h=0,
                 services={"server": "running", "telegram-inbound": "running", "telegram-outbound": "running"},
                 bus={"bridge": True, "inbox_pending": 0, "outbox_pending": 1},
-                scheduler={"enabled": True, "age_s": 600}, disk_free=0.5, marker="dev")
+                scheduler={"enabled": True, "age_s": 600}, disk_free=0.5, marker="dev",
+                # v5.2 (LUMI-348): the deploy agent ticking, the room polling, her voice ready
+                deploy={"age_s": 60, "state": {"dev": {"current": "a" * 40},
+                                               "last": {"dev": {"ref": "a" * 40, "result": "ok"}}}},
+                room={"known": True, "polls": True, "age_s": 60},
+                voice={"voice_on": True, "voice_ready": True, "dictation": False})
     base.update(kw)
     return h.Facts(**base)
 
@@ -34,7 +39,8 @@ def _status(f: h.Facts, name: str) -> str:
 
 
 def test_all_green():
-    assert {r.name: r.status for r in h.evaluate(_f())} == {c: h.GREEN for c in h.CHECKS}
+    got = {r.name: r.status for r in h.evaluate(_f())}
+    assert got == {c: h.GREEN for c in h.CHECKS} | {"archive": h.OFF}  # v5.2: dev keeps no archives
 
 
 @pytest.mark.parametrize("name, facts, want", [

@@ -42,6 +42,7 @@ def test_the_route_set_is_pinned(tmp_path):
         ("POST", "/v1/files/restore"), ("GET", "/v1/files/download"),  # actions on her sandbox
         ("GET", "/v1/voice/{voice_id}"), ("POST", "/v1/voice"),  # v4.6: her voice — a line's audio, the switch
         ("WS", "/v1/dictation"),  # v4.7: dictation — the owner's audio in, the words out
+        ("POST", "/v1/probe"),  # v5.2: the admin panel's model probe — owner only, one call
     }
 
 
@@ -1458,3 +1459,29 @@ def test_v47_one_dictation_at_a_time_and_never_the_turn_lock(tmp_path):
         assert [first.receive_json()["type"] for _ in range(2)] == ["final", "done"]
     with client.websocket_connect("/v1/dictation", headers=AUTH) as again:  # the first one ended: free again
         assert again.receive_json()["type"] == "ready"
+
+
+# --- v5.2 LUMI-348: the model probe and the room's last calls (additive; AGORA_API unchanged) ----------------------
+
+
+def test_v52_the_probe_shape_and_token_rule(tmp_path):
+    from tests._agora_world import OWNER_AUTH, ROOM_AUTH, agora_client
+
+    client = _client(tmp_path)
+    out = client.post("/v1/probe", headers=AUTH).json()
+    assert set(out) == {"ok", "model", "ms", "answer", "error"} and out["ok"] is True and out["error"] is None
+    assert isinstance(out["ms"], int) and len(out["answer"]) <= 80
+    assert client.post("/v1/probe").status_code == 401
+    room = agora_client(tmp_path / "room")
+    assert room.post("/v1/probe", headers=ROOM_AUTH).status_code == 403  # the room's token never probes
+    assert room.post("/v1/probe", headers=OWNER_AUTH).status_code == 200
+
+
+def test_v52_state_agora_is_pinned_and_absent_with_the_space_off(tmp_path):
+    from server.app import AGORA_API
+    from tests._agora_world import OWNER_AUTH, agora_client
+
+    assert "agora" not in _client(tmp_path).get("/v1/state", headers=AUTH).json()  # off: the state as before
+    state = agora_client(tmp_path / "on").get("/v1/state", headers=OWNER_AUTH).json()
+    assert set(state["agora"]) == {"last_observe", "last_poll"}
+    assert AGORA_API == 2  # the room's API is unchanged by v5.2

@@ -435,6 +435,15 @@ class AgoraSpace:
                                     text=line.text, ts=line.ts, source_id=line.id))
         return out
 
+    def last_line_ts(self) -> str | None:
+        """v5.2 (LUMI-348): the time of the newest stored room line (anyone's), or ``None`` — the admin panel's
+        ``room`` check falls back to it before the server has heard the room since it started. Never raises."""
+        try:
+            newest = self.store.window(self.channel, 1)
+        except Exception:  # noqa: BLE001 — a read for a health check, never a failure of the room
+            return None
+        return newest[-1].ts if newest else None
+
     def observe(self, lines: list[ObservedLine]) -> tuple[int, int]:
         """Store the room's lines new to her (idempotent by ``id``) and embed them — no model call.
         Returns ``(stored, known)``."""

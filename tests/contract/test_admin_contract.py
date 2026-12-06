@@ -10,7 +10,9 @@
 5. (v5.2) an incident's first red detail is redacted: a secret in a red check's detail never reaches the incidents;
 6. (v5.2) the monitoring is read-only: the Docker seam issues **only GET** over a whole health run and sample;
 7. (v5.2) no ``Env``, no ``Mounts``, no binds, no foreign label and no health-probe output of a container's inspect
-   reaches ``/api/containers*``, ``/api/box``, ``/api/overview`` or the panel's container files.
+   reaches ``/api/containers*``, ``/api/box``, ``/api/overview`` or the panel's container files;
+8. (v5.2) no paid call but the button: a whole health run, the sampler and every GET route never call ``/v1/probe``
+   and never send a POST to a server.
 """
 
 from __future__ import annotations
@@ -59,6 +61,8 @@ CALLS = [
     # v5.2 (LUMI-347) — the containers and the box
     ("GET", "/api/containers", None), ("GET", "/api/containers/dev/server?range=7d", None),
     ("GET", "/api/containers/box/admin", None), ("GET", "/api/box", None), ("GET", "/api/box?range=7d", None),
+    # v5.2 (LUMI-348) — the model probe: the panel's one paid call
+    ("POST", "/api/health/dev/probe", None),
 ]
 
 
@@ -102,7 +106,8 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/{instance}/usage": "/api/agents/lili/prod/usage",
                  "/api/agents/{agent}/{instance}/tools": "/api/agents/lili/dev/tools",
                  "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000",
-                 "/api/containers/{group}/{service}": "/api/containers/dev/server"}
+                 "/api/containers/{group}/{service}": "/api/containers/dev/server",
+                 "/api/health/{instance}/probe": "/api/health/dev/probe"}
     assert {templates.get(r, r) for r in api_routes} <= called  # a new route must join CALLS (and this contract)
     for method, path, body in CALLS:
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic x"},
@@ -193,7 +198,8 @@ def _docker_world(tmp_path):
                              services=lambda inst: runner.list(inst.name), clock=lambda: NOW,
                              redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for,
                              on_run=lambda _latest: samples.run())
-    app = create_app(cfg, runner, health, http=servers, clock=lambda: NOW, background=False, samples=samples)
+    app = create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: NOW, background=False,
+                     samples=samples)
     return TestClient(app), docker, health, cfg
 
 
@@ -226,3 +232,19 @@ def test_7_v5_2_no_env_mounts_or_foreign_label_of_an_inspect_reaches_a_response(
         if f.is_file():
             text = f.read_text(encoding="utf-8", errors="replace")
             assert [s for s in never if s in text] == [], f
+
+
+def test_8_v5_2_no_health_run_sample_or_get_route_calls_the_probe_or_posts_to_a_server(tmp_path):
+    from tests._admin_world import build_world
+
+    app, _cfg, _runner, servers, health = build_world(tmp_path)
+    client = TestClient(app)
+    health.run_once()
+    app.state.samples.run()
+    for method, path, body in CALLS:
+        if method == "GET":
+            _call(client, method, path, body, AUTH)
+    health.run_once()
+    assert servers.posts == []
+    assert not [u for u in servers.urls if "/v1/probe" in u]
+    assert {u.rsplit("/v1/", 1)[1] for u in servers.urls} <= {"health", "state"}  # only the two reads

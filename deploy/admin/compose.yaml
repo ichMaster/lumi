@@ -27,12 +27,12 @@ services:
       - ${LUMI_HOME_DIR}/dev:/instances/dev
       - ${LUMI_HOME_DIR}/dev/data:/instances/dev/data:ro
       - ${LUMI_HOME_DIR}/admin:/admin              # admin.yaml, secrets.yaml, health.jsonl, audit.jsonl
-      - type: bind                                 # the deploy agent's lock: held shared for a panel action
-        source: ${LUMI_HOME_DIR}/deploy/agent.lock
-        target: /deploy/agent.lock
+      - type: bind                                 # v5.2: the deploy agent's folder, read-only — its lock (held
+        source: ${LUMI_HOME_DIR}/deploy            # shared for a panel action), state.json and deploy.log (the
+        target: /deploy                            # deploy / drift checks)
         read_only: true
         bind:
-          create_host_path: false                  # never a directory in its place (the agent creates the file)
+          create_host_path: false                  # never an empty folder in its place (the agent's install makes it)
     user: "1000:1000"
     group_add: ["${DOCKER_GID:-999}"]              # the host's docker group: the socket is root:docker 0660
     init: true

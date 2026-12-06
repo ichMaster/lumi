@@ -442,3 +442,33 @@ def test_v5_2_the_containers_and_the_box_over_the_fake_runner_with_stats(world):
     runner.act("dev", "telegram-inbound", "stop")
     samples.run()
     assert client.get("/api/overview", headers=AUTH).json()["box"]["running"] == 6
+
+
+def test_v5_2_the_probe_writes_its_row_and_its_audit_and_never_the_token(world):
+    import json
+
+    client, _runner, servers, health = world
+    health.run_once()
+    r = client.post("/api/health/dev/probe", headers=AUTH)
+    body = r.json()
+    assert r.status_code == 200 and body["ok"] is True and body["model"] == "gemini-3.1-pro-preview"
+    assert body["ms"] == 4100 and body["answer"] == "Так, я тут." and body["error"] is None
+    assert SECRETS["dev"]["server.token"] not in r.text and servers.posts == ["http://192.168.1.197:8766/v1/probe"]
+    home = health.history_path.parent
+    rows = [json.loads(line) for line in (home / "health.jsonl").read_text().splitlines()]
+    probes = [row for row in rows if "probe" in row]
+    assert probes == [{"ts": body["ts"], "instance": "dev",
+                       "probe": {"ok": True, "model": "gemini-3.1-pro-preview", "ms": 4100, "error": None}}]
+    audit = [json.loads(line) for line in (home / "audit.jsonl").read_text().splitlines()]
+    assert (audit[-1]["action"], audit[-1]["instance"], audit[-1]["target"], audit[-1]["result"]) == \
+        ("probe", "dev", "model", "done")
+    servers.probe_fails.add("dev")
+    failed = client.post("/api/health/dev/probe", headers=AUTH).json()
+    assert failed["ok"] is False and failed["error"] == "LLMError"
+    snap = client.get("/api/health", headers=AUTH).json()
+    assert snap["probes"]["dev"]["ok"] is False and snap["probes"]["prod"] is None
+    assert all(c["threshold"] for checks in snap["instances"].values() for c in checks)
+    assert [c["name"] for c in snap["instances"]["dev"]][-5:] == ["deploy", "archive", "drift", "room", "voice"]
+    servers.down.add("prod")
+    assert client.post("/api/health/prod/probe", headers=AUTH).json()["error"] == "unreachable"
+    assert client.post("/api/health/staging/probe", headers=AUTH).status_code == 404

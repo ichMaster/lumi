@@ -66,6 +66,8 @@ class FakeServers:
     def __init__(self) -> None:
         self.down: set[str] = set()
         self.urls: list[str] = []
+        self.posts: list[str] = []  # v5.2: every POST (only the probe route sends one)
+        self.probe_fails: set[str] = set()  # v5.2: the instances whose model fails a probe
 
     def __call__(self, url: str, headers: dict):
         self.urls.append(url)
@@ -79,6 +81,22 @@ class FakeServers:
                          "mood": "тиша", "theme": "calm", "session_id": "s1", "totals": {"turns": 4},
                          "extra_field_never_forwarded": "x"}, 10.0
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
+
+    def post(self, url: str, headers: dict):
+        """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure)."""
+        self.posts.append(url)
+        name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
+        if name in self.down:
+            return 0, None, 5000.0
+        if not url.endswith("/v1/probe"):
+            return 404, None, 5.0
+        if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
+            return 401, None, 5.0
+        if name in self.probe_fails:
+            return 200, {"ok": False, "model": "gemini-3.1-pro-preview", "ms": 30000, "answer": "",
+                         "error": "LLMError"}, 30000.0
+        return 200, {"ok": True, "model": "gemini-3.1-pro-preview", "ms": 4100, "answer": "Так, я тут.",
+                     "error": None}, 4100.0
 
 
 def redact_all(cfg: AdminConfig, text: str) -> str:
@@ -100,8 +118,10 @@ def build_world(tmp_path: Path):
     samples = sm.Samples(cfg.home, runner, instances, clock=lambda: NOW, proc=tmp_path / "no-proc")  # v5.2
     health = hl.HealthRunner(list(instances), cfg.home / "health.jsonl", http=servers,
                              services=lambda inst: runner.list(inst.name), clock=lambda: NOW,
-                             redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for)
-    app = create_app(cfg, runner, health, http=servers, clock=lambda: NOW, background=False, samples=samples)
+                             redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for,
+                             agent_lock=lock)
+    app = create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: NOW, background=False,
+                     samples=samples)
     app.state.health = health
     return app, cfg, runner, servers, health
 

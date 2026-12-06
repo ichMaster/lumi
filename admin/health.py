@@ -8,6 +8,13 @@ to ``health.jsonl`` in the panel's own folder (never a data root).
 
 v5.2 (LUMI-346): the rows go through :class:`admin.history.HealthStore` (48 hours of minutes, 90 days of hourly
 rollups, uptime, the 48-cell strip) and each run steps the instance's incident (:class:`admin.incidents.Incidents`).
+
+v5.2 (LUMI-348): five checks join the eight — ``deploy`` (the deploy agent: its tick, its last deploy, its lock),
+``archive`` (prod's newest data archive), ``drift`` (the image an instance runs against the newest waiting one),
+``room`` (when the Agora room last called) and ``voice`` (a voice feature on without its key — presence only); the
+``telegram`` check adds the outbound's failed sends. Each check carries its threshold as text (:data:`THRESHOLDS`,
+built from the constants). The one paid call — the model probe — is the panel's button only (``POST
+/api/health/<instance>/probe`` → the server's ``POST /v1/probe``, :func:`urllib_post`); nothing here calls it.
 """
 
 from __future__ import annotations
@@ -15,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.request
@@ -24,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from admin import guard as gd
 from admin import history as hs
 from admin import readers as rd
 from admin.incidents import Incidents
@@ -43,7 +52,43 @@ SCHED_AMBER_S = 6 * 3600         # the newest scheduled firing older than this �
 SCHED_RED_S = 24 * 3600
 DISK_AMBER = 0.10                # free space below this fraction → amber
 DISK_RED = 0.05
-CHECKS = ("server", "state", "mood", "model", "telegram", "scheduler", "disk", "marker")
+OUTBOUND_RED_S = 10 * 60         # v5.2: sends failing this long with the outbox stuck → red
+OUTBOUND_RECENT_S = 2 * 60       # … the newest failure no older than this (the failures go on now)
+OUTBOUND_GAP_S = 5 * 60          # … and no pause longer than this between two failures (one streak)
+DEPLOY_TICK_AMBER_S = 15 * 60    # v5.2: the agent's state.json older than this → amber (its timer ticks every 5 min)
+DEPLOY_LOCK_RED_S = 30 * 60      # the agent's lock held longer than this → red (longer than a deploy can take)
+ARCHIVE_AMBER_S = 30 * 86400     # v5.2: prod's newest data archive older than this (or none) → amber
+ROOM_POLL_AMBER_S = 30 * 60      # v5.2: the room quiet this long while its bridge polls the initiative → amber
+ROOM_OBSERVE_AMBER_S = 24 * 3600  # … on the observes alone
+CHECKS = ("server", "state", "mood", "model", "telegram", "scheduler", "disk", "marker",
+          "deploy", "archive", "drift", "room", "voice")  # v5.2: + the five (the design's thirteen)
+ARCHIVED_INSTANCE = "prod"       # the deploy agent archives prod's data before each deploy; dev keeps none
+
+
+def _pct_text(fraction: float) -> str:
+    return f"{round(fraction * 100)} %"
+
+
+# v5.2: each check's threshold, as the Health view shows it beside the check — built from the constants above
+THRESHOLDS = {
+    "server": f"red if no answer · amber > {SERVER_SLOW_MS / 1000:g} s",
+    "state": "red if /v1/state is unreadable",
+    "mood": f"amber before {MOOD_DUE_HOUR}:00 · red after with no complete reading",
+    "model": f"amber ≥ {MODEL_FAILS_AMBER} failure / h or no call in {MODEL_STALE_S // 3600} h · "
+             f"red ≥ {MODEL_FAILS_RED} / h",
+    "telegram": f"red if a daemon is down, > {BUS_PENDING_RED} waiting or sends failing {OUTBOUND_RED_S // 60} min · "
+                f"amber > {BUS_PENDING_AMBER} waiting or a failed send in 1 h",
+    "scheduler": f"amber > {SCHED_AMBER_S // 3600} h · red > {SCHED_RED_S // 3600} h",
+    "disk": f"amber < {_pct_text(DISK_AMBER)} free · red < {_pct_text(DISK_RED)}",
+    "marker": "red on a mismatch · amber if missing",
+    "deploy": f"amber if the tick is > {DEPLOY_TICK_AMBER_S // 60} min old or the last deploy failed · "
+              f"red if the lock is held > {DEPLOY_LOCK_RED_S // 60} min",
+    "archive": f"amber if none or > {ARCHIVE_AMBER_S // 86400} d old",
+    "drift": "amber when a release waits for confirm, or main's CI failed",
+    "room": f"amber if silent > {ROOM_POLL_AMBER_S // 60} min while polling, > {ROOM_OBSERVE_AMBER_S // 3600} h "
+            "otherwise · never red",
+    "voice": "amber when a voice feature is on without its key",
+}
 
 # (url, headers) → (HTTP status or 0, parsed JSON or None, elapsed ms)
 Http = Callable[[str, dict], tuple[int, Any, float]]
@@ -75,6 +120,13 @@ class Facts:
     scheduler: dict = field(default_factory=dict)
     disk_free: float | None = None
     marker: str | None = None
+    # v5.2 (LUMI-348)
+    outbound: dict = field(default_factory=dict)   # the outbound's failed sends: count, streak_s, last_age_s, …
+    deploy: dict | None = None     # the deploy agent's state.json {age_s, state}; None → no agent on this box
+    deploy_busy_s: int | None = None  # how long the agent's lock has been held (None → free)
+    archive: dict | None = None    # the newest data archive {name, age_s, size}
+    room: dict | None = None       # {known, age_s, polls}; None → the space is off
+    voice: dict = field(default_factory=dict)  # {voice_on, voice_ready, dictation, stt_ready, provider}
 
 
 # --- the checks (pure) ------------------------------------------------------------------------------------------
@@ -131,6 +183,14 @@ def check_telegram(f: Facts) -> CheckResult:
     detail = f"inbox {f.bus.get('inbox_pending')} · outbox {f.bus.get('outbox_pending')} waiting"
     if waiting > BUS_PENDING_RED:
         return CheckResult("telegram", RED, detail)
+    out = f.outbound
+    if out.get("count"):  # v5.2: the outbound's failed sends in the last hour
+        failing = f"{detail} · last send failed {out.get('last_at')}: {out.get('last_reason') or 'no reason given'}"
+        stuck = (f.bus.get("outbox_pending") or 0) > 0
+        if stuck and (out.get("streak_s") or 0) >= OUTBOUND_RED_S and (out.get("last_age_s") or 0) <= \
+                OUTBOUND_RECENT_S:
+            return CheckResult("telegram", RED, f"sends failing for {out['streak_s'] // 60} min · {failing}")
+        return CheckResult("telegram", AMBER, failing)
     return CheckResult("telegram", AMBER if waiting > BUS_PENDING_AMBER else GREEN, detail)
 
 
@@ -159,8 +219,104 @@ def check_marker(f: Facts) -> CheckResult:
     return CheckResult("marker", GREEN, f.marker)
 
 
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _ref(ref: Any) -> str:
+    """A deploy ref as the page shows it: a release tag as it is, a commit as its first 12 characters."""
+    text = str(ref or "?")
+    return text[:12] if _SHA.fullmatch(text) else text
+
+
+def _ago(seconds: int) -> str:
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    if seconds < 2 * 86400:
+        return f"{seconds // 3600} h"
+    return f"{seconds // 86400} d"
+
+
+def check_deploy(f: Facts) -> CheckResult:
+    """v5.2: the deploy agent — its last tick (state.json's age), the instance's last deploy, its lock."""
+    if f.deploy is None:
+        return CheckResult("deploy", OFF, "no deploy agent on this box")
+    if f.deploy_busy_s is not None and f.deploy_busy_s > DEPLOY_LOCK_RED_S:
+        return CheckResult("deploy", RED, f"the agent's lock held for {f.deploy_busy_s // 60} min")
+    state = f.deploy.get("state") or {}
+    last = (state.get("last") or {}).get(f.instance) if isinstance(state.get("last"), dict) else None
+    age = int(f.deploy.get("age_s") or 0)
+    detail = f"last tick {_ago(age)} ago"
+    if isinstance(last, dict):
+        detail += f" · last deploy {_ref(last.get('ref'))}: {last.get('result') or '?'}"
+    if f.deploy_busy_s is not None:
+        detail += " · a deploy step is running"
+    failed = isinstance(last, dict) and last.get("result") != "ok"
+    return CheckResult("deploy", AMBER if age > DEPLOY_TICK_AMBER_S or failed else GREEN, detail)
+
+
+def check_archive(f: Facts) -> CheckResult:
+    """v5.2: prod's newest data archive (the agent archives before each deploy); dev keeps none."""
+    if f.instance != ARCHIVED_INSTANCE:
+        return CheckResult("archive", OFF, f"{f.instance} keeps no archives")
+    if f.archive is None:
+        return CheckResult("archive", AMBER, "no data archive in backups/")
+    age = int(f.archive.get("age_s") or 0)
+    size = f.archive.get("size") or 0
+    detail = f"newest {f.archive.get('name')} · {_ago(age)} ago · {size / 1_000_000:.0f} MB"
+    return CheckResult("archive", AMBER if age > ARCHIVE_AMBER_S else GREEN, detail)
+
+
+def check_drift(f: Facts) -> CheckResult:
+    """v5.2: the image the instance runs against the newest one waiting — a release waiting for ``confirm`` (prod),
+    ``main`` not deployed (dev: its CI failed, or it is behind what dev runs; green while its CI is pending)."""
+    if f.deploy is None:
+        return CheckResult("drift", OFF, "no deploy agent on this box")
+    side = (f.deploy.get("state") or {}).get(f.instance) or {}
+    current = _ref(side.get("current")) if side.get("current") else "?"
+    waiting = side.get("waiting")
+    if not waiting:
+        return CheckResult("drift", GREEN, f"runs {current} — the newest")
+    waiting = str(waiting)
+    if not waiting.startswith("main "):  # a release, waiting for the owner's confirm
+        return CheckResult("drift", AMBER, f"runs {current} · {waiting} waits for confirm")
+    pending = "(CI pending)" in waiting or "(CI none)" in waiting
+    return CheckResult("drift", GREEN if pending else AMBER, f"runs {current} · {waiting}")
+
+
+def check_room(f: Facts) -> CheckResult:
+    """v5.2: when the Agora room last called — never red (the room never blocks her)."""
+    if f.room is None:
+        return CheckResult("room", OFF, "the room is off")
+    if not f.room.get("known"):
+        return CheckResult("room", OFF, "the server doesn't say when the room called")
+    age, polls = f.room.get("age_s"), bool(f.room.get("polls"))
+    limit = ROOM_POLL_AMBER_S if polls else ROOM_OBSERVE_AMBER_S
+    how = "the bridge polls" if polls else "observes only"
+    if age is None:
+        return CheckResult("room", AMBER, "the room hasn't called since the server started")
+    return CheckResult("room", AMBER if age > limit else GREEN, f"last call {_ago(age)} ago · {how}")
+
+
+def check_voice(f: Facts) -> CheckResult:
+    """v5.2: a voice feature on needs its key — her voice the ElevenLabs key and a voice id, dictation its
+    recognizer's key. Presence only: a key's value is never read."""
+    v = f.voice
+    if not v.get("voice_on") and not v.get("dictation"):
+        return CheckResult("voice", OFF, "her voice and dictation are off")
+    missing = []
+    if v.get("voice_on") and not v.get("voice_ready"):
+        missing.append("her voice is on without the ElevenLabs key and a voice id")
+    if v.get("dictation") and not v.get("stt_ready"):
+        missing.append(f"dictation is on without the {v.get('provider') or 'recognizer'} key")
+    if missing:
+        return CheckResult("voice", AMBER, " · ".join(missing))
+    parts = (["her voice: ElevenLabs ready"] if v.get("voice_on") else []) + \
+        ([f"dictation: {v.get('provider')} ready"] if v.get("dictation") else [])
+    return CheckResult("voice", GREEN, " · ".join(parts))
+
+
 _CHECKS = (check_server, check_state, check_mood, check_model, check_telegram, check_scheduler, check_disk,
-           check_marker)
+           check_marker, check_deploy, check_archive, check_drift, check_room, check_voice)
 
 
 def evaluate(f: Facts) -> list[CheckResult]:
@@ -188,8 +344,81 @@ def urllib_http(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, 
     return status, data, (time.monotonic() - start) * 1000
 
 
-def gather(inst: rd.Instance, now: datetime, *, http: Http, services: Callable[[rd.Instance], dict]) -> Facts:
-    """The facts for one instance: two probes of its server (no model call), the readers, its containers."""
+def urllib_post(url: str, headers: dict, *, timeout: float = 90.0) -> tuple[int, Any, float]:
+    """v5.2: a POST with no body → ``(status, json or None, elapsed ms)``; any failure → status 0. Only the model
+    probe's route uses it (the panel's one paid call)."""
+    start = time.monotonic()
+    try:
+        req = urllib.request.Request(url, data=b"", headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(100_000)
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        return exc.code, None, (time.monotonic() - start) * 1000
+    except (OSError, ValueError):
+        return 0, None, (time.monotonic() - start) * 1000
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    return status, data, (time.monotonic() - start) * 1000
+
+
+def _when(ts: Any) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(ts))
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo else when.astimezone()
+
+
+def outbound_facts(failures: list[dict], now: datetime) -> dict[str, Any]:
+    """The outbound's failed sends (oldest first) → ``{count, streak_s, last_age_s, last_at, last_reason}``: the
+    streak is the newest run of failures with no pause longer than :data:`OUTBOUND_GAP_S`."""
+    whens = [(w, f) for f in failures if (w := _when(f.get("ts"))) is not None]
+    if not whens:
+        return {"count": 0}
+    last_when, last = whens[-1]
+    start = last_when
+    for when, _f in reversed(whens[:-1]):
+        if (start - when).total_seconds() > OUTBOUND_GAP_S:
+            break
+        start = when
+    return {"count": len(whens), "streak_s": int((last_when - start).total_seconds()),
+            "last_age_s": max(0, int((now - last_when).total_seconds())), "last_at": last_when.strftime("%H:%M"),
+            "last_reason": last.get("reason") or ""}
+
+
+def room_facts(space_on: bool, state: Any, now: datetime) -> dict[str, Any] | None:
+    """v5.2: the room's last call from ``/v1/state``'s ``agora`` — ``None`` while the space is off."""
+    if not space_on:
+        return None
+    agora = state.get("agora") if isinstance(state, dict) else None
+    if not isinstance(agora, dict):
+        return {"known": False}
+    poll, observe = _when(agora.get("last_poll")), _when(agora.get("last_observe"))
+    last = max([w for w in (poll, observe) if w is not None], default=None)
+    return {"known": True, "polls": poll is not None,
+            "age_s": max(0, int((now - last).total_seconds())) if last is not None else None}
+
+
+def voice_facts(config: dict, state: Any) -> dict[str, Any]:
+    """v5.2: the voice features on and ready — her voice from ``/v1/state``'s ``voice`` (its switch and whether the
+    server can voice her), else the instance's settings; dictation from its settings (presence of the key only)."""
+    voice = state.get("voice") if isinstance(state, dict) else None
+    if isinstance(voice, dict):
+        voice_on, voice_ready = bool(voice.get("enabled")), bool(voice.get("available"))
+    else:
+        voice_on, voice_ready = bool(config.get("telegram_voice")), bool(config.get("tts_ready"))
+    return {"voice_on": voice_on, "voice_ready": voice_ready, "dictation": bool(config.get("dictation")),
+            "stt_ready": bool(config.get("stt_ready")), "provider": config.get("stt_provider")}
+
+
+def gather(inst: rd.Instance, now: datetime, *, http: Http, services: Callable[[rd.Instance], dict],
+           deploy: dict | None = None, deploy_busy_s: int | None = None) -> Facts:
+    """The facts for one instance: two probes of its server (no model call), the readers, its containers; v5.2 the
+    deploy agent's state (read once per run by the runner), the archive, the outbound's failures, the room, the
+    voice."""
     base = inst.url.rstrip("/")
     status, body, ms = http(f"{base}/v1/health", {})
     f = Facts(instance=inst.name, hour=now.hour)
@@ -198,8 +427,10 @@ def gather(inst: rd.Instance, now: datetime, *, http: Http, services: Callable[[
     else:
         f.health_error = f"HTTP {status}" if status else "unreachable"
     token = rd.server_token(inst)
+    state: Any = None
     if token:
-        f.state_status = http(f"{base}/v1/state", {"Authorization": f"Bearer {token}"})[0]
+        f.state_status, state, _ = http(f"{base}/v1/state", {"Authorization": f"Bearer {token}"})
+        state = state if f.state_status == 200 else None
     f.mood = rd.mood_today(inst, today=now.date().isoformat())
     u = rd.errors(inst, now=now)
     f.model_failures_1h = u["model_failures_1h"]
@@ -212,6 +443,11 @@ def gather(inst: rd.Instance, now: datetime, *, http: Http, services: Callable[[
     disk = disks.get(str(inst.root))
     f.disk_free = disk["free"] / disk["total"] if disk and disk["total"] else None
     f.marker = rd.marker(inst)
+    f.outbound = outbound_facts(rd.outbound_failures(inst, now=now), now)
+    f.deploy, f.deploy_busy_s = deploy, deploy_busy_s
+    f.archive = rd.newest_archive(inst, now=now) if inst.name == ARCHIVED_INSTANCE else None
+    f.room = room_facts(isinstance(f.health, dict) and "agora" in f.health, state, now)
+    f.voice = voice_facts(rd.voice_config(inst), state)
     return f
 
 
@@ -227,8 +463,11 @@ class HealthRunner:
                  clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
                  on_run: Callable[[dict[str, list[CheckResult]]], object] | None = None,
                  redact: Callable[[str, str], str] | None = None,
-                 events: Callable[[str, datetime, datetime], list[dict]] | None = None) -> None:
+                 events: Callable[[str, datetime, datetime], list[dict]] | None = None,
+                 agent_lock: Path | str | None = None) -> None:
         self.instances = instances
+        self.agent_lock = agent_lock  # v5.2: the deploy agent's lock; its state.json lies beside it
+        self._busy_since: datetime | None = None  # since when the agent's lock has been held (across runs)
         self.on_run = on_run  # v2.11: the alerts look at every run's results
         self.history_path = Path(history_path)
         self.http = http
@@ -243,11 +482,29 @@ class HealthRunner:
     def _clean(self, instance: str, text: str) -> str:
         return self.redact(instance, text) if self.redact is not None and text else text
 
+    def _deploy(self, now: datetime) -> tuple[dict | None, int | None]:
+        """The deploy agent's state (once per run) and how long its lock has been held — ``(None, None)`` with no
+        agent on this box."""
+        try:
+            deploy = rd.deploy_state(self.agent_lock, now=now)
+        except Exception:  # noqa: BLE001 — a reader's surprise is "no agent", never a failed run
+            deploy = None
+        if deploy is None:
+            self._busy_since = None
+            return None, None
+        if gd.agent_busy(self.agent_lock):
+            self._busy_since = self._busy_since or now
+            return deploy, int((now - self._busy_since).total_seconds())
+        self._busy_since = None
+        return deploy, None
+
     def run_once(self) -> dict[str, list[CheckResult]]:
         now = self.clock()
+        deploy, busy_s = self._deploy(now)
         for inst in self.instances:
             try:
-                results = evaluate(gather(inst, now, http=self.http, services=self.services))
+                results = evaluate(gather(inst, now, http=self.http, services=self.services, deploy=deploy,
+                                          deploy_busy_s=busy_s))
             except Exception as exc:  # noqa: BLE001 — one instance's surprise never stops the others' checks
                 results = [CheckResult("server", RED, f"the checks failed: {type(exc).__name__}")]
             self.latest[inst.name] = results
@@ -277,12 +534,15 @@ class HealthRunner:
             window = self.store.window(name, span, now)
             per, _minutes, _red = hs.counts_of(window)
             strips = hs.strip(window)
-            instances[name] = [asdict(r) | {"history": self.store.recent(name, r.name),
+            instances[name] = [asdict(r) | {"threshold": THRESHOLDS.get(r.name, ""),
+                                            "history": self.store.recent(name, r.name),
                                             "strip": strips.get(r.name, [None] * hs.CELLS),
                                             "uptime": hs.check_uptime(per.get(r.name, {}))} for r in results]
             summary[name] = {s: sum(1 for r in results if r.status == s) for s in hs.STATES} | {
                 "uptime": {k: self.store.uptime(name, v, now)["instance"] for k, v in hs.RANGES.items()}}
-        return {"last_run": self.last_run, "range": range_name, "instances": instances, "summary": summary}
+        probes = {name: self.store.probes.get(name) for name in self.latest}  # v5.2: each one's last probe
+        return {"last_run": self.last_run, "range": range_name, "instances": instances, "summary": summary,
+                "probes": probes}
 
     async def loop(self, interval: float = 60.0) -> None:
         while True:

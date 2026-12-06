@@ -179,6 +179,13 @@ _recall_log = logging.getLogger("lumi.recall")
 
 # Per-session usage ledger + cost report is best-effort; failures logged here, never raised.
 _usage_log = logging.getLogger("lumi.usage")
+
+# v5.2 (LUMI-348): the panel's model probe — a fixed one-line exchange, not her prompt (nothing of her or him in it)
+PROBE_SYSTEM = "A health check of the model's connection. Answer in one short line."
+PROBE_USER = "Are you there?"
+PROBE_ANSWER_MAX = 80
+PROBE_KIND = "probe"
+
 _core_log = logging.getLogger("lumi.core")  # composition-root notices (e.g. inner-voice fallback, v0.38)
 _think_log = logging.getLogger("lumi.think")  # v0.38: the monologue's logged tier (never persisted)
 
@@ -1837,6 +1844,42 @@ class Core:
         finally:
             if prev_thinking:
                 llm._thinking = prev_thinking
+
+    def probe_model(self) -> dict:
+        """v5.2 (LUMI-348): the admin panel's "probe the model" — **one** short call to her reply model, on a client
+        of its own (built by the factory, so a turn running meanwhile keeps its client, its stats and its thinking
+        switch), never the turn lock, never her prompt or memory. → ``{ok, model, ms, answer, error}``: the answer cut
+        to :data:`PROBE_ANSWER_MAX` characters; a failure is ``ok: False`` with the exception's type only (never its
+        text). A call that answered is recorded in the cache log as kind ``probe``, origin ``probe``."""
+        model = self._model
+        started = time.monotonic()
+        try:
+            llm = self._llm_factory(self._active_provider, model) if self._llm_factory is not None else self._llm
+            text = llm.reply(PROBE_SYSTEM, [{"role": "user", "content": PROBE_USER}], model)
+        except Exception as exc:  # noqa: BLE001 — a probe reports, it never raises
+            return {"ok": False, "model": model, "ms": int((time.monotonic() - started) * 1000), "answer": "",
+                    "error": type(exc).__name__}
+        ms = int((time.monotonic() - started) * 1000)
+        self._log_probe(getattr(llm, "last_stats", None), model, ms)
+        answer = " ".join(str(text or "").split())[:PROBE_ANSWER_MAX]
+        return {"ok": True, "model": model, "ms": ms, "answer": answer, "error": None}
+
+    def _log_probe(self, stats: ResponseStats | None, model: str, ms: int) -> None:
+        """The probe's one cache-log record (kind and origin ``probe``). Never raises."""
+        if not self._cache_monitor or self._cache_log_path is None:
+            return
+        try:
+            from core import cache_log
+
+            cache_log.append_event(self._cache_log_path, cache_log.CacheEvent(
+                ts=self._clock().isoformat(timespec="seconds"), kind=PROBE_KIND,
+                cache_read=(stats.cache_read_tokens if stats else 0) or 0,
+                cache_write=(stats.cache_write_tokens if stats else 0) or 0,
+                input=(stats.input_tokens if stats else 0) or 0, output=(stats.output_tokens if stats else 0) or 0,
+                gap_s=None, cause="none", model=(stats.model if stats else "") or model,
+                latency_ms=(stats.latency_ms if stats else None) or ms, origin=_usage_origin.ORIGIN_PROBE))
+        except Exception:  # noqa: BLE001 — monitoring must never break the probe
+            _usage_log.warning("the probe's cache record failed", exc_info=True)
 
     def _accumulate_stats(self, *, turn: bool, kind: str = "reply", log_cache: bool = True) -> None:
         """Fold the LLM's most-recent call into the running totals + ``last_stats``.
