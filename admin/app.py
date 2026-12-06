@@ -18,7 +18,7 @@ import asyncio
 import contextlib
 import hmac
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPException as DockerProtocolError
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,7 @@ from admin import edit as ed
 from admin import guard as gd
 from admin import health as hl
 from admin import history as hs
+from admin import incidents as ic
 from admin import readers as rd
 from admin import samples as sm
 from admin import usage as us
@@ -43,6 +44,7 @@ from core import settings as st
 
 STATIC = Path(__file__).resolve().parent / "static"
 INCIDENT_RANGES = {"30d": 30, "90d": 90}
+EVENT_HOURS_MAX = 168  # v5.2: /api/events looks back at most a week
 STATE_FIELDS = ("model", "provider", "profile", "mood", "theme", "session_id", "think_show", "stream_enabled")
 
 
@@ -195,6 +197,16 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         if found is None:
             raise HTTPException(status_code=404, detail=f"unknown incident {incident_id!r}")
         return found
+
+    @app.get("/api/events", dependencies=guarded)
+    def events(hours: int = 24) -> dict:
+        """v5.2 (LUMI-350): the last ``hours``' incidents, container deaths and restarts, and alerts, newest first."""
+        if not 1 <= hours <= EVENT_HOURS_MAX:
+            raise HTTPException(status_code=422, detail=f"hours must be 1–{EVENT_HOURS_MAX}")
+        now = clock()
+        since = now - timedelta(hours=hours)
+        rows = ic.feed(health.incidents.all(), samples.events(since=since), since=since, now=now)
+        return {"hours": hours, "events": rows}
 
     # --- v5.2: the containers and the box (LUMI-347) -------------------------------------------------------------
 

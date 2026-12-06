@@ -63,6 +63,8 @@ CALLS = [
     ("GET", "/api/containers/box/admin", None), ("GET", "/api/box", None), ("GET", "/api/box?range=7d", None),
     # v5.2 (LUMI-348) — the model probe: the panel's one paid call
     ("POST", "/api/health/dev/probe", None),
+    # v5.2 (LUMI-350) — the last day's events
+    ("GET", "/api/events", None), ("GET", "/api/events?hours=168", None),
 ]
 
 

@@ -165,7 +165,7 @@ def test_v5_1_every_string_key_the_page_uses_exists():
     js, strings = _js(), _strings()
     keys = set(re.findall(r'\bt\("([\w.]+)"', js))
     keys |= set(re.findall(r'"((?:nav|strip|common|overview|signin|switcher|state|settings|secrets|configHistory|'
-                           r'promote|actions|sections|health|containers|auditLog)\.(?!yaml")[\w.]+)"', js))
+                           r'promote|actions|sections|health|incidents|containers|auditLog)\.(?!yaml")[\w.]+)"', js))
     assert len(keys) > 60
     missing = sorted(k for k in keys if not _has(strings, k))
     assert not missing, missing
@@ -226,7 +226,7 @@ console.log(JSON.stringify([nextView(ids, "overview", 1), nextView(ids, "logs", 
 
 def test_v5_1_the_attention_strip_names_the_red_and_amber_checks_and_a_silent_server():
     got = _node_eval("const TONE = { green: 'ok', amber: 'warn', red: 'bad', off: 'off' };\n" + _whole("runStart")
-                     + _whole("attentionItems") + _whole("railBadges") + """
+                     + _whole("openIncidents") + _whole("attentionItems") + _whole("railBadges") + """
 const health = { instances: {
   prod: [{ name: "server", status: "green", detail: "", history: [] },
          { name: "scheduler", status: "amber", detail: "the newest firing 6 h ago",
@@ -597,7 +597,7 @@ def test_v5_2_the_attention_strip_and_the_badges_read_the_new_snapshot(tmp_path)
     snap["summary"]["dev"] |= {"red": 1, "green": snap["summary"]["dev"]["green"] - 1}
     snap["instances"]["dev"][0]["history"][-1][1] = "red"  # the run's newest minute, red since then
     got = _node_eval("const TONE = { green: 'ok', amber: 'warn', red: 'bad', off: 'off' };\n" + _whole("runStart")
-                     + _whole("attentionItems") + _whole("railBadges") + f"\nconst health = {json.dumps(snap)};\n" + """
+                     + _whole("openIncidents") + _whole("attentionItems") + _whole("railBadges") + f"\nconst health = {json.dumps(snap)};\n" + """
 const overview = { instances: [{ name: "prod", up: true, services: { server: "running" } },
                                { name: "dev", up: true, services: { server: "running" } }] };
 const amber = Object.values(health.summary).reduce((a, s) => a + (s.amber || 0), 0);
@@ -606,3 +606,155 @@ console.log(JSON.stringify({ items: attentionItems(health, overview), badges: ra
     bad = [i for i in got["items"] if i["tone"] == "bad"]
     assert bad[0]["inst"] == "dev" and bad[0]["detail"] == "connection refused" and bad[0]["since"]  # from the minutes
     assert got["badges"]["health"] == {"n": 1 + got["amber"], "tone": "bad"}
+
+
+# --- v5.2 LUMI-350: the Incidents view, the Overview's incidents and last 24 hours ---------------------------------
+
+
+def _incident_answers(tmp_path):
+    from tests._admin_world import AUTH, oom_incident_world
+
+    client, _world, _t = oom_incident_world(tmp_path)
+    listing = client.get("/api/incidents?range=30d", headers=AUTH).json()
+    one = client.get(f"/api/incidents/{listing['incidents'][0]['id']}", headers=AUTH).json()
+    feed = client.get("/api/events?hours=24", headers=AUTH).json()
+    overview = client.get("/api/overview", headers=AUTH).json()
+    return listing, one, feed, overview
+
+
+INCIDENT_HELPERS = ("t", "el", "plural", "localStamp", "shortTime", "placeSpan", "timelineWindow", "exitText",
+                    "containerEventText", "eventMarks", "incidentMeta", "incidentRow", "incidentPanel", "openIncidents",
+                    "feedRow", "last24h", "instanceCard", "lastAnswerText")
+
+
+def _incident_script(answers, body):
+    import json
+
+    listing, one, feed, overview = answers
+    strings = json.dumps(_strings())
+    return (FAKE_DOM + (STATIC / "icons.js").read_text(encoding="utf-8") + f"\nconst STRINGS = {strings};\n"
+            + "const state = { incident: null, instances: ['prod', 'dev'], lastOk: {}, nextRefresh: 0 };\n"
+            + "const clock = (d) => d.toTimeString().slice(0, 8);\n"
+            + "const pad2 = (n) => String(n).padStart(2, '0');\n"
+            + "const CELL_TONE = { green: 'ok', amber: 'warn', red: 'bad', off: 'off' };\n"
+            + "const TONE = CELL_TONE;\n"
+            + "const dur = (s) => s == null ? '—' : s < 90 ? `${s} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;\n"
+            + "const bytes = (n) => String(n); const go = () => {}; const retryNow = () => {}; const savePrefs = () => {};\n"
+            + _view_helpers(*INCIDENT_HELPERS)
+            + f"\nconst listing = {json.dumps(listing)};\nconst one = {json.dumps(one)};\n"
+            + f"const feed = {json.dumps(feed)};\nconst overview = {json.dumps(overview)};\n" + body)
+
+
+def test_v5_2_the_incidents_list_and_an_opened_oom_incident_render_without_html(tmp_path):
+    got = _node_eval(_incident_script(_incident_answers(tmp_path), """
+const rows = listing.incidents.map(incidentRow);
+const panel = incidentPanel(one, Date.parse(one.end) + 60000);
+const nodes = [...rows, panel].flatMap((n) => n.all());
+const lanes = panel.all().filter((n) => n.className === "tl-track");
+console.log(JSON.stringify({ rows: rows.map((r) => r.textContent), text: panel.textContent,
+  meta: panel.all().find((n) => n.className === "meta").textContent,
+  lanes: lanes.map((l) => l.children.map((c) => ({ cls: c.className, style: c.attrs.style }))),
+  marks: panel.all().filter((n) => n.className === "tl-mark").length,
+  buttons: panel.all().filter((n) => n.tag === "button").map((b) => b.textContent.trim()),
+  html: nodes.some((n) => "innerHTML" in n.attrs) }));
+"""))
+    [row] = got["rows"]
+    assert "dev" in row and "server" in row and "1 alert" in row and "ongoing" not in row
+    assert "exit 137 · OOM killed" in got["meta"] and "1 restart" in got["meta"]  # the OOM kill named in the meta
+    assert "Container events · lumi-dev-server" in got["text"] and "die" in got["text"] and "restart #1" in got["text"]
+    assert "Alerts it sent" in got["text"] and "dev failing" in got["text"] and "sent · Telegram" in got["text"]
+    assert "server red — down" in got["text"] and "recovered" in got["text"]
+    assert got["lanes"] and got["lanes"][0][0]["cls"] == "bad" and "left:" in got["lanes"][0][0]["style"]
+    assert got["marks"] >= 5  # start, the death, the restart, the alert, recovered
+    assert any(b.startswith("Logs around") and b.endswith("±5 min") for b in got["buttons"])
+    assert "lumi-dev-server" in got["buttons"]
+    assert got["html"] is False
+
+
+def test_v5_2_the_timeline_places_spans_and_events_by_time_and_an_open_incident_has_no_end():
+    got = _node_eval(_incident_script(({}, {}, {}, {}), """
+const inc = { start: "2026-11-10T15:00:00+02:00", end: "2026-11-10T15:10:00+02:00", checks: ["server"],
+  spans: { server: [["2026-11-10T15:00:00+02:00", "2026-11-10T15:10:00+02:00", "red"]],
+           state: [["2026-11-10T15:02:00+02:00", null, "amber"]] },
+  events: [{ kind: "container", what: "die", ts: "2026-11-10T14:59:56+02:00", exit_code: 137, oom: true },
+           { kind: "alert", what: "failing", ts: "2026-11-10T15:01:00+02:00", sent: false, why: "rate" }] };
+const win = timelineWindow(inc, 0);
+const open = { ...inc, end: null };
+const owin = timelineWindow(open, Date.parse("2026-11-10T15:20:00+02:00"));
+console.log(JSON.stringify({
+  win: [win.t1 - win.t0, win.ticks.length],
+  red: placeSpan(inc.spans.server[0][0], inc.spans.server[0][1], win.t0, win.t1),
+  amberOpen: placeSpan("2026-11-10T15:02:00+02:00", null, win.t0, win.t1),
+  outside: placeSpan("2026-11-10T13:00:00+02:00", "2026-11-10T13:05:00+02:00", win.t0, win.t1),
+  marks: eventMarks(inc, win).map((m) => [m.icon, m.label, Math.round(m.left)]),
+  openMarks: eventMarks(open, owin).map((m) => m.label),
+}));
+"""))
+    assert got["win"] == [12 * 60000, 7]  # 10 minutes and a minute's margin each side
+    assert got["red"] == {"left": 8.3, "width": 83.3}  # from 1/12 to 11/12 of the window
+    assert got["amberOpen"]["left"] == 25 and got["amberOpen"]["left"] + got["amberOpen"]["width"] == 100
+    assert got["outside"]["left"] == 0 and got["outside"]["width"] == 0.4  # clamped, never off the track
+    assert [m[:2] for m in got["marks"]] == [["warning-diamond", "start"], ["x-circle", "exit 137 · OOM killed"],
+                                             ["bell-simple-ringing", "alert held"], ["check-circle", "recovered"]]
+    assert got["marks"][1][2] == 8 and got["marks"][3][2] == 92  # placed by time, not by order
+    assert "recovered" not in got["openMarks"]  # an ongoing incident has no end
+
+
+def test_v5_2_the_overview_has_the_incidents_metric_its_banner_and_the_last_24_hours(tmp_path):
+    answers = _incident_answers(tmp_path)
+    got = _node_eval(_incident_script(answers, """
+const dev = overview.instances.find((i) => i.name === "dev");
+const card = instanceCard(dev, { on: false }, listing);
+const open = { incidents: [{ ...listing.incidents[0], ongoing: true, end: null, duration_s: 240 }] };
+const openCard = instanceCard(dev, { on: false }, open);
+const last = last24h(feed);
+const nodes = [card, openCard, last].flatMap((n) => n.all());
+const keys = (c) => c.all().filter((n) => n.className === "k").map((n) => n.textContent);
+console.log(JSON.stringify({ keys: keys(card), card: card.textContent, open: openCard.textContent,
+  banner: openCard.all().some((n) => n.className === "banner bad"),
+  rows: last.all().filter((n) => n.className === "feed-row").map((r) => r.textContent.trim()),
+  tones: last.all().filter((n) => (n.className || "").startsWith("res")).map((n) => n.className),
+  none: last24h({ events: [] }).textContent, html: nodes.some((n) => "innerHTML" in n.attrs) }));
+"""))
+    assert got["keys"][:4] == ["Incidents", "Alerts", "Checks", "Containers"]  # the design's order
+    assert "last:" in got["card"] and "errors 24 h" in got["card"]  # the errors line moved under Checks
+    assert "ongoing · 4 min" in got["open"] and got["banner"] and "Open incident" in got["open"]
+    assert any("Incident — server red, down" in r and "recovered" in r for r in got["rows"])
+    assert any("Container — server exit 137 · OOM killed" in r for r in got["rows"])
+    assert any("Alert — dev failing" in r for r in got["rows"])
+    assert "res ok" in got["tones"] and "res bad" in got["tones"]  # recovered green, the death red
+    assert "Nothing in the last 24 hours." in got["none"]
+    assert got["html"] is False
+
+
+def test_v5_2_the_strip_and_the_rail_name_the_open_incidents():
+    js = _js()
+    got = _node_eval("const TONE = { green: 'ok', amber: 'warn', red: 'bad', off: 'off' };\n" + _whole("runStart")
+                     + _whole("openIncidents") + _whole("attentionItems") + _whole("railBadges") + """
+const health = { instances: { dev: [{ name: "server", status: "red", detail: "down", history: [["t1", "red"]] },
+                                    { name: "state", status: "amber", detail: "old", history: [["t1", "amber"]] }],
+                              prod: [{ name: "server", status: "red", detail: "x", history: [["t1", "red"]] }] } };
+const incidents = { incidents: [{ id: "dev-1", instance: "dev", ongoing: true, start: "t0", checks: ["server"],
+                                  first_detail: "down" }, { id: "prod-0", instance: "prod", ongoing: false }] };
+const overview = { instances: [] };
+console.log(JSON.stringify({ items: attentionItems(health, overview, incidents), badges: railBadges(health, overview, incidents),
+                             none: railBadges(health, overview, null) }));
+""")
+    kinds = [(i["inst"], i["kind"], i.get("check")) for i in got["items"]]
+    assert ("dev", "incident", "server") in kinds and ("dev", "check", "server") not in kinds  # folded into it
+    assert ("dev", "check", "state") in kinds and ("prod", "check", "server") in kinds  # amber, and no open incident
+    assert [i for i in got["items"] if i["kind"] == "incident"][0]["to"] == "incidents"
+    assert got["badges"]["incidents"] == {"n": 1, "tone": "bad"} and "incidents" not in got["none"]
+    nav = js[js.index("const NAV = {"):js.index("const BODY")]
+    assert nav.index('id: "health"') < nav.index('id: "incidents"') < nav.index('id: "containers"')
+    assert '<section id="incidents" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
+    assert "incidents: renderIncidents" in js
+
+
+def test_v5_2_an_opened_incident_rides_the_hash():
+    got = _node_eval(_whole("hashId") + _whole("parseHash") + """
+const ids = { server: ["health", "incidents"], agent: [] };
+console.log(JSON.stringify([hashId("#/server/incidents?id=dev-20261119-215208"), hashId("#/server/incidents"),
+  parseHash("#/server/incidents?id=dev-1", ids, [])]));
+""")
+    assert got == ["dev-20261119-215208", None, {"view": "incidents"}]

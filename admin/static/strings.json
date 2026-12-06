@@ -147,8 +147,7 @@
       "incidents": "Incidents",
       "alerts": "Alerts",
       "checks": "Checks",
-      "containers": "Containers",
-      "errors": "Errors · 24 h"
+      "containers": "Containers"
     },
     "moodOfTheDay": "Mood of the day",
     "lastReply": "Last reply",
@@ -156,7 +155,7 @@
     "secondAgent": "A second agent appears here",
     "secondAgentNote": "Next version. It gets the same card, its own area in the rail and a color of its own — never a state color.",
     "last24h": "Last 24 hours",
-    "last24hNote": "incidents, alerts, deploys and changes",
+    "last24hNote": "incidents, container events and alerts",
     "month": "{month} · all agents",
     "toDate": "to date",
     "forecast": "forecast",
@@ -171,7 +170,6 @@
     "noneFiring": "none firing",
     "firing": "firing — the admin bot told you",
     "alertsOff": "alerts off",
-    "modelFailures": "model failures in 1 h · {n}",
     "today": "today, since 00:00",
     "turns": "{n} turns",
     "lastTurn": "last turn {ago}",
@@ -201,7 +199,29 @@
     "monthSub": "estimated from the providers' list prices",
     "forecastLine": "forecast ≈ {value}",
     "previousLine": "{month} {value}",
-    "thisMonth": "this month"
+    "thisMonth": "this month",
+    "yesterday": "yest. {time}",
+    "unknown": "unknown",
+    "incidentOngoing": "ongoing · {d}",
+    "incidentLast": "last: {when}",
+    "incidentNone": "none in 30 d",
+    "incidentBannerMeta": "incident open since {time} · Incidents has the timeline",
+    "openIncident": "Open incident",
+    "errorsLine": "errors 24 h · {n} · model failures 1 h · {m}",
+    "last24hNone": "Nothing in the last 24 hours.",
+    "last24hUnknown": "The last day’s events couldn’t be read.",
+    "ev": {
+      "incident": "Incident — {check} red, {detail}",
+      "recovered": "recovered {d}",
+      "alertFailing": "Alert — {instance} failing",
+      "alertRecovered": "Alert — {instance} recovered",
+      "held": "held",
+      "firing": "firing",
+      "sent": "sent",
+      "died": "Container — {service} {exit}",
+      "error": "error",
+      "restarted": "Container — {service} restarted"
+    }
   },
   "health": {
     "range": {
@@ -266,19 +286,60 @@
     }
   },
   "incidents": {
-    "columns": [
-      "Inst.",
-      "Started",
-      "Duration",
-      "Red checks",
-      "First detail",
-      "Alerts"
-    ],
     "ongoing": "ongoing",
     "recovered": "recovered",
     "logsAround": "Logs around {time} · ±5 min",
-    "containerEvents": "Container events",
-    "alertsSent": "Alerts it sent"
+    "alertsSent": "Alerts it sent",
+    "both": "Both",
+    "scopeLabel": "Instance",
+    "summaryN": "{n} incidents in {range}",
+    "summaryNOne": "{n} incident in {range}",
+    "redTotal": "{d} red in total",
+    "openN": "{n} open",
+    "noneOpen": "none open",
+    "col": {
+      "inst": "Inst.",
+      "started": "Started",
+      "duration": "Duration",
+      "checks": "Red checks",
+      "detail": "First detail",
+      "alerts": "Alerts"
+    },
+    "alertsN": "{n} alerts",
+    "alertsNOne": "{n} alert",
+    "noAlerts": "none",
+    "exit": "exit {code}",
+    "oom": "OOM killed",
+    "ev": {
+      "die": "exited",
+      "restartN": "restart #{n}",
+      "health": "health: {status}",
+      "start": "started"
+    },
+    "mark": {
+      "start": "start",
+      "restart": "restart",
+      "started": "started",
+      "alertSent": "alert sent",
+      "alertSentHeld": "alert held",
+      "recoverySent": "recovery sent",
+      "recoverySentHeld": "recovery held"
+    },
+    "restarts": "{n} restarts",
+    "restartsOne": "{n} restart",
+    "events": "events",
+    "containerEventsOf": "Container events · {name}",
+    "noContainerEvents": "No container event inside it.",
+    "noAlertsSent": "No alert went out for it.",
+    "alert": {
+      "failing": "{instance} failing",
+      "recovered": "{instance} recovered"
+    },
+    "sent": "sent · Telegram",
+    "held": "held · {why}",
+    "emptyTitle": "No incidents in {range}",
+    "emptySub": "An incident opens at an instance’s first red check and closes at the first minute with none red.",
+    "show90": "Show 90 days"
   },
   "containers": {
     "columns": [

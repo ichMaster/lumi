@@ -15,10 +15,11 @@ const DEFAULT_AGENT = { id: "lili", name: "Lili", instances: ["prod", "dev"] };
 
 const state = {
   token: sessionStorage.getItem(TOKEN_KEY) || "", view: "overview", instance: "dev", theme: "dark",
-  instances: [], versions: {}, lastAction: null, data: { overview: null, health: null, alerts: null },
+  instances: [], versions: {}, lastAction: null, data: { overview: null, health: null, alerts: null, incidents: null },
   lastOk: {}, nextRefresh: 0, loadedAt: null, agents: [DEFAULT_AGENT], agent: DEFAULT_AGENT.id, picker: false,
   usageRange: "30d", toolsRange: "30d", tool: null,  // v5.1 LUMI-345: the Usage and Tools views' choices
   healthRange: "24h", probing: {},  // v5.2 LUMI-349: the Health view's range; the instances a probe is running on
+  incScope: "both", incRange: "30d", incident: null,  // v5.2 LUMI-350: the Incidents view's filters, the opened one
 };
 let STRINGS = {};
 let dialogOpen = false;
@@ -74,6 +75,7 @@ const NAV = {
   server: [
     { name: "nav.groups.operations", items: [
       { id: "health", label: "nav.views.health", icon: "heartbeat", both: true, section: "health" },
+      { id: "incidents", label: "nav.views.incidents", icon: "warning-diamond", both: true, section: "incidents" },
       { id: "containers", label: "nav.views.containers", icon: "cube", section: "services" },
       { id: "logs", label: "nav.views.logs", icon: "scroll", section: "logs" }] },
     { name: "nav.groups.configuration", items: [
@@ -138,7 +140,7 @@ function runStart(history, status) {  // when the check's current state began: t
   return since;
 }
 
-function attentionItems(health, overview) {
+function attentionItems(health, overview, incidents) {
   const out = [];
   const checked = (health && health.instances) || {};
   for (const inst of (overview && overview.instances) || []) {
@@ -146,10 +148,17 @@ function attentionItems(health, overview) {
       out.push({ inst: inst.name, kind: "panel", tone: "bad", check: null, detail: "", since: null, to: "health" });
     }
   }
+  // v5.2: an open incident stands for its instance's red checks (it names them); the amber ones still show
+  const open = openIncidents(incidents);
+  for (const i of open) {
+    out.push({ inst: i.instance, kind: "incident", tone: "bad", check: (i.checks || [])[0] || "", id: i.id,
+               detail: i.first_detail || "", since: i.start, to: "incidents" });
+  }
   for (const [name, checks] of Object.entries(checked)) {
     for (const c of checks) {
       const tone = TONE[c.status];
       if (tone !== "bad" && tone !== "warn") continue;
+      if (tone === "bad" && open.some((i) => i.instance === name)) continue;
       out.push({ inst: name, kind: "check", tone, check: c.name, detail: c.detail || "",
                  since: runStart(c.history, c.status), to: "health" });
     }
@@ -157,7 +166,11 @@ function attentionItems(health, overview) {
   return out.sort((a, b) => (a.tone === b.tone ? 0 : a.tone === "bad" ? -1 : 1));
 }
 
-function railBadges(health, overview) {  // v5.2: the counts from each instance's summary when the snapshot has one
+function openIncidents(incidents) {  // the ongoing incidents of a /api/incidents answer
+  return ((incidents && incidents.incidents) || []).filter((i) => i.ongoing);
+}
+
+function railBadges(health, overview, incidents) {  // v5.2: the counts from each instance's summary when it has one
   const out = {};
   let red = 0, amber = 0;
   for (const [name, checks] of Object.entries((health && health.instances) || {})) {
@@ -169,6 +182,8 @@ function railBadges(health, overview) {  // v5.2: the counts from each instance'
   const down = ((overview && overview.instances) || []).flatMap((i) => Object.values(i.services || {}))
     .filter((s) => s !== "running").length;
   if (down) out.containers = { n: down, tone: "bad" };
+  const open = openIncidents(incidents).length;
+  if (open) out.incidents = { n: open, tone: "bad" };
   return out;
 }
 
@@ -325,26 +340,29 @@ function agentName() {
 }
 
 function renderStrip() {
-  const items = attentionItems(state.data.health, state.data.overview);
+  const items = attentionItems(state.data.health, state.data.overview, state.data.incidents);
   const worst = items.some((i) => i.tone === "bad") ? "bad" : items.length ? "warn" : null;
   const red = items.filter((i) => i.tone === "bad").length, amber = items.length - red;
   const alerts = ((state.data.alerts && state.data.alerts.failing) || []).length;
+  const incidentsOpen = openIncidents(state.data.incidents).length;
   const strip = $("#strip");
   strip.className = `strip ${worst || ""}`.trim();
   strip.replaceChildren(
     el("span", { class: "strip-label" }, icon(worst ? "bell-simple-ringing" : "check-circle", 14),
       t(worst ? "strip.attention" : "strip.quiet")),
     el("div", { class: "strip-items" }, items.map((i) => el("button", {
-      class: "strip-chip", type: "button", title: t("strip.open", { view: t("nav.views.health") }),
-      onclick: () => go(i.to) },
+      class: "strip-chip", type: "button", title: t("strip.open", { view: t(viewDef(i.to).label) }),
+      onclick: () => { if (i.kind === "incident") state.incident = i.id; go(i.to); } },
       el("span", { class: `dot ${i.tone}` }),
       el("span", { class: `inst-tag ${i.inst === "prod" ? "prod" : ""}` }, i.inst),
       el("span", { class: "kind" }, t(KIND_KEYS[i.kind])),
       el("span", {}, i.kind === "panel" ? t("strip.unreachable", { instance: i.inst })
-        : `${i.check}${i.detail ? ` — ${i.detail}` : ""}`),
+        : i.kind === "incident" ? t("overview.bannerRed", { check: i.check, detail: i.detail })
+          : `${i.check}${i.detail ? ` — ${i.detail}` : ""}`),
       i.since ? el("span", { class: "age" }, ageText(i.since)) : "",
       icon("arrow-right", 12)))),
-    el("span", { class: "strip-summary" }, t("strip.summaryChecks", { alerts, red, amber })));
+    el("span", { class: "strip-summary" }, incidentsOpen
+      ? t("strip.summary", { alerts, incidents: incidentsOpen }) : t("strip.summaryChecks", { alerts, red, amber })));
 }
 
 function railItem(it, badges, top) {
@@ -356,7 +374,7 @@ function railItem(it, badges, top) {
 }
 
 function renderRail() {
-  const badges = railBadges(state.data.health, state.data.overview);
+  const badges = railBadges(state.data.health, state.data.overview, state.data.incidents);
   const name = agentName();
   const initial = (name || "?").slice(0, 1).toUpperCase();
   const picker = el("div", { class: "picker-wrap" },
@@ -424,7 +442,7 @@ function go(view, { push = true } = {}) {
   state.view = def.id;
   state.picker = false;
   savePrefs();
-  const h = hashFor(def.id, areaOf(def.id), state.agent);
+  const h = hashFor(def.id, areaOf(def.id), state.agent) + incidentQuery(def.id);
   if (location.hash !== h) {
     try { push ? history.pushState(null, "", h) : history.replaceState(null, "", h); } catch (e) { location.hash = h; }
   }
@@ -436,7 +454,21 @@ function go(view, { push = true } = {}) {
 function applyHash() {
   const target = parseHash(location.hash, navIds(), state.agents.map((a) => a.id));
   if (target && target.agent) state.agent = target.agent;
+  if (target && target.view === "incidents") {
+    const id = hashId(location.hash);
+    const changed = id !== state.incident;
+    state.incident = id;
+    if (changed && state.view === "incidents") renderView(false);
+  }
   if (target && target.view !== state.view) go(target.view, { push: false });
+}
+
+function hashId(hash) {  // "#/server/incidents?id=dev-20261119-215208" → the opened incident's id, or null
+  return new URLSearchParams(String(hash || "").split("?")[1] || "").get("id");
+}
+
+function incidentQuery(view) {
+  return view === "incidents" && state.incident ? `?id=${encodeURIComponent(state.incident)}` : "";
 }
 
 function setInstance(name) {
@@ -447,7 +479,8 @@ function setInstance(name) {
   if (!viewDef(state.view).both) renderView(true);
 }
 
-const VIEWS = { overview: renderOverview, health: renderHealth, containers: renderServices, logs: renderLogs,
+const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderServices,
+                logs: renderLogs,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSections };
 
@@ -471,9 +504,10 @@ async function renderView(loading) {
 const refresh = () => renderView(false);
 
 async function refreshData() {
-  const [overview, health, alerts] = await Promise.all([api("/api/overview"), api("/api/health").catch(() => null),
-                                                        api("/api/alerts").catch(() => null)]);
-  state.data = { overview, health, alerts };
+  const [overview, health, alerts, incidents] = await Promise.all([api("/api/overview"),
+    api("/api/health").catch(() => null), api("/api/alerts").catch(() => null),
+    api("/api/incidents?range=30d").catch(() => null)]);
+  state.data = { overview, health, alerts, incidents };
   state.instances = overview.instances.map((i) => i.name);
   for (const i of overview.instances) {
     state.versions[i.name] = i.version || (i.image ? i.image.split(":").pop() : null);
@@ -494,7 +528,7 @@ async function tick() {
   if ($("#app").hidden) return;
   try { await refreshData(); } catch (e) { return; }
   renderFrame();
-  if (state.view === "overview" || state.view === "health") refresh();
+  if (state.view === "overview" || state.view === "health" || state.view === "incidents") refresh();
 }
 
 async function loadAgents() {  // the registry's agents once LUMI-342 serves them; until then the default one
@@ -534,7 +568,7 @@ function boxStrip(box, instances) {
         t("overview.dockerSub", { stopped: services.length - running - restarting, restarting }))));
 }
 
-function instanceCard(inst, alerts) {
+function instanceCard(inst, alerts, incidents) {
   const checks = inst.checks || [];
   const green = checks.filter((c) => c.status === "green").length;
   const red = checks.filter((c) => c.status === "red"), amber = checks.filter((c) => c.status === "amber");
@@ -546,8 +580,12 @@ function instanceCard(inst, alerts) {
   const reachable = inst.up || inst.version != null;
   const tone = !reachable ? "off" : inst.up ? "ok" : "bad";
   const stateWord = !reachable ? t("overview.cantReach") : inst.up ? t("overview.up") : t("overview.down");
-  const metric = (k, v, sub, vTone, to) => el("button", { class: "metric", type: "button", onclick: () => go(to) },
-    el("span", { class: "k" }, k), el("span", { class: `v ${vTone || ""}`.trim() }, v), el("span", { class: "s" }, sub));
+  const metric = (k, v, sub, vTone, to, extra) => el("button", { class: "metric", type: "button", onclick: () => go(to) },
+    el("span", { class: "k" }, k), el("span", { class: `v ${vTone || ""}`.trim() }, v), el("span", { class: "s" }, sub),
+    extra ? el("span", { class: `s ${extra.tone || ""}`.trim() }, extra.text) : "");
+  // v5.2: the instance's incidents over 30 days (the answer the strip reads); none known → "—"
+  const mine = incidents ? (incidents.incidents || []).filter((i) => i.instance === inst.name) : null;
+  const ongoing = mine ? mine.filter((i) => i.ongoing) : [];
   const notGreen = [...red, ...amber].map((c) => c.name).join(", ");
   let banner = "";
   if (!reachable) {
@@ -555,6 +593,15 @@ function instanceCard(inst, alerts) {
       el("div", { class: "txt" }, el("span", {}, t("common.unreachable.title", { instance: inst.name })),
         el("span", { class: "m" }, t("overview.bannerUnreachMeta", { port: inst.port || "?", last: lastAnswerText(inst.name) }))),
       el("button", { class: "btn btn-secondary", type: "button", onclick: retryNow }, t("overview.retry")));
+  } else if (ongoing.length) {
+    const i = ongoing[0];
+    banner = el("div", { class: "banner bad" }, icon("warning-diamond", 16),
+      el("div", { class: "txt" }, el("span", {}, t("overview.bannerRed", { check: (i.checks || [])[0] || "?",
+                                                                          detail: i.first_detail || "" })),
+        el("span", { class: "m" }, t("overview.incidentBannerMeta", { time: clock(new Date(i.start)).slice(0, 5),
+                                                                     n: (i.checks || []).length }))),
+      el("button", { class: "btn btn-secondary", type: "button", onclick: () => { state.incident = i.id; go("incidents"); } },
+        t("overview.openIncident")));
   } else if (red.length) {
     banner = el("div", { class: "banner bad" }, icon("warning-diamond", 16),
       el("div", { class: "txt" }, el("span", {}, t("overview.bannerRed", { check: red[0].name, detail: red[0].detail })),
@@ -568,17 +615,21 @@ function instanceCard(inst, alerts) {
       el("span", { class: `inst-state ${tone}` }, stateWord),
       el("span", { class: "chip-ver" }, inst.version || (inst.image ? inst.image.split(":").pop() : "—")),
       el("span", { class: "inst-uptime" }, inst.uptime_s != null ? t("overview.upFor", { d: dur(inst.uptime_s) }) : "")),
-    el("div", { class: "metrics" },
-      metric(t("overview.metrics.checks"), checks.length ? `${green}/${checks.length}` : "—",
-        !checks.length ? "" : notGreen || t("overview.allGreen"), red.length ? "bad" : amber.length ? "warn" : "", "health"),
-      metric(t("overview.metrics.containers"), `${running}/${services.length}`, t("overview.restarts", { n: restarts }),
-        running < services.length ? "bad" : "", "containers"),
+    el("div", { class: "metrics" },  // v5.2: the design's order — Incidents / Alerts / Checks / Containers
+      metric(t("overview.metrics.incidents"), mine ? String(ongoing.length) : "—",
+        !mine ? t("overview.unknown") : ongoing.length ? t("overview.incidentOngoing", { d: dur(ongoing[0].duration_s) })
+          : mine.length ? t("overview.incidentLast", { when: shortTime(mine[0].start, new Date()) })
+            : t("overview.incidentNone"), ongoing.length ? "bad" : "", "incidents"),
       metric(t("overview.metrics.alerts"), watched ? (firing ? "1" : "0") : "—",
         !watched ? t("overview.alertsOff") : firing ? t("overview.firing") : t("overview.noneFiring"),
         firing ? "bad" : "", "health"),
-      metric(t("overview.metrics.errors"), String((inst.errors || {}).errors_24h ?? "—"),
-        t("overview.modelFailures", { n: (inst.errors || {}).model_failures_1h ?? 0 }),
-        (inst.errors || {}).errors_24h ? "warn" : "", "logs")),
+      metric(t("overview.metrics.checks"), checks.length ? `${green}/${checks.length}` : "—",
+        !checks.length ? "" : notGreen || t("overview.allGreen"), red.length ? "bad" : amber.length ? "warn" : "", "health",
+        { text: t("overview.errorsLine", { n: (inst.errors || {}).errors_24h ?? "—",
+                                           m: (inst.errors || {}).model_failures_1h ?? 0 }),
+          tone: (inst.errors || {}).errors_24h ? "warn" : "" }),
+      metric(t("overview.metrics.containers"), `${running}/${services.length}`, t("overview.restarts", { n: restarts }),
+        running < services.length ? "bad" : "", "containers")),
     checks.length ? el("div", { class: "checkstrip" },
       el("div", { class: "cells" }, checks.map((c) => el("span", { class: TONE[c.status] || "off",
                                                                      title: `${c.name} — ${c.status}` }))),
@@ -629,19 +680,68 @@ async function renderOverview() {
     $("#overview").replaceChildren(emptyState("squares-four", t("overview.instances"), t("common.unreachable.never")));
     return;
   }
-  const usage = await api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null);
+  const [usage, feed] = await Promise.all([api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null),
+    api("/api/events?hours=24").catch(() => null)]);
+  if (state.view !== "overview") return;
   const month = usage ? usage.month : null;
   $("#overview").replaceChildren(el("div", { class: "ov" },
     boxStrip(data.box, instances),
     el("section", {}, el("div", { class: "ov-head" }, el("h2", {}, t("overview.instances")),
       el("span", { class: "sub" }, t("overview.checksRefresh"))),
-      el("div", { class: "cards", style: "margin-top:10px" }, instances.map((i) => instanceCard(i, state.data.alerts)))),
+      el("div", { class: "cards", style: "margin-top:10px" },
+        instances.map((i) => instanceCard(i, state.data.alerts, state.data.incidents)))),
     el("section", {}, el("div", { class: "ov-head" }, el("h2", {}, t("overview.agents")),
       el("span", { class: "sub" }, t("overview.today"))),
       el("div", { class: "agents-row", style: "margin-top:10px" }, agentCard(instances, month),
         el("div", { class: "agent-slot" }, el("span", { class: "initial s30 slot" }, icon("plus", 14)),
           el("span", { class: "t" }, t("overview.secondAgent")), el("span", { class: "s" }, t("overview.secondAgentNote"))))),
-    usage ? monthCard(usage) : ""));
+    el("div", { class: "ov-pair" }, last24h(feed), usage ? monthCard(usage) : "")));
+}
+
+// One row of the Overview's "Last 24 hours": an incident, an alert or a container event (pure: the row's parts).
+function feedRow(e, ongoingIds) {
+  const check = (e.checks || [])[0] || "?";
+  if (e.kind === "incident") {
+    return { icon: "warning-diamond", text: t("overview.ev.incident", { check, detail: e.detail || "" }),
+             result: e.what === "ongoing" ? t("incidents.ongoing") : t("overview.ev.recovered", { d: dur(e.duration_s) }),
+             tone: e.what === "ongoing" ? "bad" : "ok", to: "incidents", id: e.id };
+  }
+  if (e.kind === "alert") {
+    const firing = e.what === "failing" && ongoingIds.has(e.id);
+    return { icon: "bell-simple-ringing",
+             text: t(`overview.ev.${e.what === "recovered" ? "alertRecovered" : "alertFailing"}`, { instance: e.instance }),
+             result: !e.sent ? t("overview.ev.held") : firing ? t("overview.ev.firing") : t("overview.ev.sent"),
+             tone: firing ? "warn" : e.sent ? "" : "dim", title: e.why || "", to: "incidents", id: e.id };
+  }
+  return e.what === "die"
+    ? { icon: "x-circle", text: t("overview.ev.died", { service: e.service || "?", exit: exitText(e) || "—" }),
+        result: t("overview.ev.error"), tone: "bad", to: "containers" }
+    : { icon: "arrow-clockwise", text: t("overview.ev.restarted", { service: e.service || "?" }),
+        result: t("incidents.ev.restartN", { n: e.count ?? "?" }), tone: "", to: "containers" };
+}
+
+function last24h(feed) {
+  const events = (feed && feed.events) || [];
+  const ongoingIds = new Set(events.filter((e) => e.kind === "incident" && e.what === "ongoing").map((e) => e.id));
+  const now = new Date();
+  const open = (e, row) => {
+    if (row.id) state.incident = row.id;
+    if (row.to === "containers" && state.instances.includes(e.instance)) { state.instance = e.instance; savePrefs(); }
+    go(row.to);
+  };
+  return el("section", { class: "last24" },
+    el("div", { class: "ov-head" }, el("h2", {}, t("overview.last24h")), el("span", { class: "sub" }, t("overview.last24hNote")),
+      el("button", { class: "btn btn-ghost btn-small", type: "button", style: "margin-left:auto", onclick: () => go("audit") },
+        t("nav.views.audit"), icon("arrow-right", 12))),
+    !feed ? el("p", { class: "u-none" }, t("overview.last24hUnknown"))
+      : events.length ? el("div", { class: "feed" }, events.map((e) => {
+        const row = feedRow(e, ongoingIds);
+        return el("button", { class: "feed-row", type: "button", title: row.title || "", onclick: () => open(e, row) },
+          el("span", { class: "mono dim" }, shortTime(e.ts, now)),
+          el("span", { class: `inst-tag ${e.instance === "prod" ? "prod" : ""}`.trim() }, e.instance || "?"),
+          icon(row.icon, 15), el("span", { class: "txt" }, row.text),
+          el("span", { class: `res ${row.tone}`.trim() }, row.result));
+      })) : el("p", { class: "u-none" }, t("overview.last24hNone")));
 }
 
 // The month on the Overview (design: "<Month> · all agents"): to date, a bar per day so far, the forecast, the
@@ -783,6 +883,194 @@ async function renderHealth() {
   $("#health").replaceChildren(el("div", { class: "h" }, healthToolbar(range), panels.length
     ? el("div", { class: "h-panels" }, panels.map(([name, checks]) => healthPanel(name, checks, data)))
     : emptyState("heartbeat", t("health.emptyTitle"), t("health.emptySub"))));
+}
+
+// --- the Incidents view (v5.2 LUMI-350, design/v5/handoff/prototype/Incidents.dc.html) -----------------------------
+// The list (both instances or one, 30 or 90 days) and one incident opened: its checks' red and amber spans placed by
+// time, the container events and the alerts it sent or held.
+const INC_RANGES = ["30d", "90d"];
+const pad2 = (n) => String(n).padStart(2, "0");
+
+function localStamp(iso, seconds = false) {  // "2026-11-19 21:52" (the browser's local time); a bad stamp as given
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso || "—");
+  const time = clock(d);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${seconds ? time : time.slice(0, 5)}`;
+}
+
+function shortTime(iso, now) {  // "21:52" today, "yest. 21:52" yesterday, "11-18 21:52" before
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso || "—");
+  const time = clock(d).slice(0, 5);
+  const day = (x) => `${x.getFullYear()}-${x.getMonth()}-${x.getDate()}`;
+  const yest = new Date(now.getTime() - 86400000);
+  return day(d) === day(now) ? time : day(d) === day(yest) ? t("overview.yesterday", { time })
+    : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${time}`;
+}
+
+// Where a span sits on the timeline: its left edge and width in percent of [t0, t1]; an open span (no end) runs to t1.
+function placeSpan(a, b, t0, t1) {
+  const span = Math.max(1, t1 - t0);
+  const at = (x) => Math.min(100, Math.max(0, (x - t0) / span * 100));
+  const left = at(Date.parse(a)), right = at(b == null ? t1 : Date.parse(b));
+  return { left: Math.round(left * 10) / 10, width: Math.round(Math.max(0.4, right - left) * 10) / 10 };
+}
+
+// The timeline's window: the incident with a margin each side (a tenth of it, at least a minute), and its ticks.
+function timelineWindow(inc, now) {
+  const start = Date.parse(inc.start);
+  const end = inc.end ? Date.parse(inc.end) : now;
+  const margin = Math.max(60000, (end - start) / 10);
+  const t0 = start - margin, t1 = end + margin;
+  const ticks = Array.from({ length: 7 }, (_, i) => clock(new Date(t0 + (t1 - t0) * i / 6)).slice(0, 5));
+  return { t0, t1, ticks };
+}
+
+function exitText(e) {  // a container death: "exit 137 · OOM killed"
+  return [e.exit_code != null ? t("incidents.exit", { code: e.exit_code }) : "", e.oom ? t("incidents.oom") : ""]
+    .filter(Boolean).join(" · ");
+}
+
+function containerEventText(e) {
+  if (e.what === "die") return exitText(e) || t("incidents.ev.die");
+  if (e.what === "restart") return t("incidents.ev.restartN", { n: e.count ?? "?" });
+  if (e.what === "health") return t("incidents.ev.health", { status: e.status || "?" });
+  return t("incidents.ev.start");
+}
+
+// The events lane: the incident's start and end, each container event and each alert, placed by time.
+function eventMarks(inc, win) {
+  const at = (ts) => placeSpan(ts, ts, win.t0, win.t1).left;
+  const marks = [{ ts: inc.start, icon: "warning-diamond", tone: "bad", label: t("incidents.mark.start") }];
+  for (const e of inc.events || []) {
+    if (e.kind === "container") {
+      marks.push(e.what === "die" ? { ts: e.ts, icon: "x-circle", tone: "bad", label: exitText(e) || t("incidents.ev.die") }
+        : e.what === "health" ? { ts: e.ts, icon: "check-circle", tone: e.status === "healthy" ? "ok" : "", label: e.status }
+          : { ts: e.ts, icon: e.what === "restart" ? "arrow-clockwise" : "play", tone: "",
+              label: t(`incidents.mark.${e.what === "restart" ? "restart" : "started"}`) });
+    } else if (e.kind === "alert") {
+      marks.push({ ts: e.ts, icon: "bell-simple-ringing", tone: "",
+                   label: t(`incidents.mark.${e.what === "recovered" ? "recoverySent" : "alertSent"}${e.sent ? "" : "Held"}`) });
+    }
+  }
+  if (inc.end) marks.push({ ts: inc.end, icon: "check-circle", tone: "ok", label: t("incidents.recovered") });
+  return marks.map((m) => ({ ...m, left: at(m.ts) }));
+}
+
+function incidentMeta(inc) {  // "2026-11-19 21:52:08 → 21:59:14 · 7 min · 1 restart (exit 137 · OOM killed)"
+  const events = inc.events || [];
+  const restarts = events.filter((e) => e.kind === "container" && e.what === "restart").length;
+  const death = events.find((e) => e.kind === "container" && e.what === "die");
+  const parts = [`${localStamp(inc.start, true)} → ${inc.end ? clock(new Date(inc.end)) : t("incidents.ongoing")}`,
+                 dur(inc.duration_s)];
+  if (restarts || death) {
+    parts.push(plural("incidents.restarts", restarts, { n: restarts }) + (death ? ` (${exitText(death)})` : ""));
+  }
+  return parts.join(" · ");
+}
+
+function incidentRow(r) {
+  return el("button", { class: `inc-row ${state.incident === r.id ? "sel" : ""}`.trim(), type: "button",
+                        onclick: () => openIncident(state.incident === r.id ? null : r.id) },
+    el("span", { class: `inst-tag ${r.instance === "prod" ? "prod" : ""}`.trim() }, r.instance),
+    el("span", { class: "mono dim" }, localStamp(r.start)),
+    el("span", { class: `mono ${r.ongoing ? "bad" : ""}`.trim() }, r.ongoing ? t("incidents.ongoing") : dur(r.duration_s)),
+    el("span", { class: "chips" }, (r.checks || []).map((c) => el("span", { class: "chip" }, c))),
+    el("span", { class: "mono detail", title: r.first_detail || "" }, r.first_detail || ""),
+    el("span", { class: "dim" }, r.alerts ? plural("incidents.alertsN", r.alerts, { n: r.alerts }) : t("incidents.noAlerts")),
+    icon("arrow-right", 13));
+}
+
+function setIncidentHash() {  // the opened incident in the hash, so the link opens it again
+  const h = hashFor("incidents", "server", state.agent) + incidentQuery("incidents");
+  try { history.replaceState(null, "", h); } catch (e) { /* the hash is a convenience */ }
+}
+
+function openIncident(id) {
+  state.incident = id;
+  setIncidentHash();
+  renderView(false);
+}
+
+function incidentPanel(inc, now) {
+  const win = timelineWindow(inc, now);
+  const lanes = Object.keys(inc.spans || {}).sort((a, b) => {
+    const ia = (inc.checks || []).indexOf(a), ib = (inc.checks || []).indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  const events = inc.events || [];
+  const cev = events.filter((e) => e.kind === "container");
+  const alerts = events.filter((e) => e.kind === "alert");
+  const service = (cev[0] && cev[0].service) || "server";
+  const time = (ts) => clock(new Date(ts));
+  const toInstance = (view) => { state.instance = inc.instance; savePrefs(); go(view); };
+  return el("section", { class: `inc-open ${inc.instance === "prod" ? "prod" : ""}`.trim() },
+    el("div", { class: "inc-top" },
+      el("div", { class: "inc-title" },
+        el("div", { class: "line" }, el("span", { class: `inst-tag ${inc.instance === "prod" ? "prod" : ""}`.trim() }, inc.instance),
+          inc.ongoing ? el("span", { class: "st bad" }, icon("warning-diamond", 13), t("incidents.ongoing"))
+            : el("span", { class: "st ok" }, icon("check-circle", 13), t("incidents.recovered"))),
+        el("h2", {}, t("overview.bannerRed", { check: (inc.checks || [])[0] || "?", detail: inc.first_detail || "" })),
+        el("div", { class: "meta" }, incidentMeta(inc))),
+      el("div", { class: "inc-actions" },
+        el("button", { class: "btn btn-primary", type: "button", onclick: () => toInstance("logs") }, icon("scroll", 14),
+          t("incidents.logsAround", { time: time(inc.start).slice(0, 5) })),
+        el("button", { class: "btn btn-secondary", type: "button", onclick: () => toInstance("containers") }, icon("cube", 14),
+          `lumi-${inc.instance}-${service}`),
+        el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("common.close"),
+                       onclick: () => openIncident(null) }, icon("x", 14)))),
+    el("div", { class: "inc-timeline" },
+      el("div", { class: "tl-row ticks" }, el("span"), el("div", { class: "tl-ticks" }, win.ticks.map((x) => el("span", {}, x)))),
+      lanes.map((name) => el("div", { class: "tl-row" }, el("span", { class: "tl-name" }, name),
+        el("div", { class: "tl-track" }, (inc.spans[name] || []).map(([a, b, st]) => {
+          const pos = placeSpan(a, b, win.t0, win.t1);
+          return el("span", { class: CELL_TONE[st] || "off", style: `left:${pos.left}%;width:${pos.width}%`,
+                              title: `${st} ${time(a)}–${b ? time(b) : t("incidents.ongoing")}` });
+        })))),
+      el("div", { class: "tl-row events" }, el("span", { class: "tl-name" }, t("incidents.events")),
+        el("div", { class: "tl-marks" }, eventMarks(inc, win).map((m) => el("div", { class: "tl-mark", style: `left:${m.left}%`,
+                                                                                         title: `${time(m.ts)} ${m.label}` },
+          el("span", { class: "tick" }), icon(m.icon, 14, m.tone), el("span", { class: "lbl" }, m.label)))))),
+    el("div", { class: "inc-lists" },
+      el("div", { class: "inc-list" }, el("div", { class: "k" }, t("incidents.containerEventsOf", { name: `lumi-${inc.instance}-${service}` })),
+        cev.length ? cev.map((e) => el("div", { class: "ev-row" }, el("span", { class: "mono dim" }, time(e.ts)),
+          el("span", { class: `mono ${e.what === "die" ? "bad" : e.what === "health" && e.status === "healthy" ? "ok" : ""}`.trim() },
+            e.what), el("span", {}, `${e.service ? `${e.service} · ` : ""}${containerEventText(e)}`)))
+          : el("p", { class: "u-none" }, t("incidents.noContainerEvents"))),
+      el("div", { class: "inc-list" }, el("div", { class: "k" }, t("incidents.alertsSent")),
+        alerts.length ? alerts.map((e) => el("div", { class: "ev-row al" }, el("span", { class: "mono dim" }, time(e.ts)),
+          el("span", {}, t(`incidents.alert.${e.what === "recovered" ? "recovered" : "failing"}`, { instance: inc.instance })),
+          el("span", { class: e.sent ? "" : "dim" }, e.sent ? t("incidents.sent") : t("incidents.held", { why: e.why || "—" }))))
+          : el("p", { class: "u-none" }, t("incidents.noAlertsSent")))));
+}
+
+async function renderIncidents() {
+  const range = INC_RANGES.includes(state.incRange) ? state.incRange : "30d";
+  const scopes = ["both", ...state.instances];
+  const scope = scopes.includes(state.incScope) ? state.incScope : "both";
+  const q = new URLSearchParams({ range, ...(scope === "both" ? {} : { instance: scope }) });
+  const [list, one] = await Promise.all([api(`/api/incidents?${q}`),
+    state.incident ? api(`/api/incidents/${encodeURIComponent(state.incident)}`).catch(() => null) : null]);
+  if (state.view !== "incidents") return;
+  if (state.incident && !one) { state.incident = null; setIncidentHash(); }  // gone from the store, or a stale link
+  const rows = list.incidents || [];
+  const pick = (key, v) => { state[key] = v; renderView(true); };
+  const seg = (name, values, current, key, label) => el("div", { class: "seg", role: "radiogroup", "aria-label": t(label) },
+    values.map((v) => el("label", { class: "seg-opt" }, el("input", { type: "radio", name, value: v,
+      ...(v === current ? { checked: "" } : {}), onchange: () => pick(key, v) }),
+      v === "both" ? t("incidents.both") : INC_RANGES.includes(v) ? t(`health.range.${v}`) : v)));
+  const red = rows.reduce((a, r) => a + (r.duration_s || 0), 0);
+  const open = rows.filter((r) => r.ongoing).length;
+  const toolbar = el("div", { class: "h-toolbar" }, seg("inc-scope", scopes, scope, "incScope", "incidents.scopeLabel"),
+    seg("inc-range", INC_RANGES, range, "incRange", "health.rangeLabel"),
+    el("span", { class: "h-next" }, `${plural("incidents.summaryN", rows.length, { n: rows.length, range: t(`health.range.${range}`) })}`
+      + ` · ${t("incidents.redTotal", { d: dur(red) })} · ${open ? t("incidents.openN", { n: open }) : t("incidents.noneOpen")}`));
+  const body = rows.length ? el("div", { class: "inc-table" },
+    el("div", { class: "inc-row head" }, ["inst", "started", "duration", "checks", "detail", "alerts"].map((c) =>
+      el("span", {}, t(`incidents.col.${c}`))), el("span")), rows.map(incidentRow))
+    : emptyState("warning-diamond", t("incidents.emptyTitle", { range: t(`health.range.${range}`) }), t("incidents.emptySub"),
+      range === "30d" ? t("incidents.show90") : null, () => pick("incRange", "90d"));
+  $("#incidents").replaceChildren(el("div", { class: "h inc" }, toolbar, body, one ? incidentPanel(one, Date.now()) : ""));
 }
 
 // --- views carried over from v2.10–v2.11 (their look is restyled in LUMI-344 / LUMI-345) ------------------------
@@ -1721,6 +2009,7 @@ async function enterApp() {
   const target = parseHash(location.hash, navIds(), state.agents.map((a) => a.id));
   if (target && target.agent) state.agent = target.agent;
   state.view = viewDef((target && target.view) || prefs.view || "overview").id;
+  if (state.view === "incidents") state.incident = hashId(location.hash);
   try { await refreshData(); } catch (e) { if (e.message === "401") return; }
   clearInterval(ticker);
   ticker = setInterval(tick, REFRESH_MS);

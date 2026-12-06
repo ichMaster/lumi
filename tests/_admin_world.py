@@ -214,3 +214,40 @@ def seven_containers(docker: FakeDocker, cpu: int = 1_000_000_000, system: int =
         for service in ct.SERVICES:
             docker.add(f"{project}-{service}", project, service, stats=docker_stats(cpu, system))
     docker.add("lumi-admin-admin", ct.PANEL_PROJECT, ct.PANEL_SERVICE, stats=docker_stats(cpu, system))
+
+
+# --- v5.2 (LUMI-350): an OOM-killed dev server, one incident with its container events and an alert ------------------
+
+
+def oom_incident_world(tmp_path: Path):
+    """A world whose dev server died OOM-killed (exit 137), was restarted by Docker and came back: one closed incident
+    with a die and a restart event and one sent alert. Returns the client (its clock is ``t[0]``), the world and ``t``."""
+    from fastapi.testclient import TestClient
+
+    app, cfg, runner, servers, health = build_world(tmp_path)
+    samples = app.state.samples
+    t = [NOW]
+    health.clock = samples.clock = lambda: t[0]
+    client = TestClient(create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: t[0],
+                                   background=False, samples=samples))
+
+    def run(n: int = 1) -> None:
+        for _ in range(n):
+            health.run_once()
+            samples.run()
+            t[0] += timedelta(minutes=1)
+
+    run()  # the first sample: no events yet
+    died = (t[0] - timedelta(seconds=4)).isoformat(timespec="seconds")
+    servers.down.add("dev")
+    runner.samples[("dev", "server")] = {"state": "exited", "finished_at": died, "exit_code": 137, "oom_killed": True}
+    run()
+    health.incidents.record_alert({"ts": t[0].isoformat(timespec="seconds"), "instance": "dev", "what": "failing",
+                                   "sent": True, "why": None})
+    runner.samples[("dev", "server")] = {"state": "running", "finished_at": died, "exit_code": 137,
+                                         "oom_killed": True, "started_at": t[0].isoformat(timespec="seconds"),
+                                         "restart_count": 1}
+    run(3)
+    servers.down.clear()
+    run(7)
+    return client, (cfg, runner, servers, health), t

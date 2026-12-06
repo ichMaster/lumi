@@ -412,6 +412,36 @@ def test_v5_2_a_stopped_dev_server_is_one_incident_and_each_health_range_answers
     assert client.get("/api/incidents/dev-nope", headers=AUTH).status_code == 404
 
 
+def test_v5_2_an_oom_killed_server_is_one_incident_with_its_events_and_the_last_day_names_it(tmp_path):
+    from datetime import datetime, timedelta
+
+    from tests._admin_world import oom_incident_world
+
+    client, _world, t = oom_incident_world(tmp_path)
+    [inc] = client.get("/api/incidents?instance=dev", headers=AUTH).json()["incidents"]
+    one = client.get(f"/api/incidents/{inc['id']}", headers=AUTH).json()
+    die = [e for e in one["events"] if e.get("kind") == "container" and e["what"] == "die"]
+    assert die and die[0]["oom"] is True and die[0]["exit_code"] == 137 and die[0]["service"] == "server"
+    assert one["alerts"] == 1 and inc["ongoing"] is False
+
+    feed = client.get("/api/events?hours=24", headers=AUTH)
+    assert feed.status_code == 200 and not any(v in feed.text for s in SECRETS.values() for v in s.values())
+    events = feed.json()["events"]
+    stamps = [e["ts"] for e in events]
+    assert [datetime.fromisoformat(s) for s in stamps] == sorted((datetime.fromisoformat(s) for s in stamps),
+                                                                  reverse=True)  # the newest first
+    kinds = {(e["kind"], e["what"]) for e in events}
+    assert {("incident", "recovered"), ("container", "die"), ("container", "restart"), ("alert", "failing")} <= kinds
+    assert all(e["instance"] == "dev" for e in events)
+    [row] = [e for e in events if e["kind"] == "incident"]
+    assert row["id"] == inc["id"] and row["checks"][0] == "server" and row["duration_s"] == inc["duration_s"]
+    assert [e for e in events if e["what"] == "die"][0]["oom"] is True
+    t[0] += timedelta(hours=30)
+    assert client.get("/api/events?hours=24", headers=AUTH).json()["events"] == []  # a day later: nothing new
+    assert client.get("/api/events?hours=0", headers=AUTH).status_code == 422
+    assert client.get("/api/events?hours=169", headers=AUTH).status_code == 422
+
+
 def test_v5_2_the_containers_and_the_box_over_the_fake_runner_with_stats(world):
     from tests._admin_world import docker_stats
 

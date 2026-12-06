@@ -293,3 +293,38 @@ class Incidents:
     def get(self, incident_id: str, now: datetime) -> dict | None:
         inc = next((i for i in self.all() if i.id == incident_id), None)
         return inc.public(now, events=self._joined(inc)) | {"ongoing": inc.ongoing} if inc is not None else None
+
+
+# --- the last day's events (the Overview's "Last 24 hours") ------------------------------------------------------------
+
+FEED_CONTAINER = ("die", "restart")  # a start or a health change follows one of these; the feed names the cause
+FEED_MAX = 200
+
+
+def feed(incidents: Iterable[Incident], container_events: Iterable[dict], *, since: datetime, now: datetime,
+         limit: int = FEED_MAX) -> list[dict]:
+    """The events between ``since`` and ``now``, newest first, each with its instance: one row per incident that
+    opened or closed in the window (or is still open), each container death (the exit code, an OOM kill named) and
+    restart, and each alert its incident sent or held. Pure."""
+
+    def inside(ts: Any) -> bool:
+        when = _when(ts)
+        return when is not None and since <= when <= now
+
+    out: list[dict] = []
+    for inc in incidents:
+        if inside(inc.start) or (inc.end and inside(inc.end)) or inc.ongoing:
+            out.append({"ts": inc.start if inside(inc.start) or not inc.end else inc.end, "instance": inc.instance,
+                        "kind": "incident", "what": "ongoing" if inc.ongoing else "recovered", "id": inc.id,
+                        "checks": list(inc.checks), "detail": inc.first_detail, "duration_s": inc.duration_s(now)})
+        for e in inc.events:
+            if e.get("kind") == "alert" and inside(e.get("ts")):
+                out.append({"ts": e["ts"], "instance": inc.instance, "kind": "alert", "what": e.get("what"),
+                            "sent": e.get("sent") is True, "why": e.get("why"), "id": inc.id})
+    for e in container_events:
+        if e.get("what") in FEED_CONTAINER and inside(e.get("ts")):
+            out.append({"ts": e["ts"], "instance": e.get("group"), "kind": "container", "what": e["what"],
+                        "service": e.get("service"), "exit_code": e.get("exit_code"), "oom": e.get("oom") is True,
+                        "count": e.get("count")})
+    out.sort(key=lambda r: _when(r["ts"]) or now, reverse=True)
+    return out[:limit]
