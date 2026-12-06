@@ -32,6 +32,7 @@ from admin import containers as ct
 from admin import edit as ed
 from admin import guard as gd
 from admin import health as hl
+from admin import history as hs
 from admin import readers as rd
 from admin import usage as us
 from admin.alerts import Alerts
@@ -40,6 +41,7 @@ from admin.registry import AdminConfig
 from core import settings as st
 
 STATIC = Path(__file__).resolve().parent / "static"
+INCIDENT_RANGES = {"30d": 30, "90d": 90}
 STATE_FIELDS = ("model", "provider", "profile", "mood", "theme", "session_id", "think_show", "stream_enabled")
 
 
@@ -163,8 +165,30 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                 "alerts": {k: status.get(k) for k in ("on", "why", "instances", "failing")}}
 
     @app.get("/api/health", dependencies=guarded)
-    def health_view() -> dict:
-        return health.snapshot()
+    def health_view(range: str = "24h") -> dict:  # noqa: A002 — the query's own name
+        """v5.2: the latest checks with each one's strip and uptime over the range, and each instance's summary."""
+        if range not in hs.RANGES:
+            raise HTTPException(status_code=422, detail=f"range must be one of {', '.join(hs.RANGES)}")
+        return health.snapshot(range)
+
+    # --- v5.2: incidents (LUMI-346) ----------------------------------------------------------------------------------
+
+    @app.get("/api/incidents", dependencies=guarded)
+    def incidents(instance: str | None = None, range: str = "30d") -> dict:  # noqa: A002
+        if instance:
+            instance_or_404(instance)
+        days = INCIDENT_RANGES.get(range)
+        if days is None:
+            raise HTTPException(status_code=422, detail=f"range must be one of {', '.join(INCIDENT_RANGES)}")
+        return {"incidents": health.incidents.listing(instance=instance or None, days=days, now=clock()),
+                "range": range}
+
+    @app.get("/api/incidents/{incident_id}", dependencies=guarded)
+    def incident(incident_id: str) -> dict:
+        found = health.incidents.get(incident_id, clock())
+        if found is None:
+            raise HTTPException(status_code=404, detail=f"unknown incident {incident_id!r}")
+        return found
 
     @app.get("/api/services", dependencies=guarded)
     def services() -> dict:

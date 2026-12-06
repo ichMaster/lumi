@@ -4,8 +4,10 @@ Each check is a pure function of the gathered :class:`Facts` → a :class:`Check
 ``red``, or ``off`` when the feature is off). The facts come from the read-only readers (``admin/readers.py``), two
 HTTP probes of the instance's server (``GET /v1/health``, ``GET /v1/state`` with its token) and the container
 states. **No paid call**: the model is judged from the ledgers only. The runner appends one row per instance per run
-to ``health.jsonl`` in the panel's own folder (never a data root), rotated at a size cap, and keeps a short
-history per check for the UI.
+to ``health.jsonl`` in the panel's own folder (never a data root).
+
+v5.2 (LUMI-346): the rows go through :class:`admin.history.HealthStore` (48 hours of minutes, 90 days of hourly
+rollups, uptime, the 48-cell strip) and each run steps the instance's incident (:class:`admin.incidents.Incidents`).
 """
 
 from __future__ import annotations
@@ -16,14 +18,15 @@ import logging
 import time
 import urllib.error
 import urllib.request
-from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from admin import history as hs
 from admin import readers as rd
+from admin.incidents import Incidents
 
 _log = logging.getLogger("lumi.admin.health")
 
@@ -216,24 +219,29 @@ def gather(inst: rd.Instance, now: datetime, *, http: Http, services: Callable[[
 
 
 class HealthRunner:
-    """Evaluate every instance's checks (every minute in :meth:`loop`); append ``health.jsonl``; keep a history."""
+    """Evaluate every instance's checks (every minute in :meth:`loop`); keep the history (``health.jsonl`` + the hourly
+    rollups) and the incidents in the panel's folder."""
 
     def __init__(self, instances: list[rd.Instance], history_path: Path, *, http: Http = urllib_http,
                  services: Callable[[rd.Instance], dict] = lambda inst: {},
                  clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
-                 keep: int = 60, max_bytes: int = 5_000_000,
-                 on_run: Callable[[dict[str, list[CheckResult]]], object] | None = None) -> None:
+                 on_run: Callable[[dict[str, list[CheckResult]]], object] | None = None,
+                 redact: Callable[[str, str], str] | None = None,
+                 events: Callable[[str, datetime, datetime], list[dict]] | None = None) -> None:
         self.instances = instances
         self.on_run = on_run  # v2.11: the alerts look at every run's results
         self.history_path = Path(history_path)
         self.http = http
         self.services = services
         self.clock = clock
-        self.max_bytes = max_bytes
+        self.redact = redact  # (instance, text) → text: an incident's first red detail is redacted
+        self.store = hs.HealthStore(self.history_path, clock=clock)
+        self.incidents = Incidents(self.history_path.parent, clock=clock, events=events)
         self.latest: dict[str, list[CheckResult]] = {}
-        self.history: dict[tuple[str, str], deque] = {}
-        self.keep = keep
         self.last_run: str | None = None
+
+    def _clean(self, instance: str, text: str) -> str:
+        return self.redact(instance, text) if self.redact is not None and text else text
 
     def run_once(self) -> dict[str, list[CheckResult]]:
         now = self.clock()
@@ -243,12 +251,12 @@ class HealthRunner:
             except Exception as exc:  # noqa: BLE001 — one instance's surprise never stops the others' checks
                 results = [CheckResult("server", RED, f"the checks failed: {type(exc).__name__}")]
             self.latest[inst.name] = results
-            for r in results:
-                self.history.setdefault((inst.name, r.name), deque(maxlen=self.keep)).append(
-                    (now.isoformat(timespec="seconds"), r.status))
-            self._append({"ts": now.isoformat(timespec="seconds"), "instance": inst.name,
-                          "checks": {r.name: r.status for r in results},
-                          "details": {r.name: r.detail for r in results}})
+            self.store.add({"ts": now.isoformat(timespec="seconds"), "instance": inst.name,
+                            "checks": {r.name: r.status for r in results},
+                            "details": {r.name: r.detail for r in results}})
+            self.incidents.observe(inst.name, now, {
+                r.name: (r.status, self._clean(inst.name, r.detail) if r.status == RED else "") for r in results})
+        self.store.maintain(now)
         self.last_run = now.isoformat(timespec="seconds")
         if self.on_run is not None:
             try:
@@ -257,21 +265,24 @@ class HealthRunner:
                 _log.warning("the alert hook failed", exc_info=False)
         return self.latest
 
-    def _append(self, row: dict) -> None:
-        try:
-            self.history_path.parent.mkdir(parents=True, exist_ok=True)
-            if self.history_path.exists() and self.history_path.stat().st_size > self.max_bytes:
-                self.history_path.replace(self.history_path.with_name(self.history_path.name + ".1"))
-            with self.history_path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except OSError:
-            pass  # the history is best-effort; the checks still show
-
-    def snapshot(self) -> dict[str, Any]:
-        """The latest results + each check's history, for the API."""
-        return {"last_run": self.last_run, "instances": {
-            name: [asdict(r) | {"history": list(self.history.get((name, r.name), ()))} for r in results]
-            for name, results in self.latest.items()}}
+    def snapshot(self, range_name: str = "24h") -> dict[str, Any]:
+        """The latest results with, per check, its recent minutes (``history``), its 48-cell ``strip`` and its
+        ``uptime`` over the range; per instance a ``summary`` (the checks per state and the uptime over 24 h, 7 d and
+        30 d). The figures end at the last run."""
+        now = (datetime.fromisoformat(self.last_run) if self.last_run else None) or self.clock()
+        span = hs.RANGES[range_name]
+        instances: dict[str, list] = {}
+        summary: dict[str, dict] = {}
+        for name, results in self.latest.items():
+            window = self.store.window(name, span, now)
+            per, _minutes, _red = hs.counts_of(window)
+            strips = hs.strip(window)
+            instances[name] = [asdict(r) | {"history": self.store.recent(name, r.name),
+                                            "strip": strips.get(r.name, [None] * hs.CELLS),
+                                            "uptime": hs.check_uptime(per.get(r.name, {}))} for r in results]
+            summary[name] = {s: sum(1 for r in results if r.status == s) for s in hs.STATES} | {
+                "uptime": {k: self.store.uptime(name, v, now)["instance"] for k, v in hs.RANGES.items()}}
+        return {"last_run": self.last_run, "range": range_name, "instances": instances, "summary": summary}
 
     async def loop(self, interval: float = 60.0) -> None:
         while True:

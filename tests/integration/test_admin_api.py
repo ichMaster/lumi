@@ -371,3 +371,42 @@ def test_v5_1_an_instance_outside_the_agent_is_a_404(tmp_path):
 def test_v5_1_the_v2_10_usage_route_still_answers(world):
     client, *_ = world
     assert client.get("/api/usage?instance=prod", headers=AUTH).json()["turns_today"] == 2
+
+
+def test_v5_2_a_stopped_dev_server_is_one_incident_and_each_health_range_answers(world):
+    from datetime import timedelta
+
+    from tests._admin_world import NOW
+
+    client, runner, servers, health = world
+    t = [NOW]
+    health.clock = lambda: t[0]
+
+    def run(n: int = 1) -> None:
+        for _ in range(n):
+            health.run_once()
+            t[0] += timedelta(minutes=1)
+
+    run()
+    servers.down.add("dev")
+    runner.act("dev", "server", "stop")
+    run(7)
+    servers.down.clear()
+    runner.act("dev", "server", "start")
+    run(6)
+    listing = client.get("/api/incidents?instance=dev", headers=AUTH).json()
+    [inc] = listing["incidents"]
+    assert inc["duration_s"] == 7 * 60 and inc["checks"][0] == "server" and inc["ongoing"] is False
+    assert client.get("/api/incidents?instance=prod&range=90d", headers=AUTH).json()["incidents"] == []
+    one = client.get(f"/api/incidents/{inc['id']}", headers=AUTH).json()
+    assert one["spans"]["server"][0][2] == "red" and one["first_detail"].startswith("down")
+    for rng in ("24h", "7d", "30d"):
+        data = client.get(f"/api/health?range={rng}", headers=AUTH).json()
+        dev = {c["name"]: c for c in data["instances"]["dev"]}
+        assert data["range"] == rng and len(dev["server"]["strip"]) == 48 and "red" in dev["server"]["strip"]
+        assert dev["server"]["uptime"] == 0.5 and data["summary"]["dev"]["uptime"]["24h"] == 0.5
+        assert data["summary"]["prod"]["uptime"]["24h"] == 1.0 and data["summary"]["dev"]["red"] == 0
+    assert client.get("/api/health?range=1y", headers=AUTH).status_code == 422
+    assert client.get("/api/incidents?range=7d", headers=AUTH).status_code == 422
+    assert client.get("/api/incidents?instance=staging", headers=AUTH).status_code == 404
+    assert client.get("/api/incidents/dev-nope", headers=AUTH).status_code == 404

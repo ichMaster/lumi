@@ -6,7 +6,8 @@
 3. no secret in any response **or in the audit log** — known secret values (the instances' ``secrets.yaml``, one
    planted into a log line, the admin token, and a value the panel itself sets) appear in no response body and not in
    ``audit.jsonl``;
-4. an invalid value, a stale preview and an unconfirmed prod write never reach a file.
+4. an invalid value, a stale preview and an unconfirmed prod write never reach a file;
+5. (v5.2) an incident's first red detail is redacted: a secret in a red check's detail never reaches the incidents.
 """
 
 from __future__ import annotations
@@ -49,6 +50,9 @@ CALLS = [
     ("GET", "/api/agents", None), ("GET", "/api/agents/lili/usage?range=30d", None),
     ("GET", "/api/agents/lili/usage.csv?range=month", None), ("GET", "/api/agents/lili/tools?range=7d&tool=x", None),
     ("GET", "/api/agents/lili/prod/usage", None), ("GET", "/api/agents/lili/dev/tools", None),
+    # v5.2 (LUMI-346) — the health history and the incidents
+    ("GET", "/api/health?range=7d", None), ("GET", "/api/health?range=30d", None), ("GET", "/api/incidents", None),
+    ("GET", "/api/incidents?instance=dev&range=90d", None), ("GET", "/api/incidents/dev-20990101-000000", None),
 ]
 
 
@@ -89,7 +93,8 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/usage.csv": "/api/agents/lili/usage.csv",
                  "/api/agents/{agent}/tools": "/api/agents/lili/tools",
                  "/api/agents/{agent}/{instance}/usage": "/api/agents/lili/prod/usage",
-                 "/api/agents/{agent}/{instance}/tools": "/api/agents/lili/dev/tools"}
+                 "/api/agents/{agent}/{instance}/tools": "/api/agents/lili/dev/tools",
+                 "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000"}
     assert {templates.get(r, r) for r in api_routes} <= called  # a new route must join CALLS (and this contract)
     for method, path, body in CALLS:
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic x"},
@@ -137,3 +142,26 @@ def test_4_an_invalid_stale_or_unconfirmed_write_never_reaches_a_file(world, pat
     r = _call(client, "POST", path, body, AUTH)
     assert r.status_code == 409, r.text
     assert {i.name: _fingerprint(i.root) for i in cfg.instances} == before
+
+
+def test_5_v5_2_a_secret_in_a_red_detail_never_reaches_an_incident(world, monkeypatch):
+    from admin import health as hl
+
+    client, app, cfg, _ = world
+    secret = all_secret_values()[0]  # prod's server token
+    real = hl.evaluate
+
+    def leaky(facts):
+        out = real(facts)
+        return [hl.CheckResult("server", hl.RED, f"down — {secret}") if r.name == "server" else r for r in out]
+
+    monkeypatch.setattr(hl, "evaluate", leaky)
+    runner = app.state.health
+    runner.run_once()
+    listing = client.get("/api/incidents", headers=AUTH)
+    ids = [i["id"] for i in listing.json()["incidents"]]
+    assert ids and secret not in listing.text
+    for incident_id in ids:
+        r = client.get(f"/api/incidents/{incident_id}", headers=AUTH)
+        assert r.status_code == 200 and secret not in r.text and "•••" in r.text
+    assert secret not in (cfg.home / "incidents-open.json").read_text(encoding="utf-8")

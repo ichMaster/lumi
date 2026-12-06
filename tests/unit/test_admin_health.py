@@ -129,12 +129,16 @@ def test_the_checks_make_no_paid_call(instances, tmp_path):
     assert http.urls and all(u.endswith(("/v1/health", "/v1/state")) for u in http.urls)
 
 
-def test_the_history_rotates_at_its_cap(instances, tmp_path):
+def test_v5_2_the_history_keeps_48_hours_not_a_size_cap(instances, tmp_path):
+    # v5.2 LUMI-346: the v2.10 rotation at 5 MB became a time bound — the rows of the last 48 hours stay
     path = tmp_path / "h.jsonl"
-    runner = h.HealthRunner(instances, path, http=FakeHttp(), clock=lambda: NOW, max_bytes=500)
-    for _ in range(5):
-        runner.run_once()
-    assert path.with_name("h.jsonl.1").exists() and path.stat().st_size < 2000
+    times = iter([NOW - timedelta(hours=50), NOW])
+    runner = h.HealthRunner(instances, path, http=FakeHttp(), clock=lambda: next(times))
+    runner.run_once()
+    runner.run_once()
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert {r["ts"] for r in rows} == {NOW.isoformat(timespec="seconds")} and len(rows) == 2
+    assert not path.with_name("h.jsonl.1").exists()
 
 
 def test_one_instance_failing_to_gather_never_stops_the_others(instances, tmp_path, monkeypatch):

@@ -79,6 +79,12 @@ class FakeServers:
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
 
 
+def redact_all(cfg: AdminConfig, text: str) -> str:
+    for inst in cfg.instances:
+        text = rd.redactor(inst)(text)
+    return text
+
+
 def build_world(tmp_path: Path):
     instances = tuple(build_instance(tmp_path / n, n) for n in ("prod", "dev"))
     lock = tmp_path / "deploy" / "agent.lock"  # v2.11: the deploy agent's lock, free unless a test holds it
@@ -90,8 +96,10 @@ def build_world(tmp_path: Path):
     runner.log_lines[("dev", "server")] = ["serving on 0.0.0.0:8766", f"oops {SECRETS['dev']['server.token']}"]
     servers = FakeServers()
     health = hl.HealthRunner(list(instances), cfg.home / "health.jsonl", http=servers,
-                             services=lambda inst: runner.list(inst.name), clock=lambda: NOW)
+                             services=lambda inst: runner.list(inst.name), clock=lambda: NOW,
+                             redact=lambda _name, text: redact_all(cfg, text))
     app = create_app(cfg, runner, health, http=servers, clock=lambda: NOW, background=False)
+    app.state.health = health
     return app, cfg, runner, servers, health
 
 

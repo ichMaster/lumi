@@ -25,18 +25,24 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real Docker
         raise SystemExit(f"Lumi admin — {problem}")
     runner = DockerRunner({i.name: i.project for i in cfg.instances})
     sender = TelegramSender(cfg.alerts.token, cfg.alerts.chat_id) if cfg.alerts.off_reason is None else None
-    alerts = Alerts(cfg.alerts, sender, redact=lambda name, text: rd.redactor(cfg.instance(name))(text)
-                    if cfg.instance(name) else text)
+
+    def redact(_name: str, text: str) -> str:  # every instance's secrets, as the audit does (a line may name either)
+        for inst in cfg.instances:
+            text = rd.redactor(inst)(text)
+        return text
+
+    alerts = Alerts(cfg.alerts, sender, redact=redact)
     rollups = Rollups(cfg.home, cfg.instances)  # v5.1: closes each finished day's usage after a health run
 
     def after_run(latest: dict) -> None:
         try:
-            alerts.observe(latest)
+            for event in alerts.observe(latest):  # v5.2: each alert sent or held goes on its incident
+                health.incidents.record_alert(event)
         finally:
             rollups.run()  # never raises
 
     health = hl.HealthRunner(list(cfg.instances), cfg.home / "health.jsonl",
-                             services=lambda inst: runner.list(inst.name), on_run=after_run)
+                             services=lambda inst: runner.list(inst.name), on_run=after_run, redact=redact)
     app = create_app(cfg, runner, health, alerts=alerts, rollups=rollups)
     import uvicorn
 
