@@ -165,7 +165,7 @@ def test_v5_1_every_string_key_the_page_uses_exists():
     js, strings = _js(), _strings()
     keys = set(re.findall(r'\bt\("([\w.]+)"', js))
     keys |= set(re.findall(r'"((?:nav|strip|common|overview|signin|switcher|state|settings|secrets|configHistory|'
-                           r'promote|actions|sections|healthView|containers|auditLog)\.(?!yaml")[\w.]+)"', js))
+                           r'promote|actions|sections|health|containers|auditLog)\.(?!yaml")[\w.]+)"', js))
     assert len(keys) > 60
     missing = sorted(k for k in keys if not _has(strings, k))
     assert not missing, missing
@@ -475,3 +475,134 @@ def test_v5_1_usage_and_tools_follow_both_instances_and_have_their_rail_entries(
     assert "/api/agents/${state.agent}/usage?range=" in js and "/api/agents/${state.agent}/tools?range=" in js
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     assert '<section id="tools" class="view" hidden></section>' in html and "usage-days" not in html
+
+
+# --- v5.2 LUMI-349: the Health view ------------------------------------------------------------------------------------
+
+
+def _health_answers(tmp_path):
+    """The real ``/api/health`` answer of the fixture world for each range, with a probe on prod and none on dev."""
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, build_world
+
+    app, _cfg, _runner, _servers, health = build_world(tmp_path)
+    health.run_once()
+    client = TestClient(app)
+    assert client.post("/api/health/prod/probe", headers=AUTH).status_code == 200
+    return {r: client.get(f"/api/health?range={r}", headers=AUTH).json() for r in ("24h", "7d", "30d")}
+
+
+def _health_script(answers, body):
+    import json
+
+    strings = json.dumps(_strings())
+    return (FAKE_DOM + (STATIC / "icons.js").read_text(encoding="utf-8") + f"\nconst STRINGS = {strings};\n"
+            + "const state = { versions: { prod: 'v5.1.0', dev: 'sha-14cecd1' }, probing: {}, nextRefresh: 0,"
+              " healthRange: '24h' };\n"
+            + _view_helpers("t", "el", "cellTone", "healthStrip", "uptimeText", "healthSummary", "probeLine",
+                            "checkLabel", "nextRefreshText", "healthToolbar", "checkRow", "healthPanel")
+            + "\nconst HEALTH_RANGES = ['24h', '7d', '30d'];\n"
+            + "const CELL_TONE = { green: 'ok', amber: 'warn', red: 'bad', off: 'off' };\n"
+            + "const LEGEND = ['green', 'amber', 'red', 'off', 'none'];\n"
+            + "const clock = (d) => d.toTimeString().slice(0, 8);\n"
+            + f"const answers = {json.dumps(answers)};\n" + body)
+
+
+def test_v5_2_the_health_view_renders_each_range_from_the_api_without_html(tmp_path):
+    from admin.health import THRESHOLDS
+
+    answers = _health_answers(tmp_path)
+    got = _node_eval(_health_script(answers, """
+const out = {};
+for (const [range, data] of Object.entries(answers)) {
+  const panels = Object.entries(data.instances).map(([name, checks]) => healthPanel(name, checks, data));
+  const nodes = [healthToolbar(range), ...panels].flatMap((p) => p.all());
+  out[range] = { html: nodes.some((n) => "innerHTML" in n.attrs), panels: panels.map((p) => {
+    const all = p.all();
+    const strips = all.filter((n) => n.className === "hstrip");
+    return { cls: p.className, text: p.textContent, rows: all.filter((n) => n.className === "h-row").length,
+             cells: strips.map((x) => x.children.length),
+             empty: strips.flatMap((x) => x.children).filter((c) => c.className === "empty").length,
+             buttons: all.filter((n) => n.tag === "button").map((b) => b.textContent.trim()) };
+  }) };
+}
+console.log(JSON.stringify(out));
+"""))
+    for range_, label in (("24h", "24 h"), ("7d", "7 d"), ("30d", "30 d")):
+        prod, dev = got[range_]["panels"]
+        assert got[range_]["html"] is False
+        assert prod["cls"] == "h-panel prod" and dev["cls"] == "h-panel"  # the red edge on prod only
+        for panel in (prod, dev):
+            assert panel["rows"] == 13 and panel["cells"] == [48] * 13
+            assert panel["buttons"] == ["Probe the model · costs 1 call"]  # the one control, and what it costs
+            assert f"uptime {label}" in panel["text"] and f"{label} ago" in panel["text"]
+            assert "deploy agent" in panel["text"] and "image drift" in panel["text"]
+            for threshold in THRESHOLDS.values():  # every check's threshold under its strip
+                assert threshold in panel["text"]
+            assert "%" in panel["text"]  # an uptime over the range
+        assert "v5.1.0" in prod["text"] and "sha-14cecd1" in dev["text"]
+        assert "answered in 4.1 s · gemini-3.1-pro-preview" in prod["text"] and "Last probe" in prod["text"]
+        assert "Not probed yet" in dev["text"]
+    assert got["7d"]["panels"][0]["empty"] > 0  # one run, a week's strip: the cells with no data are outlined
+
+
+def test_v5_2_the_health_helpers():
+    got = _node_eval(_health_script({}, """
+const strip = healthStrip(["green", "amber", "red", "off", null, "odd"]);
+console.log(JSON.stringify({
+  tones: strip.children.map((c) => c.className), titles: strip.children.map((c) => c.attrs.title),
+  up: [uptimeText(1), uptimeText(0.99999), uptimeText(0.9951), uptimeText(0), uptimeText(null)],
+  sum: [healthSummary({ green: 12, amber: 1, red: 0, off: 1 }), healthSummary({ green: 0, red: 2 }), healthSummary(null)],
+  probe: [probeLine(null), probeLine({ ts: "2026-11-10T15:00:00+02:00", ok: false, model: null, ms: null,
+                                       error: "LLMError" }).tone],
+  labels: [checkLabel("deploy"), checkLabel("drift"), checkLabel("server"), checkLabel("new-check")],
+  next: nextRefreshText(),
+}));
+"""))
+    assert got["tones"] == ["ok", "warn", "bad", "off", "empty", "empty"]
+    assert got["titles"] == ["green", "amber", "red", "off", "no data", "no data"]
+    assert got["up"] == ["100 %", "99.99 %", "99.51 %", "0.00 %", "—"]  # rounded down: never 100 with a red minute
+    assert got["sum"] == ["12 green · 1 amber · 1 off", "0 green · 2 red", "0 green"]
+    assert got["probe"][0]["icon"] == "circle-dashed" and "Not probed yet" in got["probe"][0]["text"]
+    assert got["probe"][1] == "bad"
+    assert got["labels"] == ["deploy agent", "image drift", "server", "new-check"]
+    assert got["next"] == "next refresh in 0 s"
+
+
+def test_v5_2_the_probing_state_and_the_one_route_that_probes():
+    js = _js()
+    got = _node_eval(_health_script({}, """
+state.probing.prod = true;
+const data = { range: "24h", summary: {}, probes: {}, instances: {} };
+const p = healthPanel("prod", [], data), d = healthPanel("dev", [], data);
+const btn = (x) => x.all().find((n) => n.tag === "button");
+console.log(JSON.stringify({ prod: p.textContent, prodDisabled: "disabled" in btn(p).attrs,
+  devDisabled: "disabled" in btn(d).attrs, spin: p.all().some((n) => (n.attrs.class || "").includes("spin")) }));
+"""))
+    assert "Probing the model — one real call…" in got["prod"]
+    assert got["prodDisabled"] is True and got["devDisabled"] is False and got["spin"] is True
+    assert js.count("/probe`") == 1 and "/api/health/${name}/probe" in _fn(js, "probeModel")
+    assert 'method: "POST"' in _fn(js, "probeModel")
+    assert "/api/health?range=${range}" in _fn(js, "renderHealth")
+    assert '<section id="health" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
+
+
+def test_v5_2_the_attention_strip_and_the_badges_read_the_new_snapshot(tmp_path):
+    import json
+
+    answers = _health_answers(tmp_path)
+    snap = answers["24h"]
+    snap["instances"]["dev"][0] |= {"status": "red", "detail": "connection refused"}
+    snap["summary"]["dev"] |= {"red": 1, "green": snap["summary"]["dev"]["green"] - 1}
+    snap["instances"]["dev"][0]["history"][-1][1] = "red"  # the run's newest minute, red since then
+    got = _node_eval("const TONE = { green: 'ok', amber: 'warn', red: 'bad', off: 'off' };\n" + _whole("runStart")
+                     + _whole("attentionItems") + _whole("railBadges") + f"\nconst health = {json.dumps(snap)};\n" + """
+const overview = { instances: [{ name: "prod", up: true, services: { server: "running" } },
+                               { name: "dev", up: true, services: { server: "running" } }] };
+const amber = Object.values(health.summary).reduce((a, s) => a + (s.amber || 0), 0);
+console.log(JSON.stringify({ items: attentionItems(health, overview), badges: railBadges(health, overview), amber }));
+""")
+    bad = [i for i in got["items"] if i["tone"] == "bad"]
+    assert bad[0]["inst"] == "dev" and bad[0]["detail"] == "connection refused" and bad[0]["since"]  # from the minutes
+    assert got["badges"]["health"] == {"n": 1 + got["amber"], "tone": "bad"}

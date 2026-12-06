@@ -603,3 +603,56 @@ button.u-tr:hover { background-color: color-mix(in srgb, var(--color-text) 5%, t
 .month-bars span.gap { background: none; box-shadow: inset 0 0 0 1px var(--chart-gap); }
 .month-meta { display: flex; flex-direction: column; gap: 3px; font: 12px var(--mono); color: var(--color-neutral-400); text-align: right; }
 @media (max-width: 720px) { .month-card { grid-template-columns: 1fr; } .month-meta { text-align: left; } }
+
+/* --- v5.2 LUMI-349: Health (design/v5/handoff/prototype/Health.dc.html) ----------------------------------------- */
+.h { display: flex; flex-direction: column; gap: 16px; padding: 16px 24px 40px; font-size: 13px; }
+.h-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.h-toolbar .seg-opt { padding: 5px 11px; font-size: 12.5px; }
+.h-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; font-size: 11.5px; color: var(--color-neutral-400); }
+.h-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.h-legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.h-next { margin-left: auto; font: 11.5px var(--mono); color: var(--color-neutral-500); white-space: nowrap; }
+.h-panels { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(560px, 100%), 1fr)); gap: 16px; align-items: start; }
+.h-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 8px 17px; border-radius: 8px;
+  background: var(--color-surface); box-shadow: inset 3px 0 0 var(--color-neutral-600); min-width: 0; }
+.h-panel.prod { box-shadow: inset 3px 0 0 var(--bad); }
+.h-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.h-head .inst-tag { font-size: 12px; padding: 1px 7px; border-radius: 4px; }
+.h-head .ver { font: 11.5px var(--mono); color: var(--color-neutral-400); }
+.h-head .sum { font-size: 12px; color: var(--color-neutral-300); }
+.h-uptime { margin-left: auto; display: flex; align-items: baseline; gap: 6px; }
+.h-uptime .k { font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-neutral-500); }
+.h-uptime .v { font: 500 17px var(--mono); }
+.h-probe { display: flex; align-items: center; gap: 10px; padding: 7px 9px; border-radius: 6px; background: var(--color-neutral-900); }
+.h-probe > .icon { flex: none; } .h-probe > .icon.ok { color: var(--ok); } .h-probe > .icon.bad { color: var(--bad); }
+.h-probe > .icon.off { color: var(--color-neutral-400); }
+.h-probe .txt { flex: 1; min-width: 0; font-size: 12px; color: var(--color-neutral-300); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.h-probe .btn { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; font-size: 12px; }
+.h-probe .btn .cost { font-size: 11px; color: var(--color-neutral-400); }
+.h-row { display: grid; grid-template-columns: 10px minmax(0, 1fr) minmax(150px, 200px) 58px; gap: 10px; align-items: center;
+  padding: 6px 0;
+  background-image: linear-gradient(to right, transparent, color-mix(in srgb, var(--color-text) 8%, transparent) 48px,
+    color-mix(in srgb, var(--color-text) 8%, transparent) calc(100% - 48px), transparent);
+  background-size: 100% 1px; background-repeat: no-repeat; background-position: top; }
+.h-row.head { padding: 4px 0 2px; background: none; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--color-neutral-500); }
+.h-row.head .axis { display: flex; justify-content: space-between; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.h-row > .dot { width: 9px; height: 9px; }
+.h-name { min-width: 0; display: flex; flex-direction: column; line-height: 1.35; }
+.h-name .n { font: 500 12.5px var(--mono); }
+.h-name .d { font-size: 12px; color: var(--color-neutral-400); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.h-name .d.warn { color: var(--warn); } .h-name .d.bad { color: var(--bad); }
+.h-cells { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.h-cells .th { font: 10.5px var(--mono); color: var(--color-neutral-500); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.h-up { font: 12px var(--mono); text-align: right; color: var(--color-neutral-300); }
+.h-row.head .h-up { font: inherit; color: inherit; }
+.hstrip { display: flex; gap: 1px; height: 13px; }
+.hstrip span { flex: 1; border-radius: 1px; }
+.hstrip .ok, .h-legend i.ok { background: color-mix(in srgb, var(--ok) 45%, transparent); }
+.hstrip .warn, .h-legend i.warn { background: var(--warn); }
+.hstrip .bad, .h-legend i.bad { background: var(--bad); }
+.hstrip .off, .h-legend i.off { background: var(--color-neutral-700); }
+.hstrip .empty { background: transparent; box-shadow: inset 0 0 0 1px var(--color-neutral-700); }
+.h-legend i.empty { background: transparent; box-shadow: inset 0 0 0 1px var(--color-neutral-600); }
+.toast.bad > .icon { color: var(--bad); }

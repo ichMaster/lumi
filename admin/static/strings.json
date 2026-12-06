@@ -213,7 +213,57 @@
     "probe": "Probe the model",
     "probeCost": "costs 1 call",
     "probing": "Probing the model — one real call…",
-    "nextRefresh": "next refresh in {s} s"
+    "nextRefresh": "next refresh in {s} s",
+    "rangeLabel": "Range",
+    "legend": {
+      "green": "green",
+      "amber": "amber",
+      "red": "red",
+      "off": "off",
+      "none": "no data"
+    },
+    "summary": {
+      "green": "{n} green",
+      "amber": "{n} amber",
+      "red": "{n} red",
+      "off": "{n} off"
+    },
+    "uptimeOver": "uptime {range}",
+    "checkDetail": "Check · detail",
+    "axis": "{ago} · {cell}",
+    "ago": {
+      "24h": "24 h ago",
+      "7d": "7 d ago",
+      "30d": "30 d ago"
+    },
+    "cell": {
+      "24h": "30 min a cell",
+      "7d": "3.5 h a cell",
+      "30d": "15 h a cell"
+    },
+    "now": "now",
+    "lastProbeOk": "Last probe {time} — answered in {s} · {model}",
+    "lastProbeFailed": "Last probe {time} — failed: {error}",
+    "neverProbed": "Not probed yet — a probe is one real call to the reply model",
+    "probedToast": "{instance}: the model answered in {s} · {model} — 1 call spent",
+    "probeFailedToast": "{instance}: the probe failed — {error}",
+    "emptyTitle": "No checks yet",
+    "emptySub": "The checks run once a minute; the first run lands within a minute of the panel’s start.",
+    "checks": {
+      "server": "server",
+      "state": "state",
+      "mood": "mood",
+      "model": "model",
+      "telegram": "telegram",
+      "scheduler": "scheduler",
+      "disk": "disk",
+      "marker": "marker",
+      "deploy": "deploy agent",
+      "archive": "archive",
+      "drift": "image drift",
+      "room": "room",
+      "voice": "voice"
+    }
   },
   "incidents": {
     "columns": [
@@ -688,19 +738,6 @@
       "mood": "Mood",
       "housekeeping": "Housekeeping",
       "voice": "Voice"
-    }
-  },
-  "healthView": {
-    "checked": "checked {when} — every minute, no model call",
-    "notYet": "not yet",
-    "alertsOn": "alerts on — {instances} → the admin bot",
-    "failingNow": "failing now: {instances}",
-    "alertsOff": "alerts are off",
-    "columns": {
-      "check": "Check",
-      "status": "Status",
-      "detail": "Detail",
-      "lastHour": "Last hour"
     }
   },
   "auditLog": {

@@ -18,11 +18,13 @@ const state = {
   instances: [], versions: {}, lastAction: null, data: { overview: null, health: null, alerts: null },
   lastOk: {}, nextRefresh: 0, loadedAt: null, agents: [DEFAULT_AGENT], agent: DEFAULT_AGENT.id, picker: false,
   usageRange: "30d", toolsRange: "30d", tool: null,  // v5.1 LUMI-345: the Usage and Tools views' choices
+  healthRange: "24h", probing: {},  // v5.2 LUMI-349: the Health view's range; the instances a probe is running on
 };
 let STRINGS = {};
 let dialogOpen = false;
 let toastTimer = null;
 let ticker = null;
+let countdown = null;  // v5.2: the Health view's "next refresh in N s", once a second
 
 // --- strings -------------------------------------------------------------------------------------------------
 function t(key, vars = {}) {  // a dotted key of strings.json, its {placeholders} filled; a missing key shows itself
@@ -155,10 +157,14 @@ function attentionItems(health, overview) {
   return out.sort((a, b) => (a.tone === b.tone ? 0 : a.tone === "bad" ? -1 : 1));
 }
 
-function railBadges(health, overview) {
+function railBadges(health, overview) {  // v5.2: the counts from each instance's summary when the snapshot has one
   const out = {};
-  const checks = Object.values((health && health.instances) || {}).flat();
-  const red = checks.filter((c) => c.status === "red").length, amber = checks.filter((c) => c.status === "amber").length;
+  let red = 0, amber = 0;
+  for (const [name, checks] of Object.entries((health && health.instances) || {})) {
+    const s = health.summary && health.summary[name];
+    red += s ? s.red || 0 : checks.filter((c) => c.status === "red").length;
+    amber += s ? s.amber || 0 : checks.filter((c) => c.status === "amber").length;
+  }
   if (red + amber) out.health = { n: red + amber, tone: red ? "bad" : "warn" };
   const down = ((overview && overview.instances) || []).flatMap((i) => Object.values(i.services || {}))
     .filter((s) => s !== "running").length;
@@ -304,9 +310,10 @@ function confirmDialog({ instance, title, body = "", diff = [], action, typed = 
 
 function hideToast() { clearTimeout(toastTimer); $("#toast-root").replaceChildren(); }
 
-function showToast(message) {
+function showToast(message, tone = "ok") {  // "bad": a failure, with its own icon and color
   clearTimeout(toastTimer);
-  $("#toast-root").replaceChildren(el("div", { class: "toast", role: "status" }, icon("check-circle-fill", 16),
+  $("#toast-root").replaceChildren(el("div", { class: `toast ${tone}`, role: "status" },
+    icon(tone === "bad" ? "x-circle" : "check-circle-fill", 16),
     el("span", {}, message), el("button", { class: "btn btn-ghost", type: "button", "aria-label": t("common.dismiss"),
                                            onclick: hideToast }, icon("x", 14))));
   toastTimer = setTimeout(hideToast, 4200);
@@ -658,23 +665,127 @@ function monthCard(usage) {
         el("span", {}, t("overview.previousLine", { month: m.previous_label, value: usd(m.previous) })))));
 }
 
-// --- views carried over from v2.10–v2.11 (their look is restyled in LUMI-344 / LUMI-345) ------------------------
-async function renderHealth() {
-  const data = await api("/api/health");
-  const al = await api("/api/alerts");
-  const alerts = al.on ? t("healthView.alertsOn", { instances: al.instances.join(", ") })
-    + (al.failing.length ? ` · ${t("healthView.failingNow", { instances: al.failing.join(", ") })}` : "")
-    : (al.why || t("healthView.alertsOff"));
-  const cards = Object.entries(data.instances).map(([name, checks]) => el("div",
-    { class: `card ${name === "prod" ? "prod" : ""}` }, el("h2", {}, name),
-    el("table", {}, el("tr", {}, ["check", "status", "detail", "lastHour"].map((h) => el("th", {}, t(`healthView.columns.${h}`)))),
-      checks.map((c) => el("tr", {}, el("td", {}, c.name), el("td", {}, badge(c.status)), el("td", { class: "detail" }, c.detail),
-        el("td", {}, el("span", { class: "strip-cells" },
-          c.history.slice(-60).map(([ts, s]) => el("i", { class: s, title: `${ts} ${s}` })))))))));
-  $("#health").replaceChildren(el("p", { class: "muted" }, t("healthView.checked", { when: data.last_run ?? t("healthView.notYet") })
-    + ` · ${alerts}`), el("div", { class: "grid" }, cards));
+// --- the Health view (v5.2 LUMI-349, design/v5/handoff/prototype/Health.dc.html) ---------------------------------
+// Each instance's checks with the threshold, a 48-cell strip over the chosen range and the uptime over it, and the
+// model probe: the one control here that makes a paid call, and its button says so.
+const HEALTH_RANGES = ["24h", "7d", "30d"];
+const CELL_TONE = { green: "ok", amber: "warn", red: "bad", off: "off" };  // a cell's state → its class; none → empty
+const LEGEND = ["green", "amber", "red", "off", "none"];
+
+function cellTone(s) {
+  return CELL_TONE[s] || "empty";
 }
 
+function healthStrip(cells) {  // the 48 cells, oldest first; a cell with no data is outlined, never painted green
+  return el("div", { class: "hstrip" }, (cells || []).map((s) => {
+    const tone = cellTone(s);
+    return el("span", { class: tone, title: t(`health.legend.${tone === "empty" ? "none" : s}`) });
+  }));
+}
+
+function uptimeText(r) {  // 0..1 → "99.93 %" (rounded down, so a red minute never shows as 100), none → "—"
+  if (r == null) return "—";
+  return r >= 1 ? "100 %" : `${(Math.floor(r * 10000) / 100).toFixed(2)} %`;
+}
+
+function healthSummary(summary) {  // "12 green · 1 amber · 1 off": green always, the others when there are some
+  const s = summary || {};
+  return ["green", "amber", "red", "off"].filter((k) => k === "green" || s[k])
+    .map((k) => t(`health.summary.${k}`, { n: s[k] || 0 })).join(" · ");
+}
+
+function probeLine(p) {  // the probe bar's text from an instance's last probe (or none yet)
+  if (!p) return { tone: "off", icon: "circle-dashed", text: t("health.neverProbed") };
+  const time = p.ts ? clock(new Date(p.ts)).slice(0, 5) : "—";
+  return p.ok ? { tone: "ok", icon: "check-circle", text: t("health.lastProbeOk", { time, s: ms(p.ms), model: p.model || "—" }) }
+    : { tone: "bad", icon: "x-circle", text: t("health.lastProbeFailed", { time, error: p.error || "—" }) };
+}
+
+function checkLabel(name) {  // "deploy" → "deploy agent"; a check the page doesn't know keeps its own name
+  const label = t(`health.checks.${name}`);
+  return label === `health.checks.${name}` ? name : label;
+}
+
+function nextRefreshText() {
+  return t("health.nextRefresh", { s: Math.max(0, Math.round((state.nextRefresh - Date.now()) / 1000)) });
+}
+
+function healthToolbar(range) {
+  const pick = (r) => { state.healthRange = r; renderView(true); };
+  return el("div", { class: "h-toolbar" },
+    el("div", { class: "seg", role: "radiogroup", "aria-label": t("health.rangeLabel") }, HEALTH_RANGES.map((r) =>
+      el("label", { class: "seg-opt" }, el("input", { type: "radio", name: "range-health", value: r,
+                                                       ...(r === range ? { checked: "" } : {}), onchange: () => pick(r) }),
+        t(`health.range.${r}`)))),
+    el("div", { class: "h-legend" }, LEGEND.map((k) => el("span", {},
+      el("i", { class: cellTone(k === "none" ? null : k) }), t(`health.legend.${k}`)))),
+    el("span", { id: "health-next", class: "h-next" }, nextRefreshText()));
+}
+
+function checkRow(c) {
+  const tone = CELL_TONE[c.status] || "off";
+  return el("div", { class: "h-row" },
+    el("span", { class: `dot ${tone}`, title: c.status }),
+    el("div", { class: "h-name" }, el("span", { class: "n" }, checkLabel(c.name)),
+      el("span", { class: `d ${tone === "warn" || tone === "bad" ? tone : ""}`.trim(), title: c.detail || "" }, c.detail || "")),
+    el("div", { class: "h-cells" }, healthStrip(c.strip), el("span", { class: "th", title: c.threshold || "" }, c.threshold || "")),
+    el("span", { class: "h-up" }, c.status === "off" ? "—" : uptimeText(c.uptime)));
+}
+
+function healthPanel(name, checks, data) {
+  const range = data.range;
+  const summary = (data.summary || {})[name] || {};
+  const probing = !!state.probing[name];
+  const p = probing ? { tone: "off", icon: "circle-notch", text: t("health.probing") }
+    : probeLine((data.probes || {})[name]);
+  return el("section", { class: `h-panel ${name === "prod" ? "prod" : ""}`.trim() },
+    el("div", { class: "h-head" },
+      el("span", { class: `inst-tag ${name === "prod" ? "prod" : ""}`.trim() }, name),
+      el("span", { class: "ver" }, state.versions[name] || "—"),
+      el("span", { class: "sum" }, healthSummary(summary)),
+      el("div", { class: "h-uptime" }, el("span", { class: "k" }, t("health.uptimeOver", { range: t(`health.range.${range}`) })),
+        el("span", { class: "v" }, uptimeText((summary.uptime || {})[range])))),
+    el("div", { class: "h-probe" },
+      icon(p.icon, 15, `${p.tone}${probing ? " spin" : ""}`),
+      el("span", { class: "txt", title: p.text }, p.text),
+      el("button", { class: "btn btn-secondary", type: "button", ...(probing ? { disabled: "" } : {}),
+                     onclick: () => probeModel(name) },
+        icon("heartbeat", 14), t("health.probe"), el("span", { class: "cost" }, `· ${t("health.probeCost")}`))),
+    el("div", { class: "h-row head" }, el("span"), el("span", {}, t("health.checkDetail")),
+      el("span", { class: "axis" }, el("span", {}, t("health.axis", { ago: t(`health.ago.${range}`),
+                                                                    cell: t(`health.cell.${range}`) })),
+        el("span", {}, t("health.now"))),
+      el("span", { class: "h-up" }, t("health.uptime"))),
+    checks.map(checkRow));
+}
+
+async function probeModel(name) {  // POST once; the button is disabled while it runs, the answer comes as a toast
+  if (state.probing[name]) return;
+  state.probing[name] = true;
+  if (state.view === "health") refresh();
+  try {
+    const r = await api(`/api/health/${name}/probe`, { method: "POST" });
+    showToast(r.ok ? t("health.probedToast", { instance: name, s: ms(r.ms), model: r.model || "—" })
+      : t("health.probeFailedToast", { instance: name, error: r.error || "—" }), r.ok ? "ok" : "bad");
+  } catch (e) {
+    if (e.message !== "401") showToast(t("health.probeFailedToast", { instance: name, error: e.message }), "bad");
+  } finally {
+    delete state.probing[name];
+    if (state.view === "health") refresh();
+  }
+}
+
+async function renderHealth() {
+  const range = HEALTH_RANGES.includes(state.healthRange) ? state.healthRange : "24h";
+  const data = await api(`/api/health?range=${range}`);
+  if (state.view !== "health") return;
+  const panels = Object.entries(data.instances || {});
+  $("#health").replaceChildren(el("div", { class: "h" }, healthToolbar(range), panels.length
+    ? el("div", { class: "h-panels" }, panels.map(([name, checks]) => healthPanel(name, checks, data)))
+    : emptyState("heartbeat", t("health.emptyTitle"), t("health.emptySub"))));
+}
+
+// --- views carried over from v2.10–v2.11 (their look is restyled in LUMI-344 / LUMI-345) ------------------------
 async function renderServices() {
   const all = await api("/api/services");
   const name = state.instance;
@@ -1580,6 +1691,7 @@ function logout(reason) {
   sessionStorage.removeItem(TOKEN_KEY);
   state.token = "";
   clearInterval(ticker);
+  clearInterval(countdown);
   $("#app").hidden = true; $("#login").hidden = false;
   loginMessage(reason || "");
 }
@@ -1612,6 +1724,8 @@ async function enterApp() {
   try { await refreshData(); } catch (e) { if (e.message === "401") return; }
   clearInterval(ticker);
   ticker = setInterval(tick, REFRESH_MS);
+  clearInterval(countdown);
+  countdown = setInterval(() => { const n = $("#health-next"); if (n) n.textContent = nextRefreshText(); }, 1000);
   go(state.view, { push: false });
 }
 
