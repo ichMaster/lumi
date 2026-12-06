@@ -12,6 +12,7 @@ const UI_KEY = "lumi-admin-ui";  // the view, the instance and the theme — a p
 const REFRESH_MS = 30000;
 // Until the registry names its agents (LUMI-342: GET /api/agents), the one agent the box runs.
 const DEFAULT_AGENT = { id: "lili", name: "Lili", instances: ["prod", "dev"] };
+const PANEL_GROUP = "box";  // the panel's own container's group in /api/containers (admin/containers.py)
 
 const state = {
   token: sessionStorage.getItem(TOKEN_KEY) || "", view: "overview", instance: "dev", theme: "dark",
@@ -20,6 +21,7 @@ const state = {
   usageRange: "30d", toolsRange: "30d", tool: null,  // v5.1 LUMI-345: the Usage and Tools views' choices
   healthRange: "24h", probing: {},  // v5.2 LUMI-349: the Health view's range; the instances a probe is running on
   incScope: "both", incRange: "30d", incident: null,  // v5.2 LUMI-350: the Incidents view's filters, the opened one
+  ctRange: "24h", container: null,  // v5.2 LUMI-351: the Containers view's range, the opened one ("dev/server")
 };
 let STRINGS = {};
 let dialogOpen = false;
@@ -76,7 +78,7 @@ const NAV = {
     { name: "nav.groups.operations", items: [
       { id: "health", label: "nav.views.health", icon: "heartbeat", both: true, section: "health" },
       { id: "incidents", label: "nav.views.incidents", icon: "warning-diamond", both: true, section: "incidents" },
-      { id: "containers", label: "nav.views.containers", icon: "cube", section: "services" },
+      { id: "containers", label: "nav.views.containers", icon: "cube", both: true, section: "services" },
       { id: "logs", label: "nav.views.logs", icon: "scroll", section: "logs" }] },
     { name: "nav.groups.configuration", items: [
       { id: "settings", label: "nav.views.settings", icon: "sliders-horizontal", section: "settings" },
@@ -479,7 +481,7 @@ function setInstance(name) {
   if (!viewDef(state.view).both) renderView(true);
 }
 
-const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderServices,
+const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderContainers,
                 logs: renderLogs,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSections };
@@ -539,21 +541,31 @@ async function loadAgents() {  // the registry's agents once LUMI-342 serves the
 }
 
 // --- views: the Overview (v5.1) --------------------------------------------------------------------------------
-function boxStrip(box, instances) {
+function boxStrip(box, instances, series) {  // v5.2: the kernel, the cores, the load's last day, the running containers
   const services = instances.flatMap((i) => Object.values(i.services || {}));
-  const running = services.filter((s) => s === "running").length;
+  const running = box && box.running != null ? box.running : services.filter((s) => s === "running").length;
+  const total = box && box.total != null ? box.total : services.length;
   const restarting = services.filter((s) => s === "restarting").length;
   const disk = Object.values((box && box.disks) || {})[0];
   const mem = box && box.memory;
   const usedMem = mem && mem.total != null && mem.available != null ? mem.total - mem.available : null;
+  const loads = ((series && series.points) || []).map((p) => (p && p.load != null ? { v: p.load } : { gap: true }));
+  const loadTop = Math.max(0.1, ...loads.filter((p) => !p.gap).map((p) => p.v)) * 1.1;
+  const spark = svgEl("svg", { viewBox: "0 0 120 18", preserveAspectRatio: "none", class: "load-spark", role: "img",
+                               "aria-label": t("overview.loadSpark") });
+  runPaths(loads, "v", 120, 16, loadTop).forEach((d) => spark.append(svgEl("path", { d, transform: "translate(0,1)" })));
+  const kernel = box && box.kernel ? String(box.kernel).split(".").slice(0, 2).join(".") : null;
+  const sub = [kernel ? t("overview.kernel", { kernel }) : "", box && box.cores ? plural("overview.cores", box.cores, { n: box.cores }) : "",
+               box && box.uptime_s != null ? t("overview.boxSub", { d: dur(box.uptime_s) }) : ""].filter(Boolean).join(" · ");
   const cell = (label, ...rest) => el("div", { class: "box-cell" }, el("div", { class: "label" }, label), rest);
   return el("section", { class: "box-strip" },
     cell(t("overview.box"), el("div", { class: "name" }, location.hostname),
-      el("div", { class: "meta" }, box && box.uptime_s != null ? t("overview.boxSub", { d: dur(box.uptime_s) }) : "")),
+      el("div", { class: "meta", title: (box && box.kernel) || "" }, sub)),
     cell(t("overview.load"), el("div", { class: "row-baseline" },
       el("span", { class: "big" }, box && box.load ? box.load[0].toFixed(2) : "—"),
       el("span", { class: "small" }, box && box.load ? t("overview.loadSub", { five: box.load[1].toFixed(2),
-                                                                                fifteen: box.load[2].toFixed(2) }) : ""))),
+                                                                                fifteen: box.load[2].toFixed(2) }) : "")),
+      spark),
     cell(t("overview.memory"), el("div", { class: "row-baseline" },
       el("span", { class: "big" }, usedMem == null ? "—" : (usedMem / 1e9).toFixed(1)),
       el("span", { class: "small" }, mem ? t("overview.memoryOf", { total: gb(mem.total) }) : "")),
@@ -563,9 +575,9 @@ function boxStrip(box, instances) {
       el("span", { class: "small" }, disk ? t("overview.diskFree", { total: gb(disk.total) }) : "")),
       el("div", { class: "bar" }, el("span", { style: `width:${disk ? 100 - Math.round(disk.free / disk.total * 100) : 0}%` }))),
     cell(t("overview.docker"), el("div", { class: "row-baseline" }, el("span", { class: "big" }, String(running)),
-      el("span", { class: "small" }, t("overview.dockerOf", { n: services.length }))),
-      el("div", { class: `meta ${services.length - running ? "bad" : ""}`.trim() },
-        t("overview.dockerSub", { stopped: services.length - running - restarting, restarting }))));
+      el("span", { class: "small" }, t("overview.dockerOf", { n: total }))),
+      el("div", { class: `meta ${total - running ? "bad" : ""}`.trim() },
+        t("overview.dockerSub", { stopped: Math.max(0, total - running - restarting), restarting }))));
 }
 
 function instanceCard(inst, alerts, incidents) {
@@ -680,12 +692,12 @@ async function renderOverview() {
     $("#overview").replaceChildren(emptyState("squares-four", t("overview.instances"), t("common.unreachable.never")));
     return;
   }
-  const [usage, feed] = await Promise.all([api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null),
-    api("/api/events?hours=24").catch(() => null)]);
+  const [usage, feed, boxDay] = await Promise.all([api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null),
+    api("/api/events?hours=24").catch(() => null), api("/api/box?range=24h").catch(() => null)]);
   if (state.view !== "overview") return;
   const month = usage ? usage.month : null;
   $("#overview").replaceChildren(el("div", { class: "ov" },
-    boxStrip(data.box, instances),
+    boxStrip(data.box, instances, boxDay && boxDay.series),
     el("section", {}, el("div", { class: "ov-head" }, el("h2", {}, t("overview.instances")),
       el("span", { class: "sub" }, t("overview.checksRefresh"))),
       el("div", { class: "cards", style: "margin-top:10px" },
@@ -726,7 +738,7 @@ function last24h(feed) {
   const now = new Date();
   const open = (e, row) => {
     if (row.id) state.incident = row.id;
-    if (row.to === "containers" && state.instances.includes(e.instance)) { state.instance = e.instance; savePrefs(); }
+    if (row.to === "containers" && e.service) state.container = `${e.instance}/${e.service}`;
     go(row.to);
   };
   return el("section", { class: "last24" },
@@ -1003,7 +1015,12 @@ function incidentPanel(inc, now) {
   const alerts = events.filter((e) => e.kind === "alert");
   const service = (cev[0] && cev[0].service) || "server";
   const time = (ts) => clock(new Date(ts));
-  const toInstance = (view) => { state.instance = inc.instance; savePrefs(); go(view); };
+  const toInstance = (view) => {
+    state.instance = inc.instance;
+    if (view === "containers") state.container = `${inc.instance}/${service}`;
+    savePrefs();
+    go(view);
+  };
   return el("section", { class: `inc-open ${inc.instance === "prod" ? "prod" : ""}`.trim() },
     el("div", { class: "inc-top" },
       el("div", { class: "inc-title" },
@@ -1073,21 +1090,165 @@ async function renderIncidents() {
   $("#incidents").replaceChildren(el("div", { class: "h inc" }, toolbar, body, one ? incidentPanel(one, Date.now()) : ""));
 }
 
-// --- views carried over from v2.10–v2.11 (their look is restyled in LUMI-344 / LUMI-345) ------------------------
-async function renderServices() {
-  const all = await api("/api/services");
-  const name = state.instance;
-  const rows = Object.entries(all[name] || {}).map(([service, info]) => el("tr", {},
-    el("td", {}, service), el("td", {}, badge(info.state === "running" ? "green" : info.state === "restarting" ? "amber"
-      : info.state === "unknown" ? "off" : "red", info.state)),
-    el("td", {}, info.uptime_s == null ? "—" : dur(info.uptime_s)), el("td", {}, String(info.restart_count ?? "—")),
-    el("td", {}, info.image ?? "—"),
-    el("td", { class: "actions" }, ["start", "stop", "restart"].map((a) =>
-      el("button", { onclick: () => act(name, service, a) }, t(`containers.${a}`))))));
-  const cols = ["service", "state", "up", "restarts", "image", "actions"];
-  $("#services").replaceChildren(el("div", { class: `card ${name === "prod" ? "prod" : ""}` }, el("h2", {}, name),
-    el("table", {}, el("tr", {}, cols.map((h) => el("th", {}, t(`containers.table.${h}`)))),
-      rows), actionLine()));
+// --- the Containers view (v5.2 LUMI-351, design/v5/handoff/prototype/Containers.dc.html) ---------------------------
+// The box's seven containers (prod's, dev's and the panel's own) with their last day in sparklines, and one opened with
+// its four charts over 24 h or 7 d and its facts. Start / Stop / Restart go through the v2.10 route (prod typed); the
+// panel's own container shows no actions. A gap in the data is drawn as a gap.
+const CT_RANGES = ["24h", "7d"];
+
+function stateTone(st) {  // a container's state → its dot
+  return st === "running" ? "ok" : st === "restarting" ? "warn" : st === "unknown" || st === "missing" || !st ? "off" : "bad";
+}
+
+function lastExit(code, oom, running) {  // "137 · OOM killed"; a running container that never exited → "—"
+  if (oom) return `${code ?? "?"} · ${t("incidents.oom")}`;
+  return !running || code ? String(code ?? "—") : "—";
+}
+
+function sparkSvg(values, top, limitLine) {  // 80 × 20; null points are gaps; the memory one has its limit dashed on top
+  const rows = (values || []).map((v) => (v == null ? { gap: true } : { v }));
+  const svg = svgEl("svg", { viewBox: "0 0 80 20", width: 80, height: 20, class: "spark-svg", "aria-hidden": "true" });
+  if (limitLine) svg.append(svgEl("line", { x1: 0, x2: 80, y1: 2, y2: 2, class: "limit" }));
+  runPaths(rows, "v", 80, 18, Math.max(1e-9, top)).forEach((d) => svg.append(svgEl("path", { d, class: "line", transform: "translate(0,1)" })));
+  return svg;
+}
+
+const perSecond = (n, step) => (n == null ? null : n / step);
+
+function seriesRows(series) {  // the API's points → chart rows (CPU's p5 / median / p95 named; the I/O sums per second)
+  const step = (series && series.step_s) || 60;
+  return ((series && series.points) || []).map((p) => (p == null ? { gap: true } : {
+    p5: p.cpu ? p.cpu[0] : null, median: p.cpu ? p.cpu[1] : null, p95: p.cpu ? p.cpu[2] : null, mem: p.mem,
+    limit: p.limit, rx: perSecond(p.rx, step), tx: perSecond(p.tx, step), rd: perSecond(p.rd, step),
+    wr: perSecond(p.wr, step) }));
+}
+
+function latest(rows, key) {  // the newest value of a key (the last point with one)
+  for (let i = rows.length - 1; i >= 0; i--) if (!rows[i].gap && rows[i][key] != null) return rows[i][key];
+  return null;
+}
+
+// One chart (a 96 px viewBox SVG): line a solid, line b dashed, an optional band; scaled to its own maximum.
+function ctChart({ title, now, rows, a, b, band, fmt, range }) {
+  const W = 300, H = 96;
+  const keys = [a.key, b && b.key, band && band[1]].filter(Boolean);
+  const values = rows.flatMap((r) => (r.gap ? [] : keys.map((k) => r[k]))).filter((v) => v != null);
+  const max = values.length ? Math.max(...values) : 0;
+  const top = Math.max(1e-9, max * 1.1);
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", class: "ct-svg", role: "img",
+                             "aria-label": title });
+  [24, 48, 72].forEach((y) => svg.append(svgEl("line", { x1: 0, x2: W, y1: y, y2: y, class: "grid" })));
+  if (band) bandPaths(rows, band[0], band[1], W, H, top).forEach((d) => svg.append(svgEl("path", { d, class: "band" })));
+  if (b) runPaths(rows, b.key, W, H, top).forEach((d) => svg.append(svgEl("path", { d, class: "line-b" })));
+  runPaths(rows, a.key, W, H, top).forEach((d) => svg.append(svgEl("path", { d, class: "line-a" })));
+  const second = b || (band ? { label: t("containers.chart.band") } : null);
+  return el("div", { class: "ct-chart" },
+    el("div", { class: "ct-head" }, el("span", { class: "t" }, title), el("span", { class: "now" }, now),
+      el("span", { class: "legend" }, el("span", {}, el("i", { class: "a" }), a.label),
+        second ? el("span", {}, el("i", { class: "b" }), second.label) : "")),
+    el("div", { class: "ct-plot" }, svg, el("span", { class: "max" }, values.length ? fmt(max) : t("containers.noData"))),
+    el("div", { class: "ct-axis" }, el("span", {}, t(`health.ago.${range}`)), el("span", {}, t(`containers.mid.${range}`)),
+      el("span", {}, t("health.now"))));
+}
+
+function ctCharts(series, range) {
+  const rows = seriesRows(series);
+  const rateText = (v) => (v == null ? "—" : `${bytes(v)}/s`);
+  const pct = (v) => (v == null ? "—" : `${v.toFixed(1)} %`);
+  return el("div", { class: "ct-charts" },
+    ctChart({ title: t("containers.chart.cpu"), rows, range, fmt: pct, a: { key: "median", label: t("containers.chart.median") },
+              band: ["p5", "p95"], now: t("containers.chart.cpuNow", { now: pct(latest(rows, "median")), p95: pct(latest(rows, "p95")) }) }),
+    ctChart({ title: t("containers.chart.memory"), rows, range, fmt: bytes, a: { key: "mem", label: t("containers.chart.used") },
+              b: { key: "limit", label: t("containers.chart.limit") },
+              now: `${bytes(latest(rows, "mem"))} / ${bytes(latest(rows, "limit"))}` }),
+    ctChart({ title: t("containers.chart.network"), rows, range, fmt: rateText, a: { key: "rx", label: "rx" },
+              b: { key: "tx", label: "tx" },
+              now: t("containers.chart.netNow", { rx: rateText(latest(rows, "rx")), tx: rateText(latest(rows, "tx")) }) }),
+    ctChart({ title: t("containers.chart.disk"), rows, range, fmt: rateText, a: { key: "wr", label: t("containers.chart.write") },
+              b: { key: "rd", label: t("containers.chart.read") },
+              now: t("containers.chart.diskNow", { rd: rateText(latest(rows, "rd")), wr: rateText(latest(rows, "wr")) }) }));
+}
+
+function containerRow(group, c) {
+  const key = `${group}/${c.service}`;
+  const sp = c.spark || {};
+  const cpuTop = Math.max(1, ...(sp.cpu || []).filter((v) => v != null));
+  const memTop = sp.limit || Math.max(1, ...(sp.mem || []).filter((v) => v != null));
+  return el("button", { class: `ct-row ${state.container === key ? "sel" : ""}`.trim(), type: "button",
+                        onclick: () => openContainer(state.container === key ? null : key) },
+    el("span", { class: "name", title: c.name || "" }, c.name || c.service),
+    el("span", { class: "st" }, el("span", { class: `dot ${stateTone(c.state)}` }), c.state || "unknown"),
+    el("span", { class: c.health === "unhealthy" ? "bad" : "" }, c.health || "—"),
+    el("span", { class: "mono" }, dur(c.uptime_s)),
+    el("span", { class: `mono ${c.restarts ? "warn" : ""}`.trim() }, String(c.restarts ?? "—")),
+    el("span", { class: `mono ${c.oom ? "bad" : "dim"}`.trim() }, lastExit(c.exit_code, c.oom, c.state === "running")),
+    el("span", { class: "chip" }, c.image || "—"),
+    el("span", { class: "spark" }, sparkSvg(sp.cpu, cpuTop, false),
+      el("span", { class: "mono" }, c.cpu == null ? "—" : `${c.cpu.toFixed(1)} %`)),
+    el("span", { class: "spark" }, sparkSvg(sp.mem, memTop, true),
+      el("span", { class: "mono" }, `${bytes(c.mem)} / ${bytes(c.limit)}`)),
+    icon("arrow-right", 13));
+}
+
+function openContainer(key) {
+  state.container = key;
+  renderView(false);
+}
+
+function containerPanel(one, row, range) {
+  const f = one.facts || {};
+  const group = one.group, service = one.service;
+  const running = f.state === "running";
+  const tag = group === "prod" ? "prod" : group === "dev" ? "" : "box";
+  const after = () => { if (state.view === "containers") renderView(false); };
+  const action = (name, ic, extra = {}) => el("button", { class: `btn btn-secondary ${group === "prod" ? "prod" : ""}`.trim(),
+    type: "button", ...extra, onclick: () => act(group, service, name).then(after) }, icon(ic, 14), t(`containers.${name}`));
+  const facts = [["image", f.image || "—"], ["created", f.created ? localStamp(f.created) : "—"],
+    ["policy", f.restart_policy || "—"], ["restarts", String(f.restart_count ?? "—")],
+    ["lastExit", lastExit(f.exit_code, f.oom_killed, running)], ["oomKills", String(f.oom_kills_30d ?? "—")],
+    ["limit", bytes(row && row.limit)], ["ports", (f.ports || []).join(", ") || "—"]];
+  return el("section", { class: `ct-open ${group === "prod" ? "prod" : ""}`.trim() },
+    el("div", { class: "ct-top" },
+      el("span", { class: `inst-tag ${tag}`.trim() }, group),
+      el("h2", {}, f.name || `${group}-${service}`),
+      el("span", { class: "st" }, el("span", { class: `dot ${stateTone(f.state)}` }),
+        [f.state || "unknown", f.health, f.uptime_s != null ? t("overview.upFor", { d: dur(f.uptime_s) }) : ""]
+          .filter(Boolean).join(" · ")),
+      el("div", { class: "ct-acts" },
+        el("div", { class: "seg", role: "radiogroup", "aria-label": t("health.rangeLabel") }, CT_RANGES.map((r) =>
+          el("label", { class: "seg-opt" }, el("input", { type: "radio", name: "ct-range", value: r,
+            ...(r === range ? { checked: "" } : {}), onchange: () => { state.ctRange = r; renderView(false); } }),
+            t(`health.range.${r}`)))),
+        one.actions ? [action("start", "play", running ? { disabled: "" } : {}), action("stop", "stop"),
+                       action("restart", "arrow-clockwise")] : el("span", { class: "dim" }, t("containers.noActions")))),
+    ctCharts(one.series, range),
+    el("div", { class: "ct-facts" }, facts.map(([k, v]) => el("div", {}, el("span", { class: "k" }, t(`containers.facts.${k}`)),
+      el("span", { class: "v" }, v)))));
+}
+
+async function renderContainers() {
+  const range = CT_RANGES.includes(state.ctRange) ? state.ctRange : "24h";
+  const path = state.container ? state.container.split("/").map(encodeURIComponent).join("/") : null;
+  const [list, one] = await Promise.all([api("/api/containers"),
+    path ? api(`/api/containers/${path}?range=${range}`).catch(() => null) : null]);
+  if (state.view !== "containers") return;
+  if (state.container && !one) state.container = null;  // gone, or a stale choice
+  const groups = list.groups || [];
+  const row = one ? ((groups.find((g) => g.group === one.group) || {}).containers || []).find((c) => c.service === one.service) : null;
+  const sub = (g) => {
+    if (g.group === PANEL_GROUP) return t("containers.panelSelf");
+    const cs = g.containers || [];
+    return t("containers.groupSub", { running: cs.filter((c) => c.state === "running").length, total: cs.length,
+                                      version: state.versions[g.group] || "—" });
+  };
+  $("#services").replaceChildren(el("div", { class: "h ct" },
+    el("div", { class: "ct-scroll" }, el("div", { class: "ct-table" },
+      el("div", { class: "ct-row head" }, ["container", "state", "health", "uptime", "restarts", "lastExit", "image", "cpu",
+                                           "memory"].map((c) => el("span", {}, t(`containers.col.${c}`))), el("span")),
+      groups.map((g) => [el("div", { class: "ct-group" },
+        el("span", { class: `inst-tag ${g.group === "prod" ? "prod" : g.group === PANEL_GROUP ? "box" : ""}`.trim() }, g.group),
+        el("span", { class: "sub" }, sub(g))), (g.containers || []).map((c) => containerRow(g.group, c))]))),
+    one ? containerPanel(one, row, range) : "", actionLine()));
 }
 
 // The last action's outcome survives every re-render (code review #1: it was wiped after 1.5 s, and a refused prod
@@ -1117,7 +1278,6 @@ async function act(name, service, action) {
     setAction(t("actions.serviceDone", { what, result: r.result }));
     showToast(t("actions.serviceDone", { what, result: r.result }));
   } catch (e) { setAction(t("actions.refused", { what, error: e.message }), true); }
-  setTimeout(renderServices, 1500);
 }
 
 // --- v5.1 LUMI-345: the Usage and Tools views (both instances of the agent, summed) ----------------------------------

@@ -221,7 +221,11 @@
       "died": "Container — {service} {exit}",
       "error": "error",
       "restarted": "Container — {service} restarted"
-    }
+    },
+    "loadSpark": "the load over the last 24 hours",
+    "kernel": "Linux {kernel}",
+    "cores": "{n} cores",
+    "coresOne": "{n} core"
   },
   "health": {
     "range": {
@@ -342,30 +346,55 @@
     "show90": "Show 90 days"
   },
   "containers": {
-    "columns": [
-      "Container",
-      "State",
-      "Health",
-      "Uptime",
-      "Restarts",
-      "Last exit",
-      "Image",
-      "CPU · 24 h",
-      "Memory · used / limit"
-    ],
     "oom": "OOM killed",
     "start": "Start",
     "stop": "Stop",
     "restart": "Restart",
     "actTitle": "{action} {service}",
     "actBodyProd": "{action} {service} on prod — her session closes.",
-    "table": {
-      "service": "Service",
+    "col": {
+      "container": "Container",
       "state": "State",
-      "up": "Up",
+      "health": "Health",
+      "uptime": "Uptime",
       "restarts": "Restarts",
+      "lastExit": "Last exit",
       "image": "Image",
-      "actions": ""
+      "cpu": "CPU · 24 h",
+      "memory": "Memory · used / limit"
+    },
+    "panelSelf": "the panel itself",
+    "groupSub": "{running} / {total} running · {version}",
+    "noActions": "the panel’s own container — watched, never acted on",
+    "noData": "no data",
+    "mid": {
+      "24h": "12 h",
+      "7d": "3.5 d"
+    },
+    "chart": {
+      "cpu": "CPU",
+      "memory": "Memory",
+      "network": "Network",
+      "disk": "Disk I/O",
+      "median": "median",
+      "band": "p5–p95",
+      "used": "used",
+      "limit": "limit",
+      "write": "write",
+      "read": "read",
+      "cpuNow": "{now} now · p95 {p95}",
+      "netNow": "rx {rx} · tx {tx}",
+      "diskNow": "read {rd} · write {wr}"
+    },
+    "facts": {
+      "image": "image",
+      "created": "created",
+      "policy": "restart policy",
+      "restarts": "restarts",
+      "lastExit": "last exit",
+      "oomKills": "OOM kills · 30 d",
+      "limit": "memory limit",
+      "ports": "ports"
     }
   },
   "logs": {

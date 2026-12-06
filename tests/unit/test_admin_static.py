@@ -38,7 +38,7 @@ def test_review_1_an_actions_outcome_survives_the_re_render():
     # live 2026-11-11: a refused (or cancelled) prod restart looked done — the line was wiped after 1.5 s
     js = (STATIC / "app.js").read_text(encoding="utf-8")
     act = js[js.index("async function act("):js.index("async function renderUsage")]
-    assert "lastAction" in js and "actionLine()" in js[js.index("async function renderServices"):]
+    assert "lastAction" in js and "actionLine()" in js[js.index("async function renderContainers"):]
     assert _says_cancelled(act)  # v5.1 LUMI-344: the line comes from strings.json
     assert "refused" in act and "true)" in act  # a refusal is shown as an error
     assert 'out.textContent' not in act
@@ -758,3 +758,109 @@ console.log(JSON.stringify([hashId("#/server/incidents?id=dev-20261119-215208"),
   parseHash("#/server/incidents?id=dev-1", ids, [])]));
 """)
     assert got == ["dev-20261119-215208", None, {"view": "incidents"}]
+
+
+# --- v5.2 LUMI-351: the Containers view and the box on the Overview -----------------------------------------------
+
+
+def _consts(*names):
+    """The page's own definitions of these consts (one or more lines, up to the first ``;`` at a line's end)."""
+    import re
+
+    js = _js()
+    return "".join(re.search(rf"^const {n} = [\s\S]*?;\n", js, re.M).group(0) for n in names)
+
+
+CONTAINER_HELPERS = ("t", "el", "svgEl", "plural", "runPaths", "bandPaths", "localStamp", "stateTone", "lastExit",
+                     "sparkSvg", "seriesRows", "latest", "ctChart", "ctCharts", "containerRow", "containerPanel",
+                     "actionLine", "boxStrip")
+
+
+def _container_answers(tmp_path):
+    from tests._admin_world import AUTH, containers_world
+
+    client = containers_world(tmp_path)
+    get = lambda path: client.get(path, headers=AUTH).json()  # noqa: E731
+    return {"list": get("/api/containers"), "day": get("/api/containers/dev/server?range=24h"),
+            "week": get("/api/containers/dev/server?range=7d"), "panel": get("/api/containers/box/admin?range=24h"),
+            "box": get("/api/box?range=24h"), "overview": get("/api/overview")}
+
+
+def _container_script(answers, body):
+    import json
+
+    strings = json.dumps(_strings())
+    return (FAKE_DOM + (STATIC / "icons.js").read_text(encoding="utf-8") + f"\nconst STRINGS = {strings};\n"
+            + "const state = { container: null, versions: { prod: 'v5.1.0', dev: 'sha-14cecd1' }, lastAction: null,"
+              " view: 'containers' };\n"
+            + "const clock = (d) => d.toTimeString().slice(0, 8);\nconst pad2 = (n) => String(n).padStart(2, '0');\n"
+            + "const location = { hostname: '192.168.1.197' };\nconst act = async () => {};\n"
+            + "const CT_RANGES = ['24h', '7d'];\nconst PANEL_GROUP = 'box';\n"
+            + _consts("dur", "bytes", "gb", "perSecond") + _view_helpers(*CONTAINER_HELPERS)
+            + f"\nconst A = {json.dumps(answers)};\n" + body)
+
+
+def test_v5_2_the_containers_list_and_an_opened_one_render_without_html(tmp_path):
+    got = _node_eval(_container_script(_container_answers(tmp_path), """
+const rows = A.list.groups.flatMap((g) => g.containers.map((c) => containerRow(g.group, c)));
+const dev = A.list.groups[1].containers.find((c) => c.service === "server");
+const day = containerPanel(A.day, dev, "24h"), week = containerPanel(A.week, dev, "7d");
+const panel = containerPanel(A.panel, A.list.groups[2].containers[0], "24h");
+const nodes = [...rows, day, week, panel].flatMap((n) => n.all());
+const charts = (p) => p.all().filter((n) => n.attrs.class === "ct-svg");
+const buttons = (p) => p.all().filter((n) => n.tag === "button").map((b) => [b.textContent.trim(), "disabled" in b.attrs]);
+console.log(JSON.stringify({ rows: rows.map((r) => r.textContent), warn: rows[3].all().some((n) => n.className === "mono warn"),
+  day: day.textContent, week: week.textContent, dayCharts: charts(day).length, weekCharts: charts(week).length,
+  dayPaths: charts(day).map((c) => c.children.filter((n) => n.attrs.class === "line-a").length),
+  dayButtons: buttons(day), panelButtons: buttons(panel), panel: panel.textContent,
+  html: nodes.some((n) => "innerHTML" in n.attrs) }));
+"""))
+    assert len(got["rows"]) == 7  # prod's three, dev's three, the panel
+    assert "lumi-dev-server-1" in got["rows"][3] and "137 · OOM killed" in got["rows"][3] and got["warn"]
+    assert "42.7 %" in got["rows"][3] and "150.0 MB / 1.00 GB" in got["rows"][3]
+    assert got["dayCharts"] == 4 and got["weekCharts"] == 4  # CPU, memory, network, disk I/O
+    assert got["dayPaths"][0] == 2  # the hour with no sample splits the CPU line in two: a gap stays a gap
+    for text in (got["day"], got["week"]):
+        assert "CPU" in text and "Memory" in text and "Network" in text and "Disk I/O" in text
+        assert "unless-stopped" in text and "OOM kills · 30 d" in text and "137 · OOM killed" in text
+    assert "24 h ago" in got["day"] and "7 d ago" in got["week"]
+    assert got["dayButtons"] == [["Start", True], ["Stop", False], ["Restart", False]]  # Start: it runs
+    assert got["panelButtons"] == [] and "never acted on" in got["panel"]  # the panel's own container
+    assert got["html"] is False
+
+
+def test_v5_2_the_sparkline_and_the_band_keep_a_gap_a_gap():
+    got = _node_eval(_container_script({}, """
+const spark = sparkSvg([1, 2, null, 3, 4], 4, true);
+const rows = seriesRows({ step_s: 60, points: [{ cpu: [1, 2, 3], mem: 5, limit: 9, rx: 600, tx: 60, rd: 0, wr: 120 }, null,
+                                               { cpu: [2, 3, 4], mem: 6, limit: 9, rx: 1200, tx: 0, rd: 60, wr: 0 }] });
+const empty = ctChart({ title: "CPU", now: "", rows: [{ gap: true }], a: { key: "median", label: "m" }, fmt: String,
+                        range: "24h" });
+console.log(JSON.stringify({ paths: spark.children.filter((n) => n.tag === "path").length,
+  limit: spark.children.some((n) => n.tag === "line"), rows, bands: bandPaths(rows, "p5", "p95", 300, 96, 5).length,
+  latest: [latest(rows, "median"), latest(rows, "tx")], empty: empty.textContent }));
+"""))
+    assert got["paths"] == 2 and got["limit"] is True
+    assert got["rows"][1] == {"gap": True} and got["rows"][0]["rx"] == 10 and got["rows"][2]["median"] == 3
+    assert got["bands"] == 2 and got["latest"] == [3, 0]
+    assert "no data" in got["empty"]
+
+
+def test_v5_2_the_box_strip_has_the_kernel_the_cores_the_load_and_the_running_containers(tmp_path):
+    got = _node_eval(_container_script(_container_answers(tmp_path), """
+const strip = boxStrip(A.overview.box, A.overview.instances, A.box.series);
+const spark = strip.all().find((n) => n.attrs.class === "load-spark");
+console.log(JSON.stringify({ text: strip.textContent, paths: spark.children.length,
+                             html: strip.all().some((n) => "innerHTML" in n.attrs) }));
+"""))
+    assert "Linux 6.8" in got["text"] and "8 cores" in got["text"] and "up 41.0 d" in got["text"]
+    assert "0.55" in got["text"] and "7 / 7 running" in got["text"]
+    assert got["paths"] >= 1 and got["html"] is False
+
+
+def test_v5_2_containers_follow_both_instances_and_drop_the_old_table():
+    js = _js()
+    nav = js[js.index("const NAV = {"):js.index("const BODY")]
+    assert '{ id: "containers", label: "nav.views.containers", icon: "cube", both: true, section: "services" }' in nav
+    assert "containers: renderContainers" in js and "renderServices" not in js
+    assert '<section id="services" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")

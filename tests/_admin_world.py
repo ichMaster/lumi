@@ -251,3 +251,46 @@ def oom_incident_world(tmp_path: Path):
     servers.down.clear()
     run(7)
     return client, (cfg, runner, servers, health), t
+
+
+# --- v5.2 (LUMI-351): six hours of container samples with an hour's gap, an OOM-killed dev server, a /proc --------------
+
+
+def containers_world(tmp_path: Path):
+    """Six hours of samples every 10 minutes (none from 3 h to 2 h ago: a gap) for the seven containers, dev's server
+    OOM-killed once and restarted twice, and a ``/proc`` for the box (load, memory, uptime, kernel, 8 cores). The
+    client's clock is a minute after the last sample. Returns the client."""
+    from fastapi.testclient import TestClient
+
+    app, cfg, runner, servers, health = build_world(tmp_path)
+    proc = tmp_path / "no-proc"  # the samples' /proc in build_world
+    (proc / "sys" / "kernel").mkdir(parents=True)
+    (proc / "sys" / "kernel" / "osrelease").write_text("6.8.0-48-generic\n")
+    (proc / "cpuinfo").write_text("".join(f"processor\t: {i}\nmodel name\t: x\n\n" for i in range(8)))
+    (proc / "uptime").write_text("3542400.12 1000.0\n")
+    (proc / "meminfo").write_text("MemTotal:       16000000 kB\nMemAvailable:   10900000 kB\n")
+    samples = app.state.samples
+    start = NOW - timedelta(hours=6)
+    t = [start]
+    samples.clock = lambda: t[0]
+    cpu, system = 1_000_000_000, 100_000_000_000
+    for i in range(36):
+        load = 0.3 + (i % 6) * 0.05
+        (proc / "loadavg").write_text(f"{load:.2f} 0.38 0.35 1/200 4242\n")
+        if not 18 <= i < 24:
+            stats = ct.reduce_stats(docker_stats(cpu, system, rx=1_000_000 * i, tx=400_000 * i, rd=50_000 * i,
+                                                 wr=120_000 * i))
+            for group in ("prod", "dev"):
+                for service in ct.SERVICES:
+                    runner.samples[(group, service)] = dict(stats)
+            runner.samples[(ct.PANEL_GROUP, ct.PANEL_SERVICE)] = dict(stats)
+            if i >= 30:
+                runner.samples[("dev", "server")] |= {"restart_count": 2, "exit_code": 137, "oom_killed": True,
+                                                      "finished_at": (start + timedelta(minutes=295)).isoformat()}
+            samples.run()
+        t[0] += timedelta(minutes=10)
+        cpu += 600_000_000 + i * 20_000_000
+        system += 12_000_000_000
+    clock_now = t[0] + timedelta(minutes=1)
+    return TestClient(create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: clock_now,
+                                 background=False, samples=samples, proc=proc))

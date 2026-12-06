@@ -1,7 +1,9 @@
 # Admin panel II — the server and the agent (v5)
 
 **Status:** v5.1 built (2026-11-21: the usage origin and channel, the media and tool ledgers, the panel's
-rollups, the new shell, the Usage and Tools views); v5.2–v5.10 planned. Placed as **v5** (the owner, 2026-11-20); the
+rollups, the new shell, the Usage and Tools views); v5.2 built (2026-12-06: the health history and its uptime, the
+incidents, the containers and the box, the thirteen checks with their thresholds, the model probe, the Health,
+Incidents and Containers views); v5.3–v5.10 planned. Placed as **v5** (the owner, 2026-11-20); the
 old v5–v9 moved to v6–v10. Ten phases, operations first (the owner's choice), then Лілі in the panel:
 
 | Phase | Area | What | Release |
@@ -399,7 +401,9 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
 7. **Pinning a fact in the identity core from the panel** (v5.8): proposed. The `review-facts` skill re-ranks the core
    too, so a later run of it may unpin a fact the owner pinned, unless pins made in the panel are kept by it.
 8. **Retention:** usage and tool rollups 400 days, the health hourly rollup and container figures 90 days,
-   incidents and alert history 400 days, the audit 12 × 2 MB. Proposed.
+   incidents and alert history 400 days, the audit 12 × 2 MB. Proposed. **Resolved for v5.2's stores (2026-12-06):**
+   the health minute rows 48 hours, the health hourly rollup and the container figures 90 days, incidents and
+   container events 400 days (each alert is kept on its incident). The audit's retention stays open for v5.4.
 
 ## Not here
 
