@@ -17,7 +17,7 @@ started. Each version and each phase carries its own **Status:** line under its 
 | v2 — Client/server split | ✅ Closed | `2.1.0`–`2.12.3` |
 | v3 — Agora | ✅ Closed | `3.1.0`–`3.4.1` |
 | v4 — The window | ✅ Closed | `4.1.0`–`4.8.1` |
-| v5 — The admin panel II | 🟡 In progress | `5.1.0` |
+| v5 — The admin panel II | 🟡 In progress | `5.1.0`–`5.2.0` |
 | v6 — Personality | 🔲 Planned | — |
 | v7 — Server platform | 🔲 Planned | — |
 | v8 — Face, voice, shared mind, dictation | 🔲 Planned | — |
@@ -2096,7 +2096,7 @@ the tool descriptions unchanged.
 
 ## v5 — The admin panel II: the server and the agent
 
-**Status:** 🟡 In progress — the design is in [design/v5/handoff/](../design/v5/handoff/README.md) (2026-11-21); v5.1 released `5.1.0`.
+**Status:** 🟡 In progress — the design is in [design/v5/handoff/](../design/v5/handoff/README.md) (2026-11-21); v5.1 released `5.1.0`, v5.2 released `5.2.0`.
 
 The v2.10–v2.11 panel (`lumi-admin` on the box, port 8767) watches and configures both instances: eight health
 checks, the containers' start / stop / restart, a 7-day usage table, a log tail, the settings editor with history and
@@ -2224,7 +2224,7 @@ a manual DoD check.
 
 ### v5.2 — The health monitor: history, incidents, the containers
 
-**Status:** 🟡 In progress — issues generated (LUMI-346…351).
+**Status:** ✅ Closed — released `5.2.0`.
 
 **Goal:** the owner sees how healthy each instance has been, not only now — uptime, incidents, trends — and how the
 containers live.

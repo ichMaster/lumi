@@ -12,7 +12,19 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.1.0 — Usage analytics** (version 5; version 4 complete, last 4.8.1).
+**5.2.0 — The health monitor** (version 5; version 4 complete, last 4.8.1).
+- **Health:** thirteen checks per instance, each with its threshold, its last 24 hours, 7 or 30 days as a strip of 48
+  cells and its uptime; the panel keeps the minutes for 48 hours and an hourly rollup for 90 days. New checks: the
+  deploy agent, prod's data archive, a release waiting for `confirm`, the Agora room, her voice keys, failed Telegram
+  sends. **Probe the model** makes one real call to an instance's reply model and shows the answer, the time and the
+  model.
+- **Incidents:** when an instance went red, for how long, which checks, the container events and the alerts inside,
+  on a timeline; an open one on the attention strip and the Overview, which also lists the last 24 hours.
+- **Containers:** the seven containers on the box (prod's, dev's and the panel's own) with CPU and memory over the last
+  day; one opened shows its charts over 24 hours or 7 days, its facts and Start / Stop / Restart (never on the panel
+  itself). The box shows its kernel, cores and load.
+
+**5.1.0 — Usage analytics** (version 5).
 - The **admin panel** (`lumi-admin`, LAN only) has a new shell from the v5 design: two areas, the server and the agent,
   both themes, an instance switcher with prod in red, and every view the panel had before.
 - **Usage:** what she costs by day and month, with the forecast to the month's end, split by provider, model, kind,
