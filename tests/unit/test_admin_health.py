@@ -52,7 +52,9 @@ def test_all_green():
     ("state", dict(state_status=0), h.RED),
     ("mood", dict(mood={"present": True, "complete": False}), h.RED),
     ("mood", dict(mood={"present": False}, hour=9), h.AMBER),
-    ("mood", dict(mood={"present": False}, hour=13), h.RED),
+    ("mood", dict(mood={"present": False}, hour=9, replied_today=True), h.AMBER),
+    ("mood", dict(mood={"present": False}, hour=13, replied_today=True), h.RED),
+    ("mood", dict(mood={"present": False}, hour=13), h.AMBER),  # v5.2 review #1: nobody spoke to her yet today
     ("model", dict(model_failures_1h=3), h.RED),
     ("model", dict(model_failures_1h=1), h.AMBER),
     ("model", dict(last_call_age_s=None), h.AMBER),
@@ -170,3 +172,19 @@ def test_the_server_token_never_reaches_the_snapshot_or_history(instances, tmp_p
 def test_review_2_retries_alone_keep_the_model_check_green_and_are_named():
     r = next(x for x in h.evaluate(_f(model_retries_1h=4)) if x.name == "model")
     assert r.status == h.GREEN and "4 recovered retries" in r.detail
+
+
+def test_review_v5_2_1_an_idle_instance_after_noon_opens_no_incident(instances, tmp_path):
+    # v5.2 code review #1: at 15:00 an instance nobody spoke to has no mood reading — amber, not red, so no incident;
+    # once she has replied today without a reading the check turns red and the incident opens
+    runner = h.HealthRunner(instances, tmp_path / "admin" / "health.jsonl", http=FakeHttp(), clock=lambda: NOW)
+    mood = next(r for r in runner.run_once()["dev"] if r.name == "mood")
+    assert mood.status == h.AMBER and mood.detail == "no reading yet today — no turn yet"
+    assert "dev" not in runner.incidents.open
+    dev = next(i for i in instances if i.name == "dev")
+    (dev.data / "cache-log.jsonl").write_text(json.dumps({"ts": (NOW - timedelta(hours=1)).isoformat(),
+                                                          "kind": "reply"}) + "\n", encoding="utf-8")
+    mood = next(r for r in runner.run_once()["dev"] if r.name == "mood")
+    assert mood.status == h.RED and mood.detail == "no reading yet today"
+    assert runner.incidents.open["dev"].checks == ["mood"]
+

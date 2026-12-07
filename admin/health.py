@@ -42,7 +42,7 @@ _log = logging.getLogger("lumi.admin.health")
 GREEN, AMBER, RED, OFF = "green", "amber", "red", "off"
 
 SERVER_SLOW_MS = 2000            # /v1/health slower than this → amber
-MOOD_DUE_HOUR = 12               # no mood reading yet before noon → amber; after → red
+MOOD_DUE_HOUR = 12               # no mood reading yet: amber before noon; after → red if she replied today
 MODEL_FAILS_AMBER = 1            # model failures / timeouts in the last hour
 MODEL_FAILS_RED = 3
 MODEL_STALE_S = 12 * 3600        # the last recorded model call older than this (while the server runs) → amber
@@ -73,7 +73,8 @@ def _pct_text(fraction: float) -> str:
 THRESHOLDS = {
     "server": f"red if no answer · amber > {SERVER_SLOW_MS / 1000:g} s",
     "state": "red if /v1/state is unreadable",
-    "mood": f"amber before {MOOD_DUE_HOUR}:00 · red after with no complete reading",
+    "mood": f"amber until today's reading · red if incomplete, or none after {MOOD_DUE_HOUR}:00 "
+            "though she replied today",
     "model": f"amber ≥ {MODEL_FAILS_AMBER} failure / h or no call in {MODEL_STALE_S // 3600} h · "
              f"red ≥ {MODEL_FAILS_RED} / h",
     "telegram": f"red if a daemon is down, > {BUS_PENDING_RED} waiting or sends failing {OUTBOUND_RED_S // 60} min · "
@@ -112,6 +113,7 @@ class Facts:
     state_status: int | None = None   # None → no token to ask with
     mood: dict = field(default_factory=dict)
     hour: int = 0
+    replied_today: bool = False  # v5.2 review #1: she answered a turn today (a turn or a start computes the mood)
     last_call_age_s: int | None = None
     model_failures_1h: int = 0
     model_retries_1h: int = 0
@@ -154,6 +156,8 @@ def check_mood(f: Facts) -> CheckResult:
         return CheckResult("mood", GREEN, f"complete · {f.mood.get('theme') or 'no theme'}")
     if f.mood.get("present"):
         return CheckResult("mood", RED, "today's reading is incomplete")
+    if not f.replied_today:  # v5.2 review #1: only a turn (or a start) computes it — nobody has asked for it yet
+        return CheckResult("mood", AMBER, "no reading yet today — no turn yet")
     return CheckResult("mood", AMBER if f.hour < MOOD_DUE_HOUR else RED, "no reading yet today")
 
 
@@ -432,6 +436,7 @@ def gather(inst: rd.Instance, now: datetime, *, http: Http, services: Callable[[
         f.state_status, state, _ = http(f"{base}/v1/state", {"Authorization": f"Bearer {token}"})
         state = state if f.state_status == 200 else None
     f.mood = rd.mood_today(inst, today=now.date().isoformat())
+    f.replied_today = rd.replied_today(inst, now=now)
     u = rd.errors(inst, now=now)
     f.model_failures_1h = u["model_failures_1h"]
     f.model_retries_1h = u.get("model_retries_1h", 0)

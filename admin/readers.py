@@ -242,6 +242,26 @@ def usage(inst: Instance, *, now: datetime, days: int = 7, slowest: int = 5) -> 
     }
 
 
+REPLY_SCAN_BYTES = 1_000_000  # v5.2 review #1: the end of cache-log.jsonl read for today's first turn
+
+
+def replied_today(inst: Instance, *, now: datetime) -> bool:
+    """v5.2 (code review #1): whether she answered a turn today — a ``kind: "reply"`` record of today's local date in
+    ``cache-log.jsonl``. Those are the turns that compute the day's mood (``Core.reply``); the room's turns
+    (``agora``), the probe and the silent thoughts don't. Reads the log's end, newest first, and stops at yesterday."""
+    today = now.date()
+    for rec in reversed(jsonl_tail(inst.data / "cache-log.jsonl", REPLY_SCAN_BYTES)):
+        when = _when(rec.get("ts"))
+        if when is None:
+            continue
+        day = when.astimezone(now.tzinfo).date()
+        if day < today:
+            return False
+        if day == today and rec.get("kind") == "reply":
+            return True
+    return False
+
+
 def _last_call_age(inst: Instance, now: datetime) -> int | None:
     rows = jsonl_tail(inst.data / "cache-log.jsonl", 64_000)
     whens = [w for r in rows if (w := _when(r.get("ts"))) is not None]

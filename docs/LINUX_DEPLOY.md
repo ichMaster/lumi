@@ -459,7 +459,7 @@ past 30 minutes), `archive` (prod's newest `backups/data-*.tar.gz`: amber when n
 release waiting for `confirm`, or dev's `main` failing CI), `room` (when the Agora room last called the server;
 never red) and `voice` (her voice or dictation on without its key — whether a key is there, never its value).
 `telegram` also reads the outbound's `send failed` lines: amber on one in the last hour, red only after 10 minutes
-of failures with records waiting. **Probe the model** on the Health view makes **one** real call to that instance's
+of failures with records waiting. `mood` turns red after 12:00 only when she has replied today without a complete reading — an instance nobody spoke to (an idle dev) stays amber. **Probe the model** on the Health view makes **one** real call to that instance's
 reply model through its server (`POST /v1/probe`, the owner's token) — the only paid call the panel can make; the
 answer, the time and the model are shown, one `probe` record lands in the instance's `cache-log.jsonl`, and the
 panel's audit names it.

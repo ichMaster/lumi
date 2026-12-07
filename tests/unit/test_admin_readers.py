@@ -194,3 +194,21 @@ def test_review_2_a_recovered_retry_is_not_a_model_failure(inst):
     (inst.data / "lumi.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
     e = rd.errors(inst, now=NOW)
     assert e["model_failures_1h"] == 2 and e["model_retries_1h"] == 3
+
+
+def test_review_v5_2_1_replied_today_counts_only_todays_turns(inst):
+    # v5.2 code review #1: the mood check reads whether she answered a turn today — the turns that compute the mood
+    assert rd.replied_today(inst, now=NOW) is True  # the fixture's reply ten minutes ago
+    calls = [_call(NOW - timedelta(days=1), "reply"),                 # yesterday's turn
+             _call(NOW - timedelta(hours=2), "agora"),                # the room's turn: no mood computed
+             _call(NOW - timedelta(hours=1), "probe"),                # the panel's probe
+             _call(NOW - timedelta(minutes=5), "think")]              # a silent thought
+    (inst.data / "cache-log.jsonl").write_text("\n".join(json.dumps(c) for c in calls) + "\nnot json\n",
+                                               encoding="utf-8")
+    assert rd.replied_today(inst, now=NOW) is False
+    # the day is the panel's local one: 23:30 UTC yesterday is 01:30 today at UTC+2
+    late = {"ts": "2026-11-09T23:30:00+00:00", "kind": "reply"}
+    (inst.data / "cache-log.jsonl").write_text(json.dumps(late) + "\n", encoding="utf-8")
+    assert rd.replied_today(inst, now=NOW) is True
+    (inst.data / "cache-log.jsonl").unlink()
+    assert rd.replied_today(inst, now=NOW) is False  # no log → no turn, never an error
