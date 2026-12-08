@@ -3,9 +3,10 @@
 A **rule** is ``{id, kind, on, scope, severity, quiet, rate_limit_min, repeat_min, muted, …the kind's fields}``:
 
 - ``kind`` — ``check`` · ``log`` · ``usage`` · ``container`` · ``schedule``;
-- ``scope`` — the instances (``prod``, ``dev``) and/or ``box`` for ``check`` / ``container`` (``log``: instances);
-  for ``usage`` and ``schedule`` one agent (``lili``: its instances from the registry, a usage rule summing them),
-  optionally narrowed to one of its instances (``[lili, prod]``);
+- ``scope`` — the instances (``prod``, ``dev``) and/or ``box`` for ``check`` (the box: its disk) / ``container``
+  (the box: the panel's own container) (``log``: instances); for ``usage`` and ``schedule`` one agent (``lili``: its
+  instances from the registry — a usage rule summing them, a schedule rule watching each), optionally narrowed to one
+  of its instances (``[lili, prod]``); :func:`scopes` gives the firings' scopes;
 - ``severity`` — ``critical`` (ignores quiet hours) · ``warning`` · ``info``;
 - ``quiet`` — ``HH:MM-HH:MM`` (may cross midnight) or none; ``rate_limit_min`` — no two failing messages of one
   rule × scope closer than this (0 = none); ``repeat_min`` — a still-firing, unacknowledged alert is sent again every
@@ -47,7 +48,7 @@ from admin.registry import DEFAULT_AGENT, INSTANCES, AdminConfig, AlertsConfig
 
 FILE = "alerts.yaml"
 KINDS = ("check", "log", "usage", "container", "schedule")
-EVALUATED = ("check", "container")  # the kinds the engine evaluates (LUMI-354 adds log, usage and schedule)
+EVALUATED = KINDS  # the kinds the engine evaluates (v5.3: all five since LUMI-354)
 SEVERITIES = ("critical", "warning", "info")
 BOX = "box"
 ANY = "any"
@@ -128,6 +129,17 @@ class Rule:
 
     def view(self) -> dict[str, Any]:
         return self.to_dict() | {"words": self.words, "evaluated": self.evaluated}
+
+
+def scopes(rule: Rule, known: Known) -> tuple[str, ...]:
+    """The scopes a rule fires on, one firing each: its instances and/or ``box``; for ``usage`` its agent (its
+    instances summed) or the one instance it names; for ``schedule`` each of its agent's instances (a scheduler is an
+    instance's), or the one it names."""
+    if rule.kind == "usage":
+        return (rule.scope[-1],)
+    if rule.kind == "schedule":
+        return (rule.scope[1],) if len(rule.scope) > 1 else tuple(known.agents.get(rule.scope[0], ()))
+    return rule.scope
 
 
 def default_rules(alerts: AlertsConfig | None = None) -> list[Rule]:

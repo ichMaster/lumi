@@ -319,6 +319,7 @@ def alerts_world(tmp_path: Path, rules_yaml: str | None = None):
 
     from admin import alerts as al
     from admin import rules as rl
+    from admin import usage as us
     from admin.registry import AlertsConfig
 
     app, cfg, runner, servers, health = build_world(tmp_path)
@@ -336,7 +337,8 @@ def alerts_world(tmp_path: Path, rules_yaml: str | None = None):
 
     alerts = al.Alerts(AlertsConfig(chat_id=1, instances=("prod", "dev"), token="t"), sender, clock=lambda: t[0],
                        redact=lambda _name, text: redact_all(cfg, text), home=cfg.home, known=rl.Known.of(cfg),
-                       incident_of=incident_of, samples=samples, panel_url=PANEL_URL)
+                       incident_of=incident_of, samples=samples, panel_url=PANEL_URL, instances=cfg.instances,
+                       rollups=us.Rollups(cfg.home, cfg.instances, clock=lambda: t[0]))  # LUMI-354
 
     def after_run(latest: dict) -> None:
         samples.run()

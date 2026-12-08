@@ -15,6 +15,9 @@
    and never send a POST to a server.
 11. (v5.3) no secret in an alert: a secret in a red detail reaches no Telegram message, no line of the alert history,
     not the alert state, not ``/api/alerts`` or its history, and the owner's actions audit no secret.
+12. (v5.3, LUMI-354) the back-test and the editor: no planted secret in a back-test answer (a log line carrying one)
+    or in the editor's diff (a rule whose text is one); the editor writes ``alerts.yaml`` (and its audit line) and
+    nothing else — never a data root — and a back-test writes nothing at all.
 """
 
 from __future__ import annotations
@@ -80,6 +83,12 @@ CALLS = [
     ("POST", "/api/alerts/firing/any-check-red.dev.20261110T1500/ack", None),
     ("POST", "/api/alerts/rules/any-check-red/snooze", {"until": "1h"}),
     ("POST", "/api/alerts/rules/any-check-red/mute", None), ("POST", "/api/alerts/rules/any-check-red/unmute", None),
+    # v5.3 (LUMI-354) — the back-test and the rule editor
+    ("POST", "/api/alerts/backtest", {"rule": {"id": "careless", "kind": "log", "scope": ["dev"], "level": "INFO",
+                                               "text": "careless"}}),
+    ("POST", "/api/alerts/rules/preview", {"rule": {"id": "x", "kind": "check", "scope": ["dev"]}}),
+    ("POST", "/api/alerts/rules/apply", {"rule": {"id": "x", "kind": "check", "scope": ["dev"]}, "hash": "stale"}),
+    ("POST", "/api/alerts/rules/any-check-red/off", None), ("POST", "/api/alerts/rules/any-check-red/on", None),
 ]
 
 
@@ -128,7 +137,9 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/alerts/firing/{firing_id}/ack": "/api/alerts/firing/any-check-red.dev.20261110T1500/ack",
                  "/api/alerts/rules/{rule_id}/snooze": "/api/alerts/rules/any-check-red/snooze",
                  "/api/alerts/rules/{rule_id}/mute": "/api/alerts/rules/any-check-red/mute",
-                 "/api/alerts/rules/{rule_id}/unmute": "/api/alerts/rules/any-check-red/unmute"}
+                 "/api/alerts/rules/{rule_id}/unmute": "/api/alerts/rules/any-check-red/unmute",
+                 "/api/alerts/rules/{rule_id}/on": "/api/alerts/rules/any-check-red/on",
+                 "/api/alerts/rules/{rule_id}/off": "/api/alerts/rules/any-check-red/off"}
     assert {templates.get(r, r) for r in api_routes} <= called  # a new route must join CALLS (and this contract)
     for method, path, body in CALLS:
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic x"},
@@ -350,3 +361,36 @@ def test_11_v5_3_no_secret_in_an_alert_message_the_history_the_state_or_the_view
     texts.append((cfg.home / "audit.jsonl").read_text(encoding="utf-8"))
     for text in texts:
         assert [s for s in all_secret_values() if s in text] == [], text[:300]
+
+
+
+def test_12_v5_3_the_backtest_and_the_editor_carry_no_secret_and_write_only_alerts_yaml(tmp_path):
+    from tests._admin_world import SECRETS, alerts_world
+
+    client, _alerts, sender, (cfg, *_), _t, run = alerts_world(tmp_path)
+    run()
+    dev_token = SECRETS["dev"]["server.token"]  # dev's lumi.log carries it in an INFO line at 14:10
+    data = {i.name: _fingerprint(i.root) for i in cfg.instances}
+    home = _fingerprint(cfg.home)
+
+    careless = {"id": "careless", "kind": "log", "scope": ["dev"], "level": "INFO", "text": "careless"}
+    bt = client.post("/api/alerts/backtest", headers=AUTH, json={"rule": careless})
+    assert bt.status_code == 200 and bt.json()["fired"] == 1 and "a careless line with" in bt.text
+    assert _fingerprint(cfg.home) == home and sender.sent == []  # a back-test writes nothing, sends nothing
+
+    planted = careless | {"id": "planted", "text": dev_token}  # a secret typed into a rule's text
+    texts = [bt.text]
+    for path, body in (("/api/alerts/backtest", {"rule": planted}), ("/api/alerts/rules/preview", {"rule": planted})):
+        texts.append(client.post(path, headers=AUTH, json=body).text)
+    preview = client.post("/api/alerts/rules/preview", headers=AUTH, json={"rule": planted}).json()
+    r = client.post("/api/alerts/rules/apply", headers=AUTH, json={"rule": planted, "hash": preview["hash"]})
+    assert r.status_code == 200
+    texts += [r.text, client.get("/api/alerts", headers=AUTH).text,
+              client.post("/api/alerts/rules/planted/off", headers=AUTH).text,
+              (cfg.home / "audit.jsonl").read_text(encoding="utf-8")]
+    for text in texts:
+        assert [s for s in all_secret_values() if s in text] == [], text[:300]
+
+    changed = {k for k in set(home) | set(_fingerprint(cfg.home)) if home.get(k) != _fingerprint(cfg.home).get(k)}
+    assert changed == {"alerts.yaml", "audit.jsonl"}  # the editor's one file and its audit lines
+    assert {i.name: _fingerprint(i.root) for i in cfg.instances} == data  # never an instance's folder

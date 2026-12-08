@@ -459,7 +459,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def alerts_view() -> dict:
         view = alerts.view() if alerts is not None else alerts_status() | {"rules": [], "firing": [], "problem": None,
                                                                           "file": rl.FILE}
-        return view | {"deploy_busy": gd.agent_busy(cfg.agent_lock)}
+        return scrub(view | {"deploy_busy": gd.agent_busy(cfg.agent_lock)})  # a rule's text never carries a secret
 
     @app.get("/api/alerts/history", dependencies=guarded)
     def alerts_history(days: int = Query(default=30, ge=1, le=al.HISTORY_DAYS_MAX)) -> dict:
@@ -494,7 +494,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         except KeyError:
             raise HTTPException(status_code=404, detail=f"no alert rule {rule_id!r}") from None
         record("alert snooze", None, rule_target(out), "done", {"until": out["snoozed_until"]})
-        return out
+        return scrub(out)
 
     def alert_mute(rule_id: str, muted: bool) -> dict:
         action = "alert mute" if muted else "alert unmute"
@@ -507,7 +507,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
             record(action, None, rule_target(found.view()) if found else rule_id, f"refused: {exc}")
             raise HTTPException(status_code=409, detail=str(exc)) from None
         record(action, None, rule_target(out), "done")
-        return out
+        return scrub(out)
 
     @app.post("/api/alerts/rules/{rule_id}/mute", dependencies=guarded)
     def alert_mute_on(rule_id: str) -> dict:
@@ -673,6 +673,83 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    # --- v5.3: the back-test and the rule editor (LUMI-354) — alerts.yaml is the panel's own file: no typed prod and
+    # no deploy lock (it changes no instance); each change is one audit line -------------------------------------------
+
+    def scrub(obj: Any) -> Any:
+        """Every secret out of an answer — the instances' and the panel's own (a token typed into a rule's text, a
+        log line's detail)."""
+        return json.loads(redact_logs(json.dumps(obj, ensure_ascii=False)))
+
+    def rule_of(payload: dict) -> rl.Rule:
+        engine = alerts_or_409()
+        try:
+            return rl.validate(payload.get("rule") if isinstance(payload, dict) else None, engine.known)
+        except rl.RuleError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    def change_of(payload: dict) -> dict:
+        if isinstance(payload, dict) and "delete" in payload:
+            return {"delete": _str(payload, "delete") or ""}
+        return {"rule": payload.get("rule") if isinstance(payload, dict) else None}
+
+    @app.post("/api/alerts/backtest", dependencies=guarded)
+    def alert_backtest(payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """How many times a rule would have fired in the last 7 days (replayed; nothing sent, nothing written)."""
+        rule = rule_of(payload)
+        return scrub(alerts_or_409().backtest(rule, health=health.store, note=redact_logs))
+
+    @app.post("/api/alerts/rules/preview", dependencies=guarded)
+    def alert_rules_preview(payload: dict = Body(default={})) -> dict:  # noqa: B008
+        engine = alerts_or_409()
+        try:
+            return scrub(engine.preview(change_of(payload)))
+        except rl.RuleError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no alert rule {payload.get('delete')!r}") from None
+        except al.Refused as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    @app.post("/api/alerts/rules/apply", dependencies=guarded)
+    def alert_rules_apply(payload: dict = Body(default={})) -> dict:  # noqa: B008
+        engine = alerts_or_409()
+        change = change_of(payload)
+        action = "alert rule delete" if "delete" in change else "alert rule save"
+        try:
+            out = engine.apply(change, _str(payload, "hash") or "")
+        except rl.RuleError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no alert rule {change.get('delete')!r}") from None
+        except (al.Refused, OSError) as exc:
+            target = change.get("delete") or str((change.get("rule") or {}).get("id", "?"))
+            record(action, None, str(target), f"refused: {exc}")
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        record(action, None, f"{out['id']} — {out['words']}", "done")
+        return scrub(engine.view() | {"applied": out, "deploy_busy": gd.agent_busy(cfg.agent_lock)})
+
+    def alert_switch(rule_id: str, on: bool) -> dict:
+        action = "alert rule on" if on else "alert rule off"
+        try:
+            out = alerts_or_409().switch(rule_id, on)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no alert rule {rule_id!r}") from None
+        except (al.Refused, OSError) as exc:
+            found = alerts.rule(rule_id) if alerts is not None else None
+            record(action, None, rule_target(found.view()) if found else rule_id, f"refused: {exc}")
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        record(action, None, rule_target(out), "done")
+        return scrub(out)
+
+    @app.post("/api/alerts/rules/{rule_id}/on", dependencies=guarded)
+    def alert_rule_on(rule_id: str) -> dict:
+        return alert_switch(rule_id, True)
+
+    @app.post("/api/alerts/rules/{rule_id}/off", dependencies=guarded)
+    def alert_rule_off(rule_id: str) -> dict:
+        return alert_switch(rule_id, False)
 
     def logs_v2_10(instance: str, source: str, level: str, q: str, tail: int) -> dict:
         inst = instance_or_404(instance)

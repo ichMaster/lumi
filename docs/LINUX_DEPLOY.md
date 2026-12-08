@@ -527,8 +527,16 @@ rules:
   - {id: restart, kind: container, scope: [prod, dev], event: restart_or_oom, severity: critical, repeat_min: 30}
 ```
 
-(`log`, `usage` and `schedule` rules are kept and listed but evaluate from LUMI-354.) A broken file never stops the
-panel: the default rule runs and the Alerts view shows the problem. A failing message names the instance, the red
+More kinds (LUMI-354): a `log` rule counts the lines of an instance's `lumi.log` and its two Telegram logs that pass
+its level, logger and text (`{id: tools, kind: log, scope: [prod], logger: lumi.tools, count: 3, window_min: 10}`), a
+`usage` rule watches today's cost, one provider's, the month's forecast or the turns in an hour of the agent's
+instances summed or one (`{id: cost, kind: usage, scope: [lili], measure: cost_today, over: 5}`), a `schedule` rule
+fires when a row hasn't fired for some hours inside a window (`{id: brief, kind: schedule, scope: [lili, prod], row:
+morning-brief, hours: 26}`), and `box` is a scope for the box's disk (`kind: check, check: disk`) and the panel's own
+container. Edit the rules in the Alerts view rather than by hand: **Back-test** shows how many times a rule would have
+fired in the last 7 days, and saving shows the file's diff first (the first save writes the default rule into the file
+with yours; a file edited meanwhile asks you to preview again). A broken file never stops the panel: the default rule
+runs, the Alerts view shows the problem, and the editor waits until the file is fixed by hand. A failing message names the instance, the red
 detail, the rule's words and a link to its incident (`http://192.168.1.197:8767/#/server/incidents?id=…`, from
 `LUMI_ADMIN_URL` in the compose; without it, the incident's id). Several alerts of one instance in one run come as one
 message; a second rule firing inside an incident that already sent its message is held as "grouped". Inside a

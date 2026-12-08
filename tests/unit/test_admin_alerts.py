@@ -1,6 +1,8 @@
 """v2.11 LUMI-262 — alerts through the dedicated admin bot (``admin/alerts.py``): one failing message per episode,
 one recovery, the rate limit, prod only unless listed, a sender that never raises and never logs its token.
-No network, no real Telegram."""
+v5.3 LUMI-353 — the rule engine and the delivery; LUMI-354 — the ``log``, ``usage`` and ``schedule`` rules, the box
+scope, the back-test equal to the live firings per kind (sending and writing nothing), the editor.
+No network, no real Telegram; the clock injected."""
 
 from __future__ import annotations
 
@@ -12,8 +14,11 @@ import pytest
 
 from admin import alerts as al
 from admin import health as hl
+from admin import history as hs
+from admin import readers as rd
 from admin import registry as rg
 from admin import rules as rl
+from admin import usage as us
 from admin.health import AMBER, GREEN, RED, CheckResult
 from admin.registry import AlertsConfig
 
@@ -541,12 +546,327 @@ def test_v5_3_the_history_keeps_400_days_and_reads_by_days(tmp_path):
     assert [r["ts"][:10] for r in alerts.history(400)] == ["2026-11-11", "2026-10-02"]
 
 
-def test_v5_3_log_usage_and_schedule_rules_are_kept_but_not_evaluated_yet(tmp_path):
-    alerts, clock, sender = _engine(
-        tmp_path, _rule(id="tools", kind="log", scope="[prod]", logger="lumi.tools", count=3),
-        _rule(id="cost", kind="usage", scope="[lili]", over=5),
-        _rule(id="brief", kind="schedule", scope="[lili]", hours=12))
-    view = alerts.view()
-    assert [(r["id"], r["evaluated"]) for r in view["rules"]] == [("tools", False), ("cost", False),
-                                                                    ("brief", False)]
-    assert alerts.observe({"prod": _run(server=RED)}) == [] and sender.sent == []
+# --- v5.3 LUMI-354: the log / usage / schedule rules, the box, the back-test, the editor ----------------------------
+
+BOTH = AlertsConfig(chat_id=1, instances=("prod", "dev"), token=BOT)
+T0 = datetime(2026, 11, 11, 18, 0, tzinfo=TZ)  # Clock()'s start
+
+
+def _inst(tmp_path, name: str, *, scheduler: bool = True) -> rd.Instance:
+    root = tmp_path / name
+    (root / "data").mkdir(parents=True)
+    (root / "settings.yaml").write_text(f"instance:\n  env: {name}\nscheduler:\n  enabled: {str(scheduler).lower()}\n",
+                                        encoding="utf-8")
+    return rd.Instance(name, root, "http://127.0.0.1:1", f"lumi-{name}")
+
+
+def _line(when: datetime, level: str, logger: str, message: str) -> str:
+    return f"{when:%Y-%m-%d %H:%M:%S},001 {level} {logger}: {message}\n"
+
+
+def _add(path, text: str) -> None:
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _call(when: datetime, *, kind: str = "reply", origin: str = "turn") -> str:
+    """One model call costing $1.00 (a million input tokens of Haiku)."""
+    return json.dumps({"ts": when.isoformat(), "kind": kind, "model": "claude-haiku-4-5", "input": 1_000_000,
+                       "output": 0, "cache_read": 0, "cache_write": 0, "origin": origin}) + "\n"
+
+
+def _engine354(tmp_path, *rules: str, **kw):
+    home = tmp_path / "admin"
+    home.mkdir(parents=True, exist_ok=True)
+    (home / rl.FILE).write_text("rules:\n" + "".join(rules), encoding="utf-8")
+    clock, sender = Clock(), al.FakeSender()
+    return al.Alerts(BOTH, sender, clock=clock, home=home, **kw), clock, sender
+
+
+def test_v5_3_lumi_354_a_log_rule_fires_once_after_n_lines_and_recovers_when_its_window_empties(tmp_path):
+    dev = _inst(tmp_path, "dev")
+    lumi, tg_in = dev.data / "lumi.log", dev.data / "telegram-inbound.log"
+    lumi.write_text(_line(T0 - timedelta(hours=1), "ERROR", "lumi.tools", "web timeout"), encoding="utf-8")
+    alerts, clock, sender = _engine354(
+        tmp_path, _rule(id="timeouts", kind="log", scope="[dev]", logger="lumi.tools", text="timeout", count=2,
+                        window_min=5, severity="critical", rate_limit_min=0), instances=[dev],
+        redact=lambda _name, text: text.replace("SECRET-XYZ", "•••"))
+    alerts.observe({})  # the first read: the old line is outside the 5 minutes
+    _add(lumi, _line(clock.now, "ERROR", "lumi.tools", "call timeout one")
+         + _line(clock.now, "INFO", "lumi.tools", "a timeout below the level")
+         + _line(clock.now, "ERROR", "lumi.brain", "a timeout of another logger"))
+    clock.tick(1)
+    alerts.observe({})
+    _add(tg_in, _line(clock.now, "ERROR", "lumi.tools.tg", "send failed"))  # the daemons' logs are read too
+    clock.tick(1)
+    alerts.observe({})
+    assert sender.sent == []  # one matching line so far: "send failed" doesn't say timeout (yet)
+    _add(tg_in, "Traceback (most recent call last):\n    TimeoutError: read timeout\n")  # its traceback, a run later
+    clock.tick(1)
+    alerts.observe({})
+    assert sender.sent == ["⚠ Lumi dev failing: 2 matching lines in 5 min — the last: lumi.tools.tg: send failed — "
+                           "«ERROR from lumi.tools containing «timeout», 2 times in 5 minutes»"]
+    clock.tick(1)
+    alerts.observe({})  # still two in the window: no second message
+    clock.tick(2)
+    alerts.observe({})  # 18:06: the 18:00 line left the window
+    assert sender.sent[1] == ("✓ Lumi dev recovered after 3 min — «ERROR from lumi.tools containing «timeout», "
+                              "2 times in 5 minutes»")
+    lumi.write_text("", encoding="utf-8")  # trimmed: read again from its start
+    clock.tick(4)
+    _add(lumi, _line(clock.now, "ERROR", "lumi.tools", "timeout SECRET-XYZ") * 2)
+    alerts.observe({})
+    assert len(sender.sent) == 3 and "timeout •••" in sender.sent[2] and "SECRET-XYZ" not in sender.sent[2]
+
+
+def _usage_home(tmp_path, home) -> None:
+    """The month's earlier days in the panel's rollups: $1 a day on dev, closed through 2026-11-10."""
+    (home / us.USAGE_DIR).mkdir(parents=True, exist_ok=True)
+    rows = [{"day": f"2026-11-{d:02d}", "row": "group", "provider": "anthropic", "service": "model", "model": "x",
+             "kind": "reply", "origin": "turn", "channel": "", "calls": 1, "cost": 1.0} for d in range(1, 11)]
+    (home / us.USAGE_DIR / "dev.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    (home / us.USAGE_DIR / us.STATE_FILE).write_text(json.dumps({"dev": "2026-11-10", "prod": "2026-11-10"}),
+                                                     encoding="utf-8")
+
+
+def test_v5_3_lumi_354_usage_rules_fire_and_recover_today_s_cost_the_forecast_turns_summed_a_provider(tmp_path):
+    prod, dev = _inst(tmp_path, "prod"), _inst(tmp_path, "dev")
+    alerts, clock, sender = _engine354(
+        tmp_path, _rule(id="cost", kind="usage", scope="[lili, dev]", measure="cost_today", over=1.5,
+                        severity="critical"),
+        _rule(id="busy", kind="usage", scope="[lili]", measure="turns_hour", over=2, severity="critical"),
+        _rule(id="google", kind="usage", scope="[lili]", measure="provider_cost_today", provider="google",
+              over=0.1, severity="critical"),
+        _rule(id="forecast", kind="usage", scope="[lili, dev]", measure="forecast_month", over=31,
+              severity="critical"), instances=[prod, dev])
+    _usage_home(tmp_path, alerts.home)
+    alerts.rollups = us.Rollups(alerts.home, [prod, dev], clock=clock)
+    (dev.data / "cache-log.jsonl").write_text(_call(T0 - timedelta(minutes=10)), encoding="utf-8")
+    (prod.data / "cache-log.jsonl").write_text(_call(T0 - timedelta(minutes=5)), encoding="utf-8")
+    alerts.observe({})  # dev $1 today, two turns in the hour (prod + dev), the forecast (10 + 1) × 30 / 11 = $30
+    assert sender.sent == []
+    clock.tick(1)
+    _add(dev.data / "cache-log.jsonl", _call(clock.now))
+    alerts.observe({})
+    assert sender.sent == [
+        "⚠ Lumi dev failing: today’s cost $2.00 — «today’s cost over $1.50»; the month’s forecast $32.73 — "
+        "«the month’s forecast over $31.00»",
+        "⚠ Lumi lili failing: 3 turns in the last hour — «turns in an hour over 2»"]  # prod's and dev's summed
+    clock.tick(51)  # 18:52: the 17:50 turn left the hour
+    alerts.observe({})
+    assert sender.sent[2] == "✓ Lumi lili recovered after 51 min — «turns in an hour over 2»"
+    clock.now = datetime(2026, 11, 12, 0, 1, tzinfo=TZ)  # a new day: today's cost starts again; the forecast
+    alerts.observe({})                                   # (10 + 2 + 0) × 30 / 12 = $30
+    assert sender.sent[3:] == ["✓ Lumi dev recovered after 6 h 0 min — «today’s cost over $1.50»",
+                               "✓ Lumi dev recovered after 6 h 0 min — «the month’s forecast over $31.00»"]
+    assert not any("google" in m for m in sender.sent)  # all of it was Anthropic's
+
+
+def test_v5_3_lumi_354_schedule_rules_fire_on_a_stale_row_inside_their_window_and_recover_on_a_firing(tmp_path):
+    prod, dev = _inst(tmp_path, "prod", scheduler=False), _inst(tmp_path, "dev")
+    state = {"%brief#at 08:00##": (T0 - timedelta(hours=13)).isoformat()}
+    (dev.data / "schedule.state").write_text(json.dumps(state), encoding="utf-8")
+    (prod.data / "schedule.state").write_text(json.dumps(state), encoding="utf-8")  # its scheduler is off: no data
+    ledger = dev.data / "cache-log.jsonl"
+    ledger.write_text(_call(T0 - timedelta(hours=30), kind="think", origin="schedule:morning-walk"), encoding="utf-8")
+    alerts, clock, sender = _engine354(
+        tmp_path, _rule(id="brief", kind="schedule", scope="[lili]", row="'%brief'", hours=12,
+                        between="'08:00-23:00'", severity="critical"),
+        _rule(id="walk", kind="schedule", scope="[lili, dev]", row="morning-walk", hours=26, severity="critical"),
+        _rule(id="night", kind="schedule", scope="[lili, dev]", hours=1, between="'02:00-03:00'",
+              severity="critical"), instances=[prod, dev])
+    alerts.observe({})
+    assert sender.sent == ["⚠ Lumi dev failing: %brief last fired 05:00 (13 h ago) — «no firing of %brief in 12 h "
+                           "between 08:00 and 23:00»; morning-walk last fired 11-10 12:00 (30 h ago) — «no firing of "
+                           "morning-walk in 26 h»"]  # prod's scheduler is off; night is outside its window
+    clock.tick(5)
+    (dev.data / "schedule.state").write_text(json.dumps({"%brief#at 08:00##": clock.now.isoformat()}),
+                                             encoding="utf-8")
+    _add(ledger, _call(clock.now, kind="think", origin="schedule:morning-walk"))
+    alerts.observe({})
+    assert sender.sent[1:] == ["✓ Lumi dev recovered after 5 min — «no firing of %brief in 12 h between 08:00 and "
+                               "23:00»", "✓ Lumi dev recovered after 5 min — «no firing of morning-walk in 26 h»"]
+
+
+def test_v5_3_lumi_354_a_box_check_reads_the_box_disk_from_the_newest_host_sample(tmp_path):
+    samples = FakeSamples()
+    alerts, clock, sender = _engine(tmp_path, _rule(id="box-disk", kind="check", scope="[box]", check="disk",
+                                                    severity="critical"), samples=samples)
+
+    def host(free: int) -> None:
+        samples.minutes.append({"ts": clock.now.isoformat(), "group": "host", "disk_free": free, "disk_total": 100})
+
+    alerts.observe({})  # no host sample yet: nothing
+    host(30)
+    alerts.observe({})
+    clock.tick(1)
+    host(3)
+    alerts.observe({})
+    assert sender.sent == ["⚠ Lumi box failing: disk (3 % free) — «disk red»"]
+    clock.tick(5)
+    alerts.observe({})  # no fresh sample says nothing about now: the firing stays
+    assert len(sender.sent) == 1 and [f["scope"] for f in alerts.view()["firing"]] == ["box"]
+    host(40)
+    alerts.observe({})
+    assert sender.sent[1] == "✓ Lumi box recovered after 5 min — «disk red»"
+
+
+# --- the back-test equals the live firings, per kind ---------------------------------------------------------------
+
+
+def _live(alerts, clock, minutes: int, *, latest=lambda t: {}, before=lambda t: None) -> set[tuple[str, str]]:
+    """The engine once a minute for ``minutes`` runs (the clock ends on the last): every firing it opened."""
+    opened: set[tuple[str, str]] = set()
+    for i in range(minutes):
+        if i:
+            clock.tick(1)
+        before(clock.now)
+        alerts.observe(latest(clock.now))
+        opened |= {(f.scope, f.since) for f in alerts.firings.values()}
+    return opened
+
+
+def _fingerprint(root) -> dict:
+    return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _backtest(tmp_path, alerts, sender, **kw) -> tuple[set[tuple[str, str]], dict]:
+    before, sent = _fingerprint(tmp_path), list(sender.sent)
+    out = alerts.backtest(alerts.rules[0], **kw)
+    assert _fingerprint(tmp_path) == before and sender.sent == sent  # nothing written, nothing sent
+    return {(f["scope"], f["since"]) for f in out["firings"] if not f["approximate"]}, out
+
+
+def _at(minute: int) -> datetime:
+    return T0 + timedelta(minutes=minute)
+
+
+def test_v5_3_lumi_354_the_backtest_of_a_check_rule_equals_the_live_firings(tmp_path):
+    alerts, clock, sender = _engine(tmp_path, _rule(id="server", kind="check", scope="[dev]", check="server",
+                                                    for_min=2, severity="critical"), cfg=BOTH)
+    store = hs.HealthStore(tmp_path / "health" / "health.jsonl", clock=clock)
+    red = {*range(10, 15), 40, 41, *range(70, 91)}
+
+    def statuses(t: datetime) -> dict[str, str]:
+        minute = int((t - T0).total_seconds() // 60)
+        return {"server": RED if minute in red else AMBER if 50 <= minute < 55 else GREEN, "state": GREEN}
+
+    live = _live(alerts, clock, 120, latest=lambda t: {"dev": [CheckResult(n, s, "x") for n, s in statuses(t).items()]},
+                 before=lambda t: store.add({"ts": t.isoformat(), "instance": "dev", "checks": statuses(t)}))
+    store.hours.append({"hour": (T0 - timedelta(days=3)).isoformat(), "instance": "dev", "minutes": 60, "red": 5,
+                        "checks": {"server": {"red": 5, "green": 55}}})  # beyond the minute rows: the hourly rollup
+    replayed, out = _backtest(tmp_path, alerts, sender, health=store)
+    assert replayed == live == {("dev", _at(10).isoformat()), ("dev", _at(70).isoformat())}
+    assert out["fired"] == 3 and out["approximate"] == 1
+    assert {c["part"].split(" (")[0] for c in out["covered"]} == {"the health runs", "the hourly health rollup"}
+
+
+@pytest.mark.parametrize("rule, since", [
+    (_rule(id="flaky", kind="container", scope="[dev]", event="restarts", count=2, window_min=5, severity="critical"),
+     (12, 61)),
+    (_rule(id="mem", kind="container", scope="[dev]", event="memory", percent=80, for_min=3, severity="critical"),
+     (20,)),  # 18:50–18:51 is two minutes: under for_min
+], ids=["restarts", "memory"])
+def test_v5_3_lumi_354_the_backtest_of_a_container_rule_equals_the_live_firings(tmp_path, rule, since):
+    samples = FakeSamples()
+    for m in (10, 12, 30, 60, 61, 62):
+        samples.event(_at(m), "restart", count=m)
+    for m in range(0, 100):
+        mem = 900 if 20 <= m < 30 or 50 <= m < 52 else 100
+        samples.minutes.append({"ts": _at(m).isoformat(), "group": "dev", "service": "server", "mem": mem,
+                                "limit": 1000, "cpu": 1.0})
+    alerts, clock, sender = _engine(tmp_path, rule, cfg=BOTH, samples=samples)
+    live = _live(alerts, clock, 100)
+    replayed, _ = _backtest(tmp_path, alerts, sender)
+    assert replayed == live == {("dev", _at(m).isoformat()) for m in since}
+
+
+def test_v5_3_lumi_354_the_backtest_of_a_log_rule_equals_the_live_firings(tmp_path):
+    dev = _inst(tmp_path, "dev")
+    (dev.data / "lumi.log").write_text("".join(
+        _line(_at(m), "ERROR", "lumi.brain", f"boom {m}") for m in (5, 6, 30, 50, 51, 52)), encoding="utf-8")
+    alerts, clock, sender = _engine354(tmp_path, _rule(id="boom", kind="log", scope="[dev]", text="boom", count=2,
+                                                       window_min=3, severity="critical"), instances=[dev])
+    live = _live(alerts, clock, 80)
+    replayed, out = _backtest(tmp_path, alerts, sender)
+    assert replayed == live == {("dev", _at(6).isoformat()), ("dev", _at(51).isoformat())}
+    assert [c["part"] for c in out["covered"]] == ["lumi.log", "telegram-in", "telegram-out"]
+
+
+def test_v5_3_lumi_354_the_backtest_of_a_usage_rule_equals_the_live_firings(tmp_path):
+    prod, dev = _inst(tmp_path, "prod"), _inst(tmp_path, "dev")
+    (dev.data / "cache-log.jsonl").write_text("".join(_call(_at(m)) for m in (0, 10, 20, 100)), encoding="utf-8")
+    (prod.data / "cache-log.jsonl").write_text("".join(_call(_at(m)) for m in (15, 30)), encoding="utf-8")
+    alerts, clock, sender = _engine354(tmp_path, _rule(id="busy", kind="usage", scope="[lili]", measure="turns_hour",
+                                                       over=3, severity="critical"), instances=[prod, dev])
+    live = _live(alerts, clock, 150)
+    replayed, _ = _backtest(tmp_path, alerts, sender)
+    assert replayed == live == {("lili", _at(20).isoformat())}  # four turns in an hour from 18:20
+
+
+def test_v5_3_lumi_354_the_backtest_of_a_schedule_rule_equals_the_live_firings(tmp_path):
+    dev = _inst(tmp_path, "dev")
+    (dev.data / "cache-log.jsonl").write_text("".join(_call(_at(m), kind="think", origin="schedule:walk")
+                                                      for m in (0, 100, 130)), encoding="utf-8")
+    (dev.data / "schedule.state").write_text(json.dumps({"%other#every 10m##": _at(0).isoformat()}),
+                                             encoding="utf-8")
+    alerts, clock, sender = _engine354(tmp_path, _rule(id="walk", kind="schedule", scope="[lili, dev]", row="walk",
+                                                       hours=0.5, severity="critical"), instances=[dev])
+    live = _live(alerts, clock, 140)
+    replayed, _ = _backtest(tmp_path, alerts, sender)
+    assert replayed == live == {("dev", _at(31).isoformat())}  # stale after 30 minutes, until the 18:100 firing
+
+
+# --- the editor -------------------------------------------------------------------------------------------------------
+
+
+TOOLS = {"id": "tools", "kind": "log", "scope": ["prod"], "logger": "lumi.tools", "count": 3}
+
+
+def test_v5_3_lumi_354_the_editor_previews_a_diff_and_applies_it_against_its_hash_the_first_write_keeps_the_default(
+        tmp_path):
+    alerts, clock, sender = _engine(tmp_path)  # no file: the default rule
+    pv = alerts.preview({"rule": TOOLS})
+    assert (pv["action"], pv["id"], pv["new"], pv["first_write"]) == ("save", "tools", True, True)
+    assert pv["words"] == "ERROR from lumi.tools, 3 times in 10 minutes" and pv["rule"]["kind"] == "log"
+    assert "+- id: any-check-red\n" in pv["diff"] and "+- id: tools\n" in pv["diff"]
+    assert not (tmp_path / rl.FILE).exists()  # a preview writes nothing
+    assert alerts.apply({"rule": TOOLS}, pv["hash"]) == {"action": "save", "id": "tools",
+                                                          "words": "ERROR from lumi.tools, 3 times in 10 minutes"}
+    assert [r.id for r in alerts.rules] == ["any-check-red", "tools"]  # the engine read the file again
+    assert [r.id for r in rl.parse((tmp_path / rl.FILE).read_text(encoding="utf-8"))] == ["any-check-red", "tools"]
+
+    changed = {"rule": TOOLS | {"count": 5}}
+    pv = alerts.preview(changed)
+    assert not pv["new"] and "-  count: 3\n" in pv["diff"] and "+  count: 5\n" in pv["diff"]
+    alerts.switch("tools", False)  # the file changes after the preview
+    before = (tmp_path / rl.FILE).read_text(encoding="utf-8")
+    with pytest.raises(al.Stale, match="preview again"):
+        alerts.apply(changed, pv["hash"])
+    assert (tmp_path / rl.FILE).read_text(encoding="utf-8") == before and alerts.rule("tools").on is False
+
+    with pytest.raises(rl.RuleError, match="count"):
+        alerts.preview({"rule": TOOLS | {"count": 0}})
+    with pytest.raises(rl.RuleError):
+        alerts.preview({})
+    pv = alerts.preview({"delete": "tools"})
+    assert pv["action"] == "delete" and "-- id: tools\n" in pv["diff"] and pv["rule"] is None
+    alerts.apply({"delete": "tools"}, pv["hash"])
+    assert [r.id for r in alerts.rules] == ["any-check-red"]
+    with pytest.raises(KeyError):
+        alerts.preview({"delete": "tools"})
+
+
+def test_v5_3_lumi_354_on_off_and_a_broken_file_refuses_the_editor(tmp_path):
+    alerts, clock, sender = _engine(tmp_path)
+    alerts.observe({"prod": _run(server=RED)})
+    assert alerts.view()["firing"] and alerts.switch("any-check-red", False)["on"] is False
+    clock.tick(1)
+    alerts.observe({"prod": _run(server=RED)})  # off: not evaluated, its firing gone without a recovery
+    assert alerts.view()["firing"] == [] and len(sender.sent) == 1
+    assert alerts.switch("any-check-red", True)["on"] is True
+    (tmp_path / rl.FILE).write_text("rules: [ {id: x, kind: loud} ]\n", encoding="utf-8")
+    alerts.reload()
+    for call in (lambda: alerts.preview({"rule": TOOLS}), lambda: alerts.switch("any-check-red", False)):
+        with pytest.raises(al.Refused, match="fix the file"):
+            call()

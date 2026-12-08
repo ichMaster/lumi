@@ -1,6 +1,7 @@
 """v5.3 LUMI-353 — the alert rules (``admin/rules.py``): a rule of each kind validates and has its words, a refusal
 names the field and the values it allows, ``alerts.yaml`` absent → the default rule (v2.11), broken → the defaults
-plus the problem, the quiet hours across midnight, the file written and read back."""
+plus the problem, the quiet hours across midnight, the file written and read back; LUMI-354: every kind evaluated, the
+scopes a rule fires on."""
 
 from __future__ import annotations
 
@@ -53,8 +54,20 @@ def test_a_rule_of_each_kind_validates_and_has_its_words(raw, words):
     rule = rl.validate(raw, KNOWN)
     assert rule.words == words and rl.describe(rule) == words
     assert rule.kind == raw["kind"] and rule.scope == tuple(raw["scope"])
-    assert rule.evaluated is (rule.kind in ("check", "container"))  # log / usage / schedule: LUMI-354
+    assert rule.evaluated is True  # v5.3 LUMI-354: every kind is evaluated
     assert rl.validate(rule.to_dict(), KNOWN) == rule  # what the file keeps reads back the same
+
+
+SCOPES = {"model-red": ("prod", "dev"), "cost": ("lili",), "forecast": ("prod",), "brief": ("prod",),
+          "brief-row": ("prod", "dev"), "cpu": ("box",), "disk": ("box",), "timeouts": ("dev",)}
+
+
+@pytest.mark.parametrize("rule_id, scopes", SCOPES.items())
+def test_v5_3_lumi_354_the_scopes_a_rule_fires_on(rule_id, scopes):
+    """A usage rule fires once — on its agent (summed) or the instance it names; a schedule rule on each of its agent's
+    instances (a scheduler is an instance's), or the one it names; the others on their scope as listed."""
+    raw = next(r for r, _ in EACH_KIND if r["id"] == rule_id)
+    assert rl.scopes(rl.validate(raw, KNOWN), KNOWN) == scopes
 
 
 @pytest.mark.parametrize("change, field, allowed", [

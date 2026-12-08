@@ -1,11 +1,13 @@
 """Alerts through a **dedicated admin bot** (v2.11, LUMI-262; its own BotFather token in the admin ``secrets.yaml``,
 never her prod or dev bot) — since v5.3 (LUMI-353) **from rules** (:mod:`admin.rules`, ``alerts.yaml``).
 
-After each health run :meth:`Alerts.observe` evaluates every rule that is on, per scope (an instance, or the box).
-This version evaluates ``check`` (the run's results; for ``model`` also the model failures of the last hour) and
-``container`` (the v5.2 container events and minute samples); a ``log``, ``usage`` or ``schedule`` rule is kept and
-listed but evaluates once LUMI-354 lands. A **firing** per rule × scope opens when the condition has held for the
-rule's ``for_min`` minutes, stays while it holds and clears when it stops (the recovery).
+After each health run :meth:`Alerts.observe` evaluates every rule that is on, per scope (:func:`admin.rules.scopes`)
+— each kind's condition is :mod:`admin.evaluators`' (the same functions the back-test replays): ``check`` (the run's
+results; for ``model`` also the model failures of the last hour; the box: its disk free), ``container`` (the v5.2
+container events and minute samples; the box: the panel's container), and since LUMI-354 ``log`` (the instance's logs
+followed by offset), ``usage`` (the ledgers and the rollups) and ``schedule`` (``schedule.state`` and the ledger's
+``schedule:<row>`` calls). A **firing** per rule × scope opens when the condition has held for the rule's ``for_min``
+minutes, stays while it holds and clears when it stops (the recovery).
 
 **The delivery**, through :class:`TelegramSender` (which never raises and never logs the token):
 
@@ -21,7 +23,11 @@ rule's ``for_min`` minutes, stays while it holds and clears when it stops (the r
 - a **reminder** every ``repeat_min`` while a sent firing holds and nobody acknowledged it.
 
 **The owner's actions:** :meth:`ack` (stops the reminders; the firing stays listed until it clears), :meth:`snooze`
-(one rule, an hour or until 08:00), :meth:`mute` / :meth:`unmute` (the rule's ``muted`` in ``alerts.yaml``).
+(one rule, an hour or until 08:00), :meth:`mute` / :meth:`unmute` (the rule's ``muted`` in ``alerts.yaml``),
+:meth:`switch` (its ``on``); **the editor** (LUMI-354): :meth:`preview` (a rule saved — added or replaced by its id —
+or deleted: validated, the ``alerts.yaml`` diff and the file's hash) and :meth:`apply` (against that hash, written
+atomically, the rules read again); the first write puts the default rule in the file with the change. A broken file
+is refused until it is fixed by hand. :meth:`backtest` replays a rule over the last 7 days (sends and writes nothing).
 
 **The stores** (the panel's own folder): ``alerts-state.json`` — the firings, the acknowledgements, the snoozes, the
 rate windows, the held queue — rewritten atomically after each change, so a panel restart continues;
@@ -35,20 +41,25 @@ checks, the 10-minute limit with the held message sent at the window's end, one 
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import logging
 import os
 import threading
 import urllib.request
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
-from admin import containers as ct
+from admin import evaluators as ev
+from admin import logs as lg
+from admin import readers as rd
 from admin import rules as rl
-from admin.health import AMBER, RED, CheckResult
+from admin import usage as us
+from admin.health import CheckResult
 from admin.registry import AlertsConfig
 
 DETAIL_MAX = 120
@@ -58,7 +69,7 @@ HISTORY_FILE = "alerts-history.jsonl"
 HISTORY_KEEP = timedelta(days=400)
 HISTORY_DAYS_MAX = 400
 INCIDENT_KEEP = timedelta(days=2)
-FRESH = timedelta(minutes=2)  # a container's minute row older than this says nothing about now
+FRESH = ev.FRESH  # a container's minute row older than this says nothing about now
 MORNING = time(8, 0)
 SNOOZES = ("1h", "morning")
 BATCH_MAX = 30  # the most lines one "held overnight" message lists
@@ -123,6 +134,10 @@ class FakeSender:
 
 class Refused(Exception):
     """An owner action the engine won't take; ``str(exc)`` says why (the route answers 409)."""
+
+
+class Stale(Refused):
+    """``alerts.yaml`` changed since the editor's preview (the route answers 409: preview again)."""
 
 
 def held_rate(minutes: int) -> str:
@@ -204,6 +219,80 @@ def morning_after(now: datetime) -> datetime:
     return today if now < today else today + timedelta(days=1)
 
 
+class _Run:
+    """One run's reads, made once and shared by its rules (the clock read once)."""
+
+    def __init__(self, engine: Alerts, now: datetime) -> None:
+        self.engine = engine
+        self.now = now
+        self._index: ev.RowIndex | None = None
+        self._events: list[dict] | None = None
+        self._spends: dict[str, list[ev.Spend]] = {}
+        self._schedules: dict[str, tuple[dict, list[dict]] | None] = {}
+        self._logs: dict[str, list[lg.Entry] | None] = {}
+
+    def index(self) -> ev.RowIndex:
+        if self._index is None:
+            self._index = ev.RowIndex(self.engine.samples.minutes if self.engine.samples is not None else [])
+        return self._index
+
+    def box(self) -> list[CheckResult] | None:
+        """The box's disk check from the newest fresh host sample (the v5.2 box reader's figure)."""
+        return ev.box_results(self.index(), self.now) if self.engine.samples is not None else None
+
+    def events(self) -> list[dict]:
+        if self._events is None:
+            self._events = self.engine._container_events(self.now)
+        return self._events
+
+    def spends(self, inst: rd.Instance) -> list[ev.Spend]:
+        """The instance's ledger records of today and the last hour, priced."""
+        if inst.name not in self._spends:
+            since = min(self.now.date(), (self.now - timedelta(hours=1)).date()).isoformat()
+            ttl = self.engine.rollups.ttl_of(inst) if self.engine.rollups is not None else "5m"
+            self._spends[inst.name] = ev.read_spends(inst, since, ttl, self.now.tzinfo)
+        return self._spends[inst.name]
+
+    def schedule(self, name: str) -> tuple[dict, list[dict]] | None:
+        """``(schedule.state, the ledger's schedule:<row> calls)`` of an instance whose scheduler is on."""
+        if name not in self._schedules:
+            inst = self.engine.instances.get(name)
+            if inst is None or not ev.scheduler_on(inst, self.now):
+                self._schedules[name] = None
+            else:
+                tails = self.engine._origin_tails
+                tail = tails.setdefault(name, ev.OriginTail(inst.data / us.CACHE_LOG, self.now.tzinfo))
+                self._schedules[name] = (ev.schedule_state(inst), tail.poll(self.now))
+        return self._schedules[name]
+
+    def log_entries(self, name: str) -> list[lg.Entry] | None:
+        """The instance's log lines its log rules may count (their lowest level, their longest window)."""
+        if name not in self._logs:
+            inst = self.engine.instances.get(name)
+            rules = [r for r in self.engine.rules if r.on and r.kind == "log" and name in r.scope]
+            if inst is None or not rules:
+                self._logs[name] = None
+            else:
+                tail = self.engine._log_tails.get(name)
+                if tail is None:
+                    tail = self.engine._log_tails[name] = ev.LogTail(ev.log_sources([inst], name),
+                                                                     self.now.tzinfo)
+                keep = timedelta(minutes=max(r.fields["window_min"] for r in rules))
+                level = min((r.fields["level"] for r in rules), key=lg.LEVELS.index)
+                self._logs[name] = tail.poll(self.now, keep, level)
+        return self._logs[name]
+
+    def forget(self) -> None:
+        """Drop the followers of the instances no rule reads any more."""
+        engine = self.engine
+        logs = {s for r in engine.rules if r.on and r.kind == "log" for s in r.scope}
+        for name in [n for n in engine._log_tails if n not in logs]:
+            engine._log_tails.pop(name)
+        sched = {s for r in engine.rules if r.on and r.kind == "schedule" for s in rl.scopes(r, engine.known)}
+        for name in [n for n in engine._origin_tails if n not in sched]:
+            engine._origin_tails.pop(name)
+
+
 class Alerts:
     """The rule engine over the health runs and the delivery (the clock injected; pure but for the sender and the
     panel's own files when ``home`` is given)."""
@@ -213,7 +302,8 @@ class Alerts:
                  redact: Callable[[str, str], str] | None = None, home: Path | None = None,
                  known: rl.Known | None = None, incident_of: Callable[[str], str | None] | None = None,
                  samples: Any = None, model_failures: Callable[[str], int | None] | None = None,
-                 panel_url: str | None = None) -> None:
+                 panel_url: str | None = None, instances: Iterable[rd.Instance] = (),
+                 rollups: us.Rollups | None = None) -> None:
         self.cfg = cfg
         self.sender = sender
         self.clock = clock
@@ -224,6 +314,11 @@ class Alerts:
         self.samples = samples  # admin.samples.Samples — the container events and minute rows
         self.model_failures = model_failures
         self.panel_url = (panel_url or "").strip().rstrip("/") or None
+        self.instances = {i.name: i for i in instances}  # v5.3 (LUMI-354): the log / usage / schedule rules' data
+        self.rollups = rollups
+        self._log_tails: dict[str, ev.LogTail] = {}        # instance → its log rules' lines, followed by offset
+        self._origin_tails: dict[str, ev.OriginTail] = {}  # instance → its ledger's schedule:<row> calls
+        self._past: dict[str, tuple[str, dict[str, float]]] = {}  # usage scope → (today, the month's earlier days)
         self._lock = threading.RLock()
         self.rules: list[rl.Rule] = []
         self.problem: str | None = None
@@ -357,76 +452,83 @@ class Alerts:
     def _clean(self, instance: str, text: str) -> str:
         return self.redact(instance, text) if self.redact is not None else text
 
-    def _check(self, rule: rl.Rule, scope: str, latest: dict[str, list[CheckResult]]) -> tuple[bool, str] | None:
-        results = latest.get(scope)
+    def _note(self, scope: str) -> Callable[[str], str]:
+        """A detail's text: redacted, then capped — a cut secret can't be found (v2.11 review #3)."""
+        return lambda text: _short(self._clean(scope, text))
+
+    def _check(self, rule: rl.Rule, scope: str, latest: dict[str, list[CheckResult]],
+               run: _Run) -> tuple[bool, str] | None:
+        results = run.box() if scope == rl.BOX else latest.get(scope)
         if results is None:
-            return None  # no run for it: nothing changes (as v2.11)
-        f = rule.fields
-        statuses = (RED,) if f["turns"] == "red" else (AMBER, RED)
-        hit = [r for r in results if r.status in statuses and (f["check"] == rl.ANY or r.name == f["check"])]
-        parts = [f"{r.name} ({_short(self._clean(scope, r.detail))})" if r.detail else r.name
-                 for r in hit]  # redacted before the cap: a cut secret can't be found (review #3)
-        if f.get("failures") and self.model_failures is not None:
+            return None  # no run for it (or no fresh box sample): nothing changes (as v2.11)
+        failures = None
+        if rule.fields.get("failures") and self.model_failures is not None:
             try:
                 failures = self.model_failures(scope)
             except Exception:  # noqa: BLE001 — a reader's surprise never stops the alerts
                 failures = None
-            if failures is not None and failures >= f["failures"]:
-                parts.append(f"{failures} model failures in the last hour")
-        return bool(parts), ", ".join(parts)
+        return ev.check_condition(rule.fields, results, failures, self._note(scope))
 
-    def _container(self, rule: rl.Rule, scope: str, now: datetime, events: list[dict]) -> tuple[bool, str] | None:
+    def _container(self, rule: rl.Rule, scope: str, run: _Run) -> tuple[bool, str] | None:
         if self.samples is None:
             return None
-        f = rule.fields
-        event, services = f["event"], set(f.get("services") or ())
+        latest = run.index().latest(scope, run.now) if rule.fields["event"] in ("memory", "cpu") else {}
+        return ev.container_condition(rule.fields, scope, run.now, run.events(), latest)
 
-        def mine(service: Any) -> bool:
-            return not services or service in services
+    def _log(self, rule: rl.Rule, scope: str, run: _Run) -> tuple[bool, str] | None:
+        entries = run.log_entries(scope)
+        if entries is None:
+            return None
+        matches = ev.log_matches(rule.fields, entries)
+        return ev.log_condition(rule.fields, matches, [e.when for e in matches], run.now, self._note(scope))
 
-        if event in ("memory", "cpu"):
-            parts = []
-            latest: dict[str, dict] = {}
-            for row in self.samples.minutes:
-                if row.get("group") == scope and mine(row.get("service")):
-                    latest[str(row.get("service"))] = row
-            for service, row in latest.items():
-                when = _when(row.get("ts"))
-                if when is None or now - when > FRESH:
-                    continue
-                if event == "memory":
-                    mem, limit = row.get("mem"), row.get("limit")
-                    if not isinstance(mem, int | float) or not isinstance(limit, int | float) or limit <= 0:
-                        continue
-                    value = mem / limit * 100
-                    if value > f["percent"]:
-                        parts.append(f"{service} memory {value:.0f} % of the limit")
-                else:
-                    value = row.get("cpu")
-                    if isinstance(value, int | float) and value > f["percent"]:
-                        parts.append(f"{service} CPU {value:.0f} %")
-            return bool(parts), ", ".join(parts)
-        floor = now - timedelta(minutes=f["window_min"])
-        recent = [e for e in events if e.get("group") == scope and mine(e.get("service"))
-                  and (_when(e.get("ts")) or floor) > floor]
-        if event == "restarts":
-            counts: dict[str, int] = {}
-            for e in recent:
-                if e.get("what") == "restart":
-                    counts[str(e.get("service"))] = counts.get(str(e.get("service")), 0) + 1
-            parts = [f"{s}: {n} restarts in {f['window_min']} min" for s, n in counts.items() if n >= f["count"]]
-            return bool(parts), ", ".join(parts)
-        parts = []
-        for e in recent:
-            service, what = e.get("service"), e.get("what")
-            oom = what == "die" and bool(e.get("oom"))
-            if event in ("restart_or_oom", "oom") and oom:
-                parts.append(f"{service} OOM killed (exit {e.get('exit_code')})")
-            elif event == "restart_or_oom" and what == "restart":
-                parts.append(f"{service} restarted")
-            elif event == "exit_nonzero" and what == "die" and e.get("exit_code") not in (None, *ct.CLEAN_EXITS):
-                parts.append(f"{service} exited with {e.get('exit_code')}")
-        return bool(parts), ", ".join(dict.fromkeys(parts))
+    def _usage(self, rule: rl.Rule, scope: str, run: _Run) -> tuple[bool, str] | None:
+        insts = self._usage_instances(scope)
+        if not insts:
+            return None
+        items = [s for inst in insts for s in run.spends(inst)]
+        past = self._month_past(scope, insts, run.now) if rule.fields["measure"] == "forecast_month" else {}
+        return ev.usage_condition(rule.fields, ev.Series(items, past), run.now)
+
+    def _usage_instances(self, scope: str) -> list[rd.Instance]:
+        names = self.known.agents.get(scope) or (scope,)
+        return [self.instances[n] for n in names if n in self.instances]
+
+    def _month_past(self, scope: str, insts: list[rd.Instance], now: datetime) -> dict[str, float]:
+        """The month's earlier days' cost (the rollups), read once a day per scope."""
+        today = now.date()
+        cached = self._past.get(scope)
+        if cached is None or cached[0] != today.isoformat():
+            cached = (today.isoformat(), ev.day_totals(self.rollups, insts, today.replace(day=1),
+                                                       today - timedelta(days=1)))
+            self._past[scope] = cached
+        return cached[1]
+
+    def _schedule(self, rule: rl.Rule, scope: str, run: _Run) -> tuple[bool, str] | None:
+        found = run.schedule(scope)
+        if found is None:
+            return None
+        state, calls = found
+        tz = run.now.tzinfo
+        firings = sorted(ev.state_firings(state, rule.fields["row"], tz)
+                         + ev.origin_firings(calls, rule.fields["row"], tz))
+        return ev.schedule_condition(rule.fields, firings, run.now)
+
+    def _evaluate(self, rule: rl.Rule, scope: str, latest: dict[str, list[CheckResult]],
+                  run: _Run) -> tuple[bool, str] | None:
+        try:
+            if rule.kind == "check":
+                return self._check(rule, scope, latest, run)
+            if rule.kind == "container":
+                return self._container(rule, scope, run)
+            if rule.kind == "log":
+                return self._log(rule, scope, run)
+            if rule.kind == "usage":
+                return self._usage(rule, scope, run)
+            return self._schedule(rule, scope, run)
+        except Exception:  # noqa: BLE001 — one rule's surprise never stops the others
+            _log.warning("the alert rule %s could not be evaluated on %s", rule.id, scope, exc_info=True)
+            return None
 
     # --- the run -----------------------------------------------------------------------------------------------------
 
@@ -495,20 +597,15 @@ class Alerts:
                     events.append({"ts": stamp, "instance": firing.scope, "what": what, "sent": sent, "why": why,
                                    "rule": rule.id})
 
-            container_events: list[dict] | None = None
+            run = _Run(self, now)
             recovered: list[tuple[rl.Rule, Firing]] = []
             seen: set[str] = set()
             for rule in self.rules:
                 if not rule.on or not rule.evaluated:
                     continue
-                for scope in rule.scope:
+                for scope in rl.scopes(rule, self.known):
                     key = f"{rule.id}|{scope}"
-                    if rule.kind == "check":
-                        result = self._check(rule, scope, latest)
-                    else:
-                        if container_events is None:
-                            container_events = self._container_events(now)
-                        result = self._container(rule, scope, now, container_events)
+                    result = self._evaluate(rule, scope, latest, run)
                     if result is None:
                         if key in self.firings or key in self.holding:
                             seen.add(key)  # no data this run: it stays as it was
@@ -538,6 +635,7 @@ class Alerts:
                 self.held = [h for h in self.held if h.get("firing") != gone.id]
             for key in [k for k in self.holding if k not in seen]:
                 self.holding.pop(key, None)
+            run.forget()
 
             self._deliver_batch(now, stamp, lines, events)
             for rule, firing in recovered:
@@ -722,21 +820,99 @@ class Alerts:
             self._save()
             return self._rule_view(rule, now)
 
-    def mute(self, rule_id: str, muted: bool = True) -> dict:
-        """Keep a rule evaluated and recorded but never sent (``muted`` in ``alerts.yaml``), or send it again."""
+    def _writable(self, what: str) -> None:
+        if self.problem:
+            raise Refused(f"{self.problem.split(' — the default')[0]} — fix the file before {what}")
+
+    def _set(self, rule_id: str, what: str, **change: Any) -> dict:
+        """One rule's field in ``alerts.yaml`` (the defaults written out with it the first time)."""
         with self._lock:
             rule = self._rule_of(rule_id)
-            if self.problem:
-                raise Refused(f"{self.problem.split(' — the default')[0]} — fix the file before muting a rule")
-            if rule.muted != muted:
-                rules = [rl.Rule(**{**r.__dict__, "muted": muted}) if r.id == rule.id else r for r in self.rules]
+            self._writable(what)
+            if any(getattr(rule, k) != v for k, v in change.items()):
+                rules = [replace(r, **change) if r.id == rule.id else r for r in self.rules]
                 if self.home is not None:
                     rl.save(self.home, rules)
                 self.rules = rules
             return self._rule_view(self._rule_of(rule_id), self.clock())
 
+    def mute(self, rule_id: str, muted: bool = True) -> dict:
+        """Keep a rule evaluated and recorded but never sent (``muted`` in ``alerts.yaml``), or send it again."""
+        return self._set(rule_id, "muting a rule", muted=muted)
+
     def unmute(self, rule_id: str) -> dict:
         return self.mute(rule_id, False)
+
+    def switch(self, rule_id: str, on: bool) -> dict:
+        """Turn a rule on or off (``on`` in ``alerts.yaml``); an off rule isn't evaluated and its firing clears."""
+        return self._set(rule_id, "turning a rule on or off", on=on)
+
+    # --- the editor (LUMI-354) -----------------------------------------------------------------------------------------
+
+    def _text(self) -> str | None:
+        if self.home is None:
+            return None
+        try:
+            return (self.home / rl.FILE).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def file_hash(text: str | None) -> str:
+        """The hash an apply is checked against (an absent file has its own)."""
+        return hashlib.sha256(("\0absent" if text is None else text).encode("utf-8")).hexdigest()
+
+    def _change(self, change: dict) -> tuple[list[rl.Rule], str, rl.Rule]:
+        """The rules after one change — ``{"rule": {…}}`` saves (adds, or replaces the rule with its id) and
+        ``{"delete": id}`` deletes — its action and its rule. :class:`admin.rules.RuleError` (the route's 422),
+        :class:`KeyError` (an unknown id to delete), :class:`Refused` (a broken file)."""
+        if not isinstance(change, dict) or ("rule" in change) == ("delete" in change):
+            raise rl.RuleError("give a rule to save (rule: {…}) or an id to delete (delete: id)")
+        self._writable("editing the rules")
+        if "delete" in change:
+            old = self._rule_of(str(change["delete"]))
+            return [r for r in self.rules if r.id != old.id], "delete", old
+        rule = rl.validate(change["rule"], self.known)
+        known = self.rule(rule.id) is not None
+        rules = [rule if r.id == rule.id else r for r in self.rules] if known else [*self.rules, rule]
+        return rules, "save", rule
+
+    def preview(self, change: dict) -> dict:
+        """A change's ``alerts.yaml`` diff and the file's hash; nothing is written."""
+        with self._lock:
+            text = self._text()
+            rules, action, rule = self._change(change)
+            after = rl.dump(rules)
+            diff = "".join(difflib.unified_diff((text or "").splitlines(keepends=True), after.splitlines(keepends=True),
+                                                fromfile=rl.FILE if text is not None else f"{rl.FILE} (absent)",
+                                                tofile=rl.FILE))
+            return {"action": action, "id": rule.id, "words": rule.words,
+                    "rule": rule.view() if action == "save" else None,
+                    "new": action == "save" and self.rule(rule.id) is None, "changed": (text or "") != after,
+                    "diff": diff, "hash": self.file_hash(text), "first_write": text is None}
+
+    def apply(self, change: dict, expected: str) -> dict:
+        """Write a previewed change — refused (:class:`Stale`) when the file changed since its hash — atomically, and
+        read the rules again. Returns the change's action, id and words."""
+        with self._lock:
+            if self.home is None:
+                raise Refused("the alert rules have no folder on this panel")
+            if self.file_hash(self._text()) != expected:
+                raise Stale(f"{rl.FILE} changed since the preview — preview again")
+            rules, action, rule = self._change(change)
+            rl.save(self.home, rules)
+            self.reload()
+            return {"action": action, "id": rule.id, "words": rule.words}
+
+    # --- the back-test (LUMI-354) --------------------------------------------------------------------------------------
+
+    def backtest(self, rule: rl.Rule, *, health: Any = None, note: Callable[[str], str] | None = None) -> dict:
+        """How many times ``rule`` would have fired in the last 7 days, replayed over the stored data (nothing sent,
+        nothing written); each detail from the data redacted (``note``, else the engine's redaction), then capped."""
+        clean = note or (lambda text: self._clean("", text))
+        stores = ev.Stores(instances=list(self.instances.values()), known=self.known, health=health,
+                           samples=self.samples, rollups=self.rollups)
+        return ev.backtest(rule, stores, self.clock(), lambda text: _short(clean(text)))
 
     # --- the views ---------------------------------------------------------------------------------------------------
 

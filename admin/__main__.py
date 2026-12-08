@@ -48,8 +48,10 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real Docker
         return rd.errors(inst, now=datetime.now().astimezone())["model_failures_1h"] if inst is not None else None
 
     # v5.3 (LUMI-353): the rules of ~/lumi/admin/alerts.yaml (absent: the v2.11 behaviour), the state and history
+    # LUMI-354: the log / usage / schedule rules read the instances' folders and the usage rollups
     alerts = Alerts(cfg.alerts, sender, redact=redact, home=cfg.home, known=rl.Known.of(cfg), incident_of=incident_of,
-                    samples=samples, model_failures=model_failures, panel_url=os.environ.get("LUMI_ADMIN_URL"))
+                    samples=samples, model_failures=model_failures, panel_url=os.environ.get("LUMI_ADMIN_URL"),
+                    instances=cfg.instances, rollups=rollups)
 
     def after_run(latest: dict) -> None:
         samples.run()  # never raises; first, so a container rule sees this minute's sample

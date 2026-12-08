@@ -83,3 +83,53 @@ def test_no_alerts_yaml_is_v2_11_through_the_whole_loop(tmp_path):
     assert len(sender.sent) == 2
     run(1)
     assert len(sender.sent) == 3 and sender.sent[2].startswith("⚠ Lumi prod failing")
+
+
+# --- v5.3 LUMI-354: a log rule end to end, written through the editor, back-tested over the API ---------------------
+
+BOOM = {"id": "boom", "kind": "log", "scope": ["dev"], "text": "boom", "count": 1, "window_min": 5,
+        "severity": "critical"}
+
+
+def test_a_log_rule_saved_in_the_editor_fires_one_message_and_one_recovery_and_its_backtest_agrees(tmp_path):
+    client, alerts, sender, (cfg, runner, servers, health), t, run = alerts_world(tmp_path)
+    r = client.post("/api/alerts/rules/preview", headers=AUTH, json={"rule": BOOM | {"count": 0}})
+    assert r.status_code == 422 and "count" in r.json()["detail"]  # refused, naming the field
+    preview = client.post("/api/alerts/rules/preview", headers=AUTH, json={"rule": BOOM}).json()
+    assert preview["first_write"] and "+- id: boom\n" in preview["diff"] and "+- id: any-check-red\n" in preview["diff"]
+    r = client.post("/api/alerts/rules/apply", headers=AUTH, json={"rule": BOOM, "hash": "stale"})
+    assert r.status_code == 409 and "preview again" in r.json()["detail"]
+    assert not (cfg.home / "alerts.yaml").exists()
+    r = client.post("/api/alerts/rules/apply", headers=AUTH, json={"rule": BOOM, "hash": preview["hash"]})
+    assert r.status_code == 200 and r.json()["applied"]["id"] == "boom"
+    assert [x["id"] for x in r.json()["rules"]] == ["any-check-red", "boom"]
+
+    run()  # 15:00 — the first read of dev's logs; nothing says boom
+    log = cfg.instance("dev").data / "lumi.log"
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-10 15:01:00,001 ERROR lumi.brain: boom happened\n")
+    run()  # 15:01
+    assert sender.sent == ["⚠ Lumi dev failing: 1 matching line in 5 min — the last: lumi.brain: boom happened — "
+                           "«ERROR from any logger containing «boom», once in 5 minutes»"]
+    run(5)  # 15:02–15:06: the line leaves the window at 15:06
+    assert sender.sent[1:] == ["✓ Lumi dev recovered after 5 min — «ERROR from any logger containing «boom», once in 5 minutes»"]
+    history = client.get("/api/alerts/history", headers=AUTH).json()["entries"]
+    assert [(h["rule"], h["what"]) for h in reversed(history)] == [("boom", "failing"), ("boom", "recovered")]
+
+    bt = client.post("/api/alerts/backtest", headers=AUTH, json={"rule": BOOM}).json()
+    assert bt["fired"] == 1 and bt["firings"][0]["since"] == "2026-11-10T15:01:00+02:00"
+    assert bt["firings"][0]["until"] == "2026-11-10T15:06:00+02:00" and len(sender.sent) == 2
+    assert client.post("/api/alerts/backtest", headers=AUTH, json={"rule": {"id": "x"}}).status_code == 422
+
+    assert client.post("/api/alerts/rules/boom/off", headers=AUTH).json()["on"] is False
+    assert client.post("/api/alerts/rules/boom/on", headers=AUTH).json()["on"] is True
+    current = client.post("/api/alerts/rules/preview", headers=AUTH, json={"delete": "boom"}).json()
+    r = client.post("/api/alerts/rules/apply", headers=AUTH, json={"delete": "boom", "hash": current["hash"]})
+    assert r.status_code == 200 and [x["id"] for x in r.json()["rules"]] == ["any-check-red"]
+    assert client.post("/api/alerts/rules/preview", headers=AUTH, json={"delete": "boom"}).status_code == 404
+    audit = client.get("/api/audit", headers=AUTH).json()["entries"]
+    words = "boom — ERROR from any logger containing «boom», once in 5 minutes"
+    assert [(e["action"], e["target"], e["result"]) for e in audit][:5] == [
+        ("alert rule delete", words, "done"), ("alert rule on", words, "done"), ("alert rule off", words, "done"),
+        ("alert rule save", words, "done"), ("alert rule save", "boom", "refused: alerts.yaml changed since the "
+                                                                       "preview — preview again")]
