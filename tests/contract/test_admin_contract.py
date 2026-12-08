@@ -90,6 +90,9 @@ CALLS = [
     ("POST", "/api/alerts/rules/preview", {"rule": {"id": "x", "kind": "check", "scope": ["dev"]}}),
     ("POST", "/api/alerts/rules/apply", {"rule": {"id": "x", "kind": "check", "scope": ["dev"]}, "hash": "stale"}),
     ("POST", "/api/alerts/rules/any-check-red/off", None), ("POST", "/api/alerts/rules/any-check-red/on", None),
+    # v5.4 (LUMI-357) — the audit: its filters, its chain, its export (last, so the writes above are in it)
+    ("GET", "/api/audit?source=panel&result=done&q=secret", None), ("GET", "/api/audit?instance=dev&limit=5", None),
+    ("POST", "/api/audit/verify", None), ("GET", "/api/audit.csv", None), ("GET", "/api/audit.jsonl?instance=dev", None),
 ]
 
 
@@ -336,6 +339,27 @@ def test_9c_v5_3_review_16_the_stream_begins_at_the_pages_newest_second(tmp_path
     assert r.status_code == 422
 
 
+def test_9d_v5_4_no_secret_in_an_audit_entry_its_answer_or_an_export(tmp_path):
+    """A panel entry passes every redactor before it is written — the instances' secrets and the panel's own token;
+    a line that carries one anyway (written by hand, or by a source that forgot) never leaves in an answer or an
+    export; the chain still verifies over the redacted lines."""
+    app, cfg, _runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    secrets = all_secret_values()
+    r = client.post("/api/services/dev/server/fly", headers=AUTH | {"User-Agent": "Safari 18 - Mac"}, json={})
+    assert r.status_code == 409  # refused — and audited, with its client
+    app.state.audit.record("hand", "dev", secrets[0], changes={"server.token": [secrets[1], secrets[-1]]},
+                           source="outside")
+    line = (cfg.home / "audit.jsonl").read_text(encoding="utf-8")
+    assert secrets[0] in line  # the planted line really carries them
+    for path in ("/api/audit", "/api/audit?source=outside", "/api/audit.csv", "/api/audit.jsonl?instance=dev"):
+        r = client.get(path, headers=AUTH)
+        assert r.status_code == 200 and [s for s in secrets if s in r.text] == [], path
+    [panel] = client.get("/api/audit?source=panel", headers=AUTH).json()["entries"]
+    assert panel["client"]["browser"] == "Safari 18 - Mac" and panel["client"]["addr"]
+    assert client.post("/api/audit/verify", headers=AUTH).json()["ok"] is True
+
+
 def test_9b_v5_3_review_12_a_search_never_matches_inside_a_secret(tmp_path):
     """The search runs on the text as shown, so its count can't answer "does a line hold sk-…" a character at a time;
     the redacted mark itself is searchable."""
@@ -443,7 +467,8 @@ def test_12_v5_3_the_backtest_and_the_editor_carry_no_secret_and_write_only_aler
         assert [s for s in all_secret_values() if s in text] == [], text[:300]
 
     changed = {k for k in set(home) | set(_fingerprint(cfg.home)) if home.get(k) != _fingerprint(cfg.home).get(k)}
-    assert changed == {"alerts.yaml", "audit.jsonl"}  # the editor's one file and its audit lines
+    assert changed == {"alerts.yaml", "audit.jsonl", "audit-head.json"}  # the editor's one file, its audit lines and
+    # the audit's head (v5.4)
 
     import json
 

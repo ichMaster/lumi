@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hmac
 import json
 from collections.abc import Callable
@@ -30,6 +31,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from admin import alerts as al
+from admin import audit as au
 from admin import containers as ct
 from admin import edit as ed
 from admin import guard as gd
@@ -52,6 +54,9 @@ EVENT_HOURS_MAX = 168  # v5.2: /api/events looks back at most a week
 LOG_STREAMS_MAX = 4  # v5.3: the live tails open at once
 LOG_BEAT_S = 15.0  # v5.3: a comment on a quiet stream, so a proxy keeps it open
 STATE_FIELDS = ("model", "provider", "profile", "mood", "theme", "session_id", "think_show", "stream_enabled")
+BROWSER_MAX = 200  # v5.4: the most characters of a request's User-Agent an audit entry keeps
+# v5.4 (LUMI-357): the client of the request being served — its address and browser — for its audit entry
+_CLIENT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("audit_client", default=None)
 
 
 def _state_view(state: Any) -> dict[str, Any]:
@@ -101,13 +106,20 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
     app = FastAPI(title="Lumi admin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.samples = samples
+    app.state.audit = audit  # v5.4: the stream the watchers and the tests write too
 
     def require_token(authorization: str = Header(default="")) -> None:
         scheme, _, given = authorization.partition(" ")
         if scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode(), cfg.token.encode()):
             raise HTTPException(status_code=401, detail="the admin token is missing or wrong")
 
-    guarded = [Depends(require_token)]
+    async def note_client(request: Request) -> None:
+        """v5.4: the request's address and browser, for the audit entry an action writes. An ``async`` dependency, so
+        the value is set in the request's own context and a sync route (run in a thread) sees it."""
+        _CLIENT.set({"addr": request.client.host if request.client else None,
+                     "browser": request.headers.get("user-agent", "")[:BROWSER_MAX]})
+
+    guarded = [Depends(require_token), Depends(note_client)]
 
     def instance_or_404(name: str) -> rd.Instance:
         inst = cfg.instance(name)
@@ -247,7 +259,9 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         return text
 
     def record(action: str, instance: str | None, target: str, result: str, changes: dict | None = None) -> None:
-        audit.record(action, instance, target, changes=changes, result=result, redact=redact_all)
+        """A panel entry: its client from the request, every secret — the instances' and the panel's own — out."""
+        audit.record(action, instance, target, changes=changes, result=result, redact=redact_logs,
+                     client=_CLIENT.get())
 
     @app.post("/api/services/{instance}/{service}/{action}", dependencies=guarded)
     def act(instance: str, service: str, action: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
@@ -446,11 +460,58 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         return write(prod, "promote", ", ".join(keys), _str(payload, "confirm"),
                      lambda: ed.plan_promote(dev.root, prod.root, keys), _dict(payload, "hashes"))
 
-    @app.get("/api/audit", dependencies=guarded)
-    def audit_view(instance: str | None = None, limit: int = Query(default=200, ge=1, le=1000)) -> dict:
-        if instance is not None:
+    # --- v5.4: the audit (LUMI-357) — one stream, its filters, its chain, its export ----------------------------------
+
+    def audit_filters(source: str, instance: str, agent: str, action: str, result: str, start: str,
+                      end: str, q: str) -> dict[str, Any]:
+        if source and source not in au.SOURCES:
+            raise HTTPException(status_code=422, detail=f"source must be one of {', '.join(au.SOURCES)}")
+        if result and result not in au.RESULTS:
+            raise HTTPException(status_code=422, detail=f"result must be one of {', '.join(au.RESULTS)}")
+        if instance:
             instance_or_404(instance)
-        return {"entries": audit.read(limit, instance)}
+        now = clock()
+        try:
+            lo = lg.window("custom", start, start, now)[0] if start else None
+            hi = lg.window("custom", end, end, now)[0] if end else None
+        except lg.Refused as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return {"source": source or None, "instance": instance or None, "agent": agent or None,
+                "action": action or None, "result": result or None, "start": lo, "end": hi, "q": q or None}
+
+    @app.get("/api/audit", dependencies=guarded)
+    def audit_view(instance: str = "", source: str = "", agent: str = "", action: str = "", result: str = "",
+                   from_: str = Query(default="", alias="from"), to: str = "", q: str = "", before: str = "",
+                   limit: int = Query(default=200, ge=1, le=au.READ_MAX)) -> dict:
+        """The stream newest first, filtered, paged with ``before`` (an entry's hash); with the chain's banner."""
+        f = audit_filters(source, instance, agent, action, result, from_, to, q)
+        rows, more = audit.entries(**f, before=before or None, limit=limit)
+        return scrub({"entries": rows, "more": more, "chain": audit.chain()})
+
+    @app.post("/api/audit/verify", dependencies=guarded)
+    def audit_verify() -> dict:
+        """Walk the chain; the result is kept for the banner. Writes no audit line, so it never moves the head."""
+        return scrub(audit.verify())
+
+    def audit_export(kind: str, source: str, instance: str, agent: str, action: str, result: str, start: str,
+                     end: str, q: str) -> PlainTextResponse:
+        f = audit_filters(source, instance, agent, action, result, start, end, q)
+        rows = scrub(audit.entries(**f, limit=au.EXPORT_MAX)[0])
+        stamp = clock().strftime("%Y%m%d-%H%M%S")
+        body = au.Audit.as_csv(rows) if kind == "csv" else au.Audit.as_jsonl(rows)
+        media = "text/csv" if kind == "csv" else "application/x-ndjson"
+        return PlainTextResponse(body, media_type=media, headers={
+            "Content-Disposition": f'attachment; filename="lumi-audit-{stamp}.{kind}"'})
+
+    @app.get("/api/audit.csv", dependencies=guarded)
+    def audit_csv(instance: str = "", source: str = "", agent: str = "", action: str = "", result: str = "",
+                  from_: str = Query(default="", alias="from"), to: str = "", q: str = "") -> PlainTextResponse:
+        return audit_export("csv", source, instance, agent, action, result, from_, to, q)
+
+    @app.get("/api/audit.jsonl", dependencies=guarded)
+    def audit_jsonl(instance: str = "", source: str = "", agent: str = "", action: str = "", result: str = "",
+                    from_: str = Query(default="", alias="from"), to: str = "", q: str = "") -> PlainTextResponse:
+        return audit_export("jsonl", source, instance, agent, action, result, from_, to, q)
 
     # --- v5.3: the alert rules (LUMI-353) — the rules, the firing alerts, the history, the owner's actions -----------
 
