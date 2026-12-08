@@ -114,6 +114,38 @@ def test_api_error_wrapped_as_llmerror():
         c.reply("sys", [{"role": "user", "content": "hi"}], "m")
 
 
+@pytest.mark.parametrize("code, tries", [(400, 1), (401, 1), (403, 1), (404, 1), (408, 3), (429, 3), (500, 3),
+                                         (503, 3)])
+def test_v5_3_review_18_a_4xx_is_not_asked_again_except_408_and_429(code, tries):
+    import urllib.error
+
+    calls = []
+
+    def fails(url, headers, body):
+        calls.append(body)
+        raise urllib.error.HTTPError("https://generativelanguage.googleapis.com/x", code, "no", {}, None)
+
+    c = GeminiClient("k", _transport=fails, retries=2, backoff=0)
+    with pytest.raises(LLMError, match="Gemini call failed"):
+        c.reply("sys", [{"role": "user", "content": "hi"}], "m")
+    assert len(calls) == tries
+
+
+def test_v5_3_review_18_a_network_error_is_still_asked_again():
+    import urllib.error
+
+    calls = []
+
+    def down(url, headers, body):
+        calls.append(body)
+        raise urllib.error.URLError("no route")
+
+    c = GeminiClient("k", _transport=down, retries=2, backoff=0)
+    with pytest.raises(LLMError):
+        c.reply("sys", [{"role": "user", "content": "hi"}], "m")
+    assert len(calls) == 3
+
+
 # --- stats -----------------------------------------------------------------------------------------
 def test_last_stats_from_usage_metadata():
     c, _ = _client(_resp(_VALID, usage={"promptTokenCount": 120, "candidatesTokenCount": 40,

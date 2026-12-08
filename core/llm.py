@@ -2041,6 +2041,15 @@ class GeminiClient:
     _STREAM_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent"
     _RETRYABLE_NAMES = {"HTTPError", "URLError", "TimeoutError"}
 
+    @classmethod
+    def _retryable(cls, exc: BaseException) -> bool:
+        """A failure worth asking once more: the network, a timeout, a 5xx, a 408 or a 429 — never another 4xx (a bad
+        key, a bad request, a dropped cache: asking again only costs; v5.3 code review #18)."""
+        code = getattr(exc, "code", None) if type(exc).__name__ == "HTTPError" else None
+        if isinstance(code, int) and 400 <= code < 500 and code not in (408, 429):
+            return False
+        return type(exc).__name__ in cls._RETRYABLE_NAMES
+
     _CACHE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/cachedContents"
 
     def __init__(
@@ -2837,7 +2846,7 @@ class GeminiClient:
                 fn,
                 retries=self._retries,
                 backoff=self._backoff,
-                is_retryable=lambda exc: type(exc).__name__ in self._RETRYABLE_NAMES,
+                is_retryable=self._retryable,
                 deadline=getattr(self._tl, "deadline", None),  # v2.7: never retry past the turn's budget
                 clock=self._clock,
             )
