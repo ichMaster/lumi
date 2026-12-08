@@ -56,7 +56,8 @@ def check_action(instance: str, service: str, action: str, confirm: str | None, 
 class ContainerRunner(Protocol):
     def list(self, instance: str) -> dict[str, dict]: ...
     def act(self, instance: str, service: str, action: str, confirm: str | None = None) -> dict: ...
-    def logs(self, instance: str, service: str, tail: int = 200) -> list[str]: ...
+    def logs(self, instance: str, service: str, tail: int = 200, *, since: int | None = None,
+             timestamps: bool = False) -> list[str]: ...  # v5.3: since + timestamps; the box group readable
     def groups(self) -> list[str]: ...  # v5.2: the instances, then the box (the panel itself)
     def sample(self, group: str) -> dict[str, dict]: ...  # v5.2: GET only — the reduced inspect + one stats sample
 
@@ -313,15 +314,21 @@ class DockerRunner:
         return {"instance": instance, "service": service, "action": action,
                 "result": "done" if status == 204 else "already so"}
 
-    def logs(self, instance: str, service: str, tail: int = 200) -> list[str]:
-        if instance not in self.projects or service not in SERVICES:
+    def logs(self, instance: str, service: str, tail: int = 200, *, since: int | None = None,
+             timestamps: bool = False) -> list[str]:
+        """A container's last ``tail`` log lines (GET only). v5.3 (LUMI-352): ``since`` (unix seconds) and Docker's own
+        ``timestamps`` for the log explorer, and the ``box`` group — the panel's own container — readable too."""
+        spec = self._group(instance)
+        if spec is None or service not in spec[1]:
             return []
         try:
-            c = self._containers(instance).get(service)
+            c = self._found(*spec).get(service)
             if c is None:
                 return []
             n = max(1, min(int(tail), LOG_TAIL_MAX))
-            status, body = self.api.request("GET", f"/containers/{c['Id']}/logs?stdout=1&stderr=1&tail={n}")
+            query = f"stdout=1&stderr=1&tail={n}" + ("&timestamps=1" if timestamps else "") + (
+                f"&since={int(since)}" if since is not None else "")
+            status, body = self.api.request("GET", f"/containers/{c['Id']}/logs?{query}")
         except (OSError, ValueError, http.client.HTTPException):
             return []
         return demux_logs(body) if status == 200 else []
@@ -368,5 +375,26 @@ class FakeRunner:
             self.restarts[(instance, service)] += 1
         return {"instance": instance, "service": service, "action": action, "result": "done"}
 
-    def logs(self, instance: str, service: str, tail: int = 200) -> list[str]:
-        return self.log_lines.get((instance, service), [])[-tail:]
+    def logs(self, instance: str, service: str, tail: int = 200, *, since: int | None = None,
+             timestamps: bool = False) -> list[str]:
+        """The lines a test put in ``log_lines``: a line may start with Docker's stamp (``2026-…Z text``); without
+        ``timestamps`` the stamp is taken off, and ``since`` keeps the stamped lines at or after it (as Docker does)."""
+        lines = self.log_lines.get((instance, service), [])
+        out = []
+        for line in lines:
+            stamp, _, text = line.partition(" ")
+            when = _stamp_s(stamp)
+            if since is not None and when is not None and when < since:
+                continue
+            out.append(line if timestamps or when is None else text)
+        return out[-tail:]
+
+
+def _stamp_s(text: str) -> int | None:
+    """The whole unix seconds of a Docker log stamp (``2026-11-10T13:00:00.5Z``), or ``None``."""
+    if not text.endswith("Z") or "T" not in text:
+        return None
+    try:
+        return int(datetime.fromisoformat(text[:19] + "+00:00").timestamp())
+    except ValueError:
+        return None

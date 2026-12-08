@@ -110,10 +110,16 @@ def build_world(tmp_path: Path):
     lock = tmp_path / "deploy" / "agent.lock"  # v2.11: the deploy agent's lock, free unless a test holds it
     lock.parent.mkdir()
     lock.write_text("")
+    (lock.parent / "deploy.log").write_text(  # v5.3: the deploy agent's log beside its lock
+        "2026-11-10 14:30:00 dev: sha-abc1234 is live — the smoke is green\n"
+        "2026-11-10 14:31:00 prod: v5.2.0 is released — waiting for `deploy_agent.py confirm v5.2.0`\n",
+        encoding="utf-8")
     cfg = AdminConfig(home=tmp_path / "admin", token=ADMIN_TOKEN, instances=instances, host="127.0.0.1", port=8767,
                       agent_lock=lock)
     runner = ct.FakeRunner(["prod", "dev"])
-    runner.log_lines[("dev", "server")] = ["serving on 0.0.0.0:8766", f"oops {SECRETS['dev']['server.token']}"]
+    runner.log_lines[("dev", "server")] = [  # v5.3: Docker's stamps (13:00Z is NOW); v2.10 reads them without
+        "2026-11-10T12:59:00.123456789Z serving on 0.0.0.0:8766", f"2026-11-10T12:59:30.5Z oops {SECRETS['dev']['server.token']}"]
+    runner.log_lines[(ct.PANEL_GROUP, ct.PANEL_SERVICE)] = ["2026-11-10T12:58:00Z Lumi admin on 0.0.0.0:8767"]
     servers = FakeServers()
     samples = sm.Samples(cfg.home, runner, instances, clock=lambda: NOW, proc=tmp_path / "no-proc")  # v5.2
     health = hl.HealthRunner(list(instances), cfg.home / "health.jsonl", http=servers,
@@ -121,7 +127,7 @@ def build_world(tmp_path: Path):
                              redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for,
                              agent_lock=lock)
     app = create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: NOW, background=False,
-                     samples=samples)
+                     samples=samples, log_poll_s=0.05, log_stream_max_s=0.4)  # v5.3: a short live tail
     app.state.health = health
     return app, cfg, runner, servers, health
 
@@ -175,6 +181,7 @@ class FakeDocker:
         self.calls: list[tuple[str, str]] = []
         self.down = False
         self.broken: set[str] = set()  # ids whose inspect fails (a 500)
+        self.logs: dict[str, bytes] = {}  # v5.3: a container's raw log answer (plain text; no frames)
 
     def add(self, cid: str, project: str, service: str, stats: dict | None = None, **kw) -> None:
         self.inspects[cid] = docker_inspect(cid, project, service, **kw)
@@ -199,6 +206,8 @@ class FakeDocker:
                 return 200, json.dumps(self.inspects[parts[1]]).encode()
             if parts[2] == "stats" and parts[1] in self.stats:
                 return 200, json.dumps(self.stats[parts[1]]).encode()
+            if parts[2] == "logs":
+                return 200, self.logs.get(parts[1], b"")
         return 404, b"{}"
 
     def json(self, path: str):

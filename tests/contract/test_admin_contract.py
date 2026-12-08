@@ -65,6 +65,14 @@ CALLS = [
     ("POST", "/api/health/dev/probe", None),
     # v5.2 (LUMI-350) — the last day's events
     ("GET", "/api/events", None), ("GET", "/api/events?hours=168", None),
+    # v5.3 (LUMI-352) — the log explorer
+    ("GET", "/api/logs/sources", None),
+    ("GET", "/api/logs?src=prod-lumi,prod-mood,prod-tg-out,prod-ctr,dev-lumi,dev-ctr,box-panel,box-deploy&range=24h",
+     None),
+    ("GET", "/api/logs?src=prod-lumi,dev-lumi&range=24h&q=careless", None),
+    ("GET", "/api/logs?src=dev-lumi&at=2026-11-10T14:10:00", None),
+    ("GET", "/api/logs.txt?src=prod-lumi,dev-ctr&range=24h", None),
+    ("GET", "/api/logs/stream?src=dev-lumi,dev-ctr", None),
 ]
 
 
@@ -250,3 +258,51 @@ def test_8_v5_2_no_health_run_sample_or_get_route_calls_the_probe_or_posts_to_a_
     assert servers.posts == []
     assert not [u for u in servers.urls if "/v1/probe" in u]
     assert {u.rsplit("/v1/", 1)[1] for u in servers.urls} <= {"health", "state"}  # only the two reads
+
+
+def test_9_v5_3_no_secret_in_a_log_view_a_live_tail_or_a_download(tmp_path):
+    """Every secret — each instance's, the panel's token and the admin bot's — planted in every kind of source never
+    leaves the explorer: the view (with and without a pattern), the download, the live tail."""
+    import threading
+    import time
+
+    from admin import containers as ct
+    from tests._admin_world import ADMIN_TOKEN
+
+    app, cfg, runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    secrets = all_secret_values()
+    planted = " ".join(secrets)
+    for inst in cfg.instances:
+        with (inst.data / "lumi.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"2026-11-10 14:40:00 ERROR lumi.x: kettle {planted}\nTraceback: {planted}\n")
+        (inst.data / "mood.log").write_text(f"===== 2026-11-10 =====\nкеттл {planted}\n{planted}\n", encoding="utf-8")
+        runner.log_lines[(inst.name, "server")] = [f"2026-11-10T12:41:00Z kettle {planted}"]
+    runner.log_lines[(ct.PANEL_GROUP, ct.PANEL_SERVICE)] = [f"2026-11-10T12:42:00Z kettle {ADMIN_TOKEN}"]
+    with (cfg.agent_lock.parent / "deploy.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"2026-11-10 14:43:00 kettle {planted}\n")
+    every = "prod-lumi,prod-mood,prod-ctr,dev-lumi,dev-mood,dev-ctr,box-panel,box-deploy"
+    for path in (f"/api/logs?src={every}&range=24h", f"/api/logs?src={every}&range=24h&q=kettle",
+                 f"/api/logs?src={every}&at=2026-11-10T14:41:00", f"/api/logs.txt?src={every}&range=24h&q=kettle"):
+        r = client.get(path, headers=AUTH)
+        assert r.status_code == 200 and "kettle" in r.text, path
+        assert [s for s in secrets if s in r.text] == [], path
+
+    def write_later():
+        time.sleep(0.1)
+        with (cfg.instance("dev").data / "lumi.log").open("a", encoding="utf-8") as fh:
+            fh.write(f"2026-11-10 15:00:01 ERROR lumi.x: fresh {planted}\n  {planted}\n")
+
+    threading.Thread(target=write_later).start()
+    r = client.get("/api/logs/stream?src=dev-lumi", headers=AUTH)
+    assert "fresh" in r.text and [s for s in secrets if s in r.text] == []
+
+
+def test_10_v5_3_the_explorer_sends_docker_only_get_requests(tmp_path):
+    client, docker, _health, _cfg = _docker_world(tmp_path)
+    docker.logs["lumi-dev-server"] = b"2026-11-10T12:59:00Z serving\n"
+    for path in ("/api/logs?src=dev-ctr,prod-ctr,box-panel&range=6h", "/api/logs.txt?src=dev-ctr&range=1h",
+                 "/api/logs?src=dev-ctr&at=2026-11-10T14:59:00"):
+        assert client.get(path, headers=AUTH).status_code == 200, path
+    assert any("/logs?" in path for _, path in docker.calls)
+    assert {method for method, _ in docker.calls} == {"GET"}

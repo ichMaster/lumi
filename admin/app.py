@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from http.client import HTTPException as DockerProtocolError
@@ -24,8 +25,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from admin import containers as ct
@@ -34,6 +35,7 @@ from admin import guard as gd
 from admin import health as hl
 from admin import history as hs
 from admin import incidents as ic
+from admin import logs as lg
 from admin import readers as rd
 from admin import samples as sm
 from admin import usage as us
@@ -45,6 +47,8 @@ from core import settings as st
 STATIC = Path(__file__).resolve().parent / "static"
 INCIDENT_RANGES = {"30d": 30, "90d": 90}
 EVENT_HOURS_MAX = 168  # v5.2: /api/events looks back at most a week
+LOG_STREAMS_MAX = 4  # v5.3: the live tails open at once
+LOG_BEAT_S = 15.0  # v5.3: a comment on a quiet stream, so a proxy keeps it open
 STATE_FIELDS = ("model", "provider", "profile", "mood", "theme", "session_id", "think_show", "stream_enabled")
 
 
@@ -79,7 +83,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                clock: Callable[[], datetime] = lambda: datetime.now().astimezone(),
                background: bool = True, proc: Path = Path("/proc"), audit: Audit | None = None,
                alerts: Alerts | None = None, rollups: us.Rollups | None = None,
-               samples: sm.Samples | None = None) -> FastAPI:
+               samples: sm.Samples | None = None, log_poll_s: float = 1.0,
+               log_stream_max_s: float = 3600.0) -> FastAPI:
     audit = audit or Audit(cfg.home / AUDIT_FILE, clock=clock)
     rollups = rollups or us.Rollups(cfg.home, cfg.instances, clock=clock)  # v5.1: the usage + tool rollups
     samples = samples or sm.Samples(cfg.home, runner, cfg.instances, clock=clock, proc=proc)  # v5.2: the containers
@@ -502,9 +507,112 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         return us.tools_view(rollups, agent_instance_or_404(agent, instance), range_name=range_or_422(range),
                              tool=tool)
 
+    # --- v5.3: the log explorer (LUMI-352) — every log on the box, merged, filtered, followed ---------------------
+
+    log_sources = lg.sources(cfg.instances, cfg.agent_lock.parent if cfg.agent_lock else None)
+    own_secrets = sorted({v for v in (cfg.token, cfg.alerts.token) if v and len(v) >= 4}, key=len, reverse=True)
+
+    def redact_logs(text: str) -> str:
+        """Every instance's secrets, and the panel's own (its token, the admin bot's) — its container's log is a
+        source too."""
+        text = redact_all(text)
+        for value in own_secrets:
+            text = text.replace(value, rd.REDACTED)
+        return text
+    streams = {"open": 0}  # the live tails open now (at most LOG_STREAMS_MAX)
+    app.state.log_streams = streams
+
+    def log_scope(src: str, level: str, logger: str, q: str, regex: bool) -> tuple[list[lg.Source], lg.Filters]:
+        try:
+            chosen = lg.resolve(log_sources, src)
+            return chosen, lg.Filters(level=level.upper(), logger=logger.strip(), test=lg.matcher(q, regex))
+        except lg.Refused as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+    def log_query(src: str, range_name: str, start: str, end: str, level: str, logger: str, q: str, regex: bool,
+                  at: str, *, limit: int, matches_max: int) -> dict:
+        chosen, f = log_scope(src, level, logger, q, regex)
+        now = clock()
+        try:
+            lo, hi = lg.window(range_name, start, end, now)
+            at_when = lg.window("custom", at, at, now)[0] if at else None
+        except lg.Refused as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        since = (at_when - lg.RANGES["1h"]) if at_when else lo
+        found, notes = [], {}
+        for s in chosen:
+            entries, note = lg.read_source(s, runner, since=since, tz=now.tzinfo)
+            found.append(entries)
+            if note:
+                notes[s.id] = note
+        merged = lg.merge(found, [s.id for s in chosen])
+        result = lg.select(merged, f, start=lo, end=hi, at=at_when, limit=limit, matches_max=matches_max)
+        return {"sources": [s.id for s in chosen], "from": lo.isoformat(timespec="seconds"),
+                "to": hi.isoformat(timespec="seconds"), "at": at_when.isoformat(timespec="seconds") if at_when
+                else None, "rows": lg.view_rows(result, redact_logs), "matches": result["matches"],
+                "more": result["more"], "notes": notes, "q": q, "regex": regex}
+
+    @app.get("/api/logs/sources", dependencies=guarded)
+    def logs_sources() -> dict:
+        return lg.source_list(log_sources)
+
     @app.get("/api/logs", dependencies=guarded)
-    def logs(instance: str, source: str = "lumi", level: str = "", q: str = "",
-             tail: int = Query(default=200, ge=1, le=2000)) -> dict:
+    def logs(src: str = "", range: str = "1h", from_: str = Query(default="", alias="from"),  # noqa: A002
+             to: str = "", level: str = "", logger: str = "", q: str = "", regex: bool = False, at: str = "",
+             instance: str = "", source: str = "lumi", tail: int = Query(default=200, ge=1, le=2000)) -> dict:
+        if not src and instance:  # the v2.10 form: one source of one instance (kept for old callers)
+            return logs_v2_10(instance, source, level, q, tail)
+        return log_query(src, range, from_, to, level, logger, q, regex, at, limit=lg.LINES_MAX,
+                         matches_max=lg.MATCH_MAX)
+
+    @app.get("/api/logs.txt", dependencies=guarded)
+    def logs_download(src: str = "", range: str = "1h", from_: str = Query(default="", alias="from"),  # noqa: A002
+                      to: str = "", level: str = "", logger: str = "", q: str = "", regex: bool = False,
+                      at: str = "") -> PlainTextResponse:
+        out = log_query(src, range, from_, to, level, logger, q, regex, at, limit=lg.DOWNLOAD_MAX,
+                        matches_max=lg.DOWNLOAD_MAX)
+        stamp = clock().strftime("%Y%m%d-%H%M%S")
+        return PlainTextResponse(lg.as_text(out["rows"]), headers={
+            "Content-Disposition": f'attachment; filename="lumi-logs-{stamp}.txt"'})
+
+    @app.get("/api/logs/stream", dependencies=guarded)
+    async def logs_stream(request: Request, src: str = "", level: str = "", logger: str = "", q: str = "",
+                          regex: bool = False) -> StreamingResponse:
+        """The live tail: Server-Sent Events of the chosen sources' new lines, filtered here. A file is polled every
+        ``log_poll_s``, the containers every second poll; a comment every :data:`LOG_BEAT_S` on a quiet stream; the
+        stream ends after ``log_stream_max_s`` (the page opens it again) or when the client goes."""
+        chosen, f = log_scope(src, level, logger, q, regex)
+        if streams["open"] >= LOG_STREAMS_MAX:
+            raise HTTPException(status_code=429, detail=f"{LOG_STREAMS_MAX} live tails are open already")
+        streams["open"] += 1
+        follower = lg.Follower(chosen, runner, now=clock())
+
+        async def events():
+            loop = asyncio.get_running_loop()
+            started = beat = loop.time()
+            tick = 0
+            try:
+                yield f": following {len(chosen)} sources\n\n"
+                while loop.time() - started < log_stream_max_s:
+                    if await request.is_disconnected():
+                        break
+                    entries = await asyncio.to_thread(follower.poll, containers=tick % 2 == 0)
+                    rows = lg.stream_rows(entries, f, redact_logs)
+                    if rows:
+                        yield f"data: {json.dumps({'rows': rows}, ensure_ascii=False)}\n\n"
+                        beat = loop.time()
+                    elif loop.time() - beat >= LOG_BEAT_S:
+                        yield ": beat\n\n"
+                        beat = loop.time()
+                    tick += 1
+                    await asyncio.sleep(log_poll_s)
+            finally:
+                streams["open"] -= 1
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    def logs_v2_10(instance: str, source: str, level: str, q: str, tail: int) -> dict:
         inst = instance_or_404(instance)
         if source.startswith("container:"):
             service = source.split(":", 1)[1]

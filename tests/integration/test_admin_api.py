@@ -502,3 +502,92 @@ def test_v5_2_the_probe_writes_its_row_and_its_audit_and_never_the_token(world):
     servers.down.add("prod")
     assert client.post("/api/health/prod/probe", headers=AUTH).json()["error"] == "unreachable"
     assert client.post("/api/health/staging/probe", headers=AUTH).status_code == 404
+
+
+# --- v5.3 (LUMI-352): the log explorer ------------------------------------------------------------------------------
+
+
+def _dev_error_with_traceback(tmp_path_dev_data, runner):
+    """An ERROR on dev with its traceback, in her log and in her server container's log."""
+    with (tmp_path_dev_data / "lumi.log").open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-10 14:50:00,001 ERROR lumi.brain: the kettle tool broke\n"
+                 "Traceback (most recent call last):\n  File \"tools.py\", line 7, in run\nKeyError: 'kettle'\n")
+    runner.log_lines[("dev", "server")] += [
+        "2026-11-10T12:50:00.5Z 2026-11-10 14:50:00 ERROR lumi.brain: the kettle tool broke",
+        "2026-11-10T12:50:00.6Z Traceback (most recent call last):",
+        "2026-11-10T12:50:00.7Z KeyError: 'kettle'"]
+
+
+def test_v5_3_a_word_from_an_error_on_dev_is_found_across_both_instances_sources(world, tmp_path):
+    client, runner, *_ = world
+    _dev_error_with_traceback(tmp_path / "dev" / "data", runner)
+    every = ",".join(f"{i}-{s}" for i in ("prod", "dev") for s in ("lumi", "mood", "tg-in", "tg-out", "ctr"))
+    data = client.get(f"/api/logs?src={every},box-panel,box-deploy&range=24h&q=kettle", headers=AUTH).json()
+    found = [r for r in data["rows"] if r.get("match")]
+    assert [(r["src"], r["service"]) for r in found] == [("dev-lumi", None), ("dev-ctr", "server")]
+    assert all(r["traceback"][-1] == "KeyError: 'kettle'" for r in found)
+    assert data["matches"] == 2 and data["more"] is False and data["notes"]["prod-tg-in"] == "not there"
+    regex = client.get("/api/logs?src=dev-lumi&range=24h&q=kett?le%5Cs%2Btool&regex=true", headers=AUTH).json()
+    assert regex["matches"] == 1
+    refused = client.get("/api/logs?src=dev-lumi&q=(a%2B)%2B&regex=true", headers=AUTH)
+    assert refused.status_code == 422 and "repeated group" in refused.json()["detail"]
+    assert client.get("/api/logs?src=dev-lumi,nope", headers=AUTH).status_code == 422
+    assert client.get("/api/logs?src=dev-lumi&range=2d", headers=AUTH).status_code == 422
+
+
+def test_v5_3_the_merged_view_the_box_and_a_deep_link(world):
+    client, *_ = world
+    data = client.get("/api/logs?src=box-panel,box-deploy,dev-ctr&range=24h", headers=AUTH).json()
+    assert [(r["src"], r["message"].split(" ")[0]) for r in data["rows"]] == [
+        ("box-deploy", "dev:"), ("box-deploy", "prod:"), ("box-panel", "Lumi"), ("dev-ctr", "serving"),
+        ("dev-ctr", "oops")]
+    assert data["rows"][-1]["message"] == "oops •••" and data["rows"][-1]["service"] == "server"
+    at = client.get("/api/logs?src=dev-lumi,box-deploy&at=2026-11-10T14:30:10", headers=AUTH).json()
+    assert [r["message"] for r in at["rows"] if r["at"]] == ["dev: sha-abc1234 is live — the smoke is green"]
+    sources = client.get("/api/logs/sources", headers=AUTH).json()["groups"]
+    assert [s["id"] for s in sources[2]["sources"]] == ["box-panel", "box-deploy"]
+    assert next(s for s in sources[1]["sources"] if s["id"] == "dev-lumi")["present"] is True
+
+
+def test_v5_3_the_download_is_the_filtered_lines(world, tmp_path):
+    client, runner, *_ = world
+    _dev_error_with_traceback(tmp_path / "dev" / "data", runner)
+    r = client.get("/api/logs.txt?src=dev-lumi&range=24h&level=ERROR", headers=AUTH)
+    assert r.status_code == 200 and r.headers["content-disposition"].startswith('attachment; filename="lumi-logs-')
+    assert r.text.splitlines() == ["2026-11-10 14:00:00 ERROR dev-lumi lumi.brain: inbox turn failed",
+                                   "2026-11-10 14:50:00 ERROR dev-lumi lumi.brain: the kettle tool broke",
+                                   "    Traceback (most recent call last):", '      File "tools.py", line 7, in run',
+                                   "    KeyError: 'kettle'"]
+
+
+def test_v5_3_the_live_tail_sends_a_line_written_after_it_opened(world, tmp_path):
+    import threading
+    import time
+
+    client, *_ = world
+    log = tmp_path / "dev" / "data" / "lumi.log"
+
+    def write_later():
+        time.sleep(0.15)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(f"2026-11-10 15:00:05 ERROR lumi.brain: a fresh kettle {SECRETS['dev']['server.token']}\n")
+            fh.write("2026-11-10 15:00:06 INFO lumi.brain: quiet\n")
+
+    threading.Thread(target=write_later).start()
+    r = client.get("/api/logs/stream?src=dev-lumi&level=ERROR", headers=AUTH)
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
+    events = [line for line in r.text.splitlines() if line.startswith("data: ")]
+    import json as _json
+
+    rows = [row for e in events for row in _json.loads(e[len("data: "):])["rows"]]
+    assert [x["message"] for x in rows] == ["a fresh kettle •••"]
+
+
+def test_v5_3_a_fifth_live_tail_is_refused(world):
+    client, *_ = world
+    client.app.state.log_streams["open"] = 4  # four tails open
+    r = client.get("/api/logs/stream?src=dev-lumi", headers=AUTH)
+    assert r.status_code == 429
+    client.app.state.log_streams["open"] = 3
+    assert client.get("/api/logs/stream?src=dev-lumi", headers=AUTH).status_code == 200
+    assert client.app.state.log_streams["open"] == 3  # the stream that ended gave its place back
