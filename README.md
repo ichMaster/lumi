@@ -12,7 +12,13 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.3.0 — Logs and alerts** (version 5; version 4 complete, last 4.8.1).
+**5.3.1 — Logs and alerts, hardened** (version 5; version 4 complete, last 4.8.1).
+Fixes on 5.3.0: a muted rule stays silent in the morning message, a recovery waits out the quiet hours, a schedule rule
+clears once the scheduler is off, and the panel no longer hangs while Telegram is unreachable; "Logs around" an old
+incident shows its own container lines, and the live tail no longer loses lines between the answer and the stream or
+on a reconnect; her reply and thought models each keep their own prompt cache.
+
+**5.3.0 — Logs and alerts** (version 5).
 - **Logs:** every log on the box in one view — both instances' logs, their containers, the panel and the deploy
   agent — merged by time, filtered by range, level, logger and a text or a regex, each match with its context; a live
   tail, a link to any line and a download. Every secret is hidden before a line leaves the panel.

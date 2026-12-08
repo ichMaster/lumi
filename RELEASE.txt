@@ -1,6 +1,16 @@
 Lumi — Release notes
 ====================
 
+Version 5.3.1 (2026-12-08)
+---------------------------
+- The hardening sweep of the v5.3 code review: the six MEDIUM findings left for it are fixed, each with a regression test.
+- Alerts: a muted rule's held alerts no longer go out in the morning message and its recovery is not sent; a snoozed rule's wait for the snooze's end; a recovery inside quiet hours waits for the morning message (#8).
+- Alerts: a schedule rule clears without a message once that instance's scheduler is off, and sends no reminder outside its time window (#9).
+- Alerts: the engine sends its Telegram messages with its lock let go, so the panel's views and the owner's actions no longer hang while Telegram is slow or unreachable; each send's result is recorded after it answers (#10).
+- Logs: a container source reads the range's end too, so an old range or "Logs around" an old incident shows that moment's lines instead of today's (#14).
+- Logs: the live tail no longer loses the lines written between the answer and the stream or during a reconnect — the page sends the newest second it holds (after) and drops the lines of it it already has (#16).
+- Gemini: each model keeps its own explicit cache (replies and thoughts no longer recreate each other's, a paid write each time), two threads past the expiry make one cache, and an expired cache is left to its TTL instead of being deleted under a call that may still use it (#17).
+
 Version 5.3.0 (2026-12-08)
 ---------------------------
 - v5.3 — logs and alerts: the log explorer and the alert rules; the third phase of v5, the admin panel II (the owner, 2026-11-20).
