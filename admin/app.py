@@ -643,15 +643,22 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
     @app.get("/api/logs/stream", dependencies=guarded)
     async def logs_stream(request: Request, src: str = "", level: str = "", logger: str = "", q: str = "",
-                          regex: bool = False) -> StreamingResponse:
+                          regex: bool = False, after: str = "") -> StreamingResponse:
         """The live tail: Server-Sent Events of the chosen sources' new lines, filtered here. A file is polled every
         ``log_poll_s``, the containers every second poll; a comment every :data:`LOG_BEAT_S` on a quiet stream; the
-        stream ends after ``log_stream_max_s`` (the page opens it again) or when the client goes."""
+        stream ends after ``log_stream_max_s`` (the page opens it again) or when the client goes. ``after`` (the
+        newest moment the page holds) makes the first poll begin there, so no line between two streams is lost
+        (code review #16)."""
         chosen, f = log_scope(src, level, logger, q, regex)
+        now = clock()
+        try:
+            back = lg.window("custom", after, after, now)[0] if after else None
+        except lg.Refused as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         if streams["open"] >= LOG_STREAMS_MAX:
             raise HTTPException(status_code=429, detail=f"{LOG_STREAMS_MAX} live tails are open already")
         streams["open"] += 1
-        follower = lg.Follower(chosen, runner, now=clock())
+        follower = lg.Follower(chosen, runner, now=now, after=back)
 
         async def events():
             loop = asyncio.get_running_loop()

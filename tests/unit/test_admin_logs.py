@@ -304,6 +304,38 @@ def test_the_follow_reads_a_containers_new_lines_once(tmp_path):
     assert follow.poll() == []
 
 
+def test_review_16_a_follow_from_the_pages_newest_second_reads_back_the_lines_written_before_it(tmp_path, monkeypatch):
+    """The follower began at each file's size and at now: the lines written between the page's answer and the stream,
+    or in a reconnect's wait, never came. With ``after`` it reads back from that second (its whole second again)."""
+    inst = _inst(tmp_path, "dev")
+    log = inst.data / "lumi.log"
+    log.write_text("2026-11-10 14:59:59 INFO lumi.x: shown already\n2026-11-10 15:00:00 INFO lumi.x: same second\n"
+                   "2026-11-10 15:00:20 ERROR lumi.x: in the gap\nTraceback: x\n", encoding="utf-8")
+    runner = ct.FakeRunner(["dev"])
+    runner.log_lines[("dev", "server")] = ["2026-11-10T12:59:59Z old", "2026-11-10T13:00:10Z gap line"]
+    chosen = [lg.sources([inst], None)[sid] for sid in ("dev-lumi", "dev-ctr")]
+    assert lg.Follower(chosen, runner, now=NOW + timedelta(seconds=30)).poll() == []  # without it: lost
+    follow = lg.Follower(chosen, runner, now=NOW + timedelta(seconds=30), after=NOW)
+    got = follow.poll()
+    assert [(e.message, e.traceback) for e in got] == [("same second", []), ("gap line", []),
+                                                       ("in the gap", ["Traceback: x"])]
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-10 15:00:40 INFO lumi.x: next\n")
+    assert [e.message for e in follow.poll()] == ["next"]  # then it follows as before
+
+    log.write_text("2026-11-10 13:30:00 INFO lumi.x: too old\n2026-11-10 14:30:00 INFO lumi.x: within the hour\n",
+                   encoding="utf-8")
+    back = lg.Follower(chosen[:1], runner, now=NOW, after=NOW - timedelta(hours=3))  # read back an hour at most
+    assert [e.message for e in back.poll()] == ["within the hour"]
+
+    monkeypatch.setattr(lg.Follower, "BACK_READ", 75)  # the read back begins inside a traceback line
+    log.write_text("2026-11-10 14:59:00 ERROR lumi.x: long ago\n  a traceback line\n  another traceback line\n"
+                   "2026-11-10 15:00:05 INFO lumi.x: kept\n", encoding="utf-8")
+    rows = lg.stream_rows(lg.Follower(chosen[:1], runner, now=NOW, after=NOW - timedelta(minutes=5)).poll(),
+                          lg.Filters(), IDENT)
+    assert [(r["message"], r.get("cont")) for r in rows] == [("kept", None)]  # no half line, no stray continuation
+
+
 def test_the_live_tail_filters_on_the_panels_side():
     entries = [lg.Entry(NOW, "dev-lumi", "kettle", "ERROR", "lumi.brain"), lg.Entry(NOW, "dev-lumi", "tea", "INFO")]
     rows = lg.stream_rows(entries, lg.Filters(level="WARNING", test=lg.matcher("kettle", False)), IDENT)

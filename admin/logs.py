@@ -521,32 +521,47 @@ def as_text(rows: list[dict[str, Any]]) -> str:
 class _FileCursor:
     offset: int
     rest: bytes = b""
+    after: datetime | None = None  # a read back: its first read keeps the entries from this moment on
+    head: bool = False  # the read back began inside a line: its first bytes up to a newline are dropped
 
 
 class Follower:
     """New entries of the chosen sources since it was made: each file by its offset (a file that shrank — trimmed or
     truncated — is read again from its start), each container by ``since`` with the lines already seen skipped.
     :meth:`poll` returns the new entries in time order; a line that continues one already sent comes as an entry with
-    ``cont`` set, so the page adds it to that line."""
+    ``cont`` set, so the page adds it to that line.
+
+    ``after`` (the newest moment the page already holds) makes the first poll begin there instead of now: a file reads
+    back its newest :data:`BACK_READ` bytes and keeps the entries from ``after`` on, a container reads ``since``
+    ``after`` — the lines written between the page's answer and the stream, or in a reconnect's wait, are not lost
+    (code review #16). ``after`` is at most :data:`BACK_MAX` before now; its whole second comes again (the page drops
+    the lines it holds)."""
 
     READ_MAX = 1_000_000  # the most bytes one poll reads from one file
+    BACK_READ = 256_000  # the most bytes a read back takes from one file
+    BACK_MAX = timedelta(hours=1)  # the oldest moment a read back begins at
 
-    def __init__(self, chosen: list[Source], runner: ct.ContainerRunner, *, now: datetime) -> None:
+    def __init__(self, chosen: list[Source], runner: ct.ContainerRunner, *, now: datetime,
+                 after: datetime | None = None) -> None:
         self.chosen = chosen
         self.runner = runner
         self.tz = now.tzinfo
         self.files: dict[str, _FileCursor] = {}
         self.ctr_since: dict[tuple[str, str], datetime] = {}
         self.ctr_seen: dict[tuple[str, str], set[str]] = {}
+        if after is not None:
+            after = min(max(after, now - self.BACK_MAX), now)
         for s in chosen:
             if s.path is not None:
                 try:
-                    self.files[s.id] = _FileCursor(s.path.stat().st_size)
+                    size = s.path.stat().st_size
                 except OSError:
-                    self.files[s.id] = _FileCursor(0)
+                    size = 0
+                start = max(0, size - self.BACK_READ) if after is not None else size
+                self.files[s.id] = _FileCursor(start, after=after, head=after is not None and start > 0)
             elif s.name != "deploy":
                 for pair in container_services(s):
-                    self.ctr_since[pair] = now.astimezone(UTC)
+                    self.ctr_since[pair] = (after or now).astimezone(UTC)
                     self.ctr_seen[pair] = set()
 
     def _file(self, s: Source) -> list[Entry]:
@@ -556,7 +571,7 @@ class Follower:
         except OSError:
             return []
         if size < cur.offset:  # trimmed or truncated: read it again from its start
-            cur.offset, cur.rest = 0, b""
+            cur.offset, cur.rest, cur.head = 0, b"", False
         if size == cur.offset:
             return []
         try:
@@ -567,6 +582,12 @@ class Follower:
             return []
         cur.offset += len(data)
         data = cur.rest + data
+        if cur.head:  # a read back began inside a line: the entries start after its end
+            first = data.find(b"\n")
+            if first < 0:
+                cur.rest = b""
+                return []
+            data, cur.head = data[first + 1:], False
         cut = data.rfind(b"\n")
         if cut < 0:
             cur.rest = data
@@ -582,6 +603,8 @@ class Follower:
                     lead.append(lines[0].rstrip())
                 lines.pop(0)
         out = parse_text(s, "\n".join(lines), self.tz)
+        if cur.after is not None:  # a read back: only the moment the page holds on, no older line's continuation
+            out, lead, cur.after = [e for e in out if e.when >= cur.after], [], None
         if lead:
             first = out[0].when if out else datetime.now(self.tz)
             out.insert(0, Entry(first, s.id, "", traceback=lead, seq=-1))

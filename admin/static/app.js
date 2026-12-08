@@ -1624,7 +1624,7 @@ const LOG_NODE = new WeakMap();
 const logv = {
   src: null, range: "1h", from: "", to: "", level: "DEBUG", logger: "", q: "", re: false, at: "",
   sources: null, data: null, refusal: "", seq: 0, ui: null,
-  stream: null, retry: null, streamNote: "", paused: false, manual: false, held: [], heldN: 0,
+  stream: null, retry: null, streamNote: "", paused: false, manual: false, held: [], heldN: 0, edge: null,
 };
 
 function logDefaults(instance, names = LOG_FIRST_SOURCES) {  // a fresh explorer on one instance's sources
@@ -1674,6 +1674,7 @@ function logParams(f, stream = false) {  // the filters → the API's query (the
   if (f.logger) p.set("logger", f.logger);
   if (f.q) p.set("q", f.q);
   if (f.q && f.re) p.set("regex", "true");
+  if (stream && f.edge) p.set("after", f.edge.ts);  // the stream begins at the newest second the page holds (#16)
   return p.toString();
 }
 
@@ -1907,7 +1908,8 @@ async function followLogs() {
   if (!following() || !logv.data) return;
   const ctl = new AbortController();
   logv.stream = ctl;
-  let wait = 1000, note = "";
+  let wait = 1000, note = "", first = true;
+  const replay = logv.edge && { ms: logv.edge.ms, keys: new Map(logv.edge.keys) };
   try {
     const resp = await fetch(`/api/logs/stream?${logParams(logv, true)}`,
                              { headers: { Authorization: `Bearer ${state.token}` }, signal: ctl.signal });
@@ -1925,7 +1927,10 @@ async function followLogs() {
         if (done) break;
         const got = sseSplit(buf + dec.decode(value, { stream: true }));
         buf = got.rest;
-        if (got.rows.length) onLiveRows(got.rows);
+        if (!got.rows.length) continue;
+        const rows = first ? dropHeld(got.rows, replay) : got.rows;
+        first = false;
+        if (rows.length) onLiveRows(rows);
       }
     }
   } catch (e) {
@@ -1944,10 +1949,44 @@ async function followLogs() {
 
 function setStreamNote(text) { logv.streamNote = text; drawLive(); }
 
+// The newest second the page holds and how many of each line it holds at it. A stream opens from that second
+// (`after`), so the lines written between the answer and the stream, or in a reconnect's wait, still come; its first
+// answer drops the lines of that second already here, so none shows twice (code review #16).
+function logKey(r) { return `${r.src}|${r.service || ""}|${r.level || ""}|${r.message}`; }
+
+function noteEdge(rows, edge = logv.edge) {
+  let e = edge;
+  for (const r of rows) {
+    if (!r || "gap" in r || r.cont) continue;
+    const ms = Date.parse(r.ts);
+    if (Number.isNaN(ms) || (e && ms < e.ms)) continue;
+    if (!e || ms > e.ms) e = { ms, ts: r.ts, keys: new Map() };
+    e.keys.set(logKey(r), (e.keys.get(logKey(r)) || 0) + 1);
+  }
+  return e;
+}
+
+function edgeOf(data) {  // an answer's edge: its end ("to"), or its newest line
+  const to = Date.parse(data.to || "");
+  return noteEdge(data.rows, Number.isNaN(to) ? null : { ms: to, ts: data.to, keys: new Map() });
+}
+
+function dropHeld(rows, replay) {  // a stream's first answer: the lines of the edge second the page holds already go
+  if (!replay || !replay.keys.size) return rows;
+  return rows.filter((r) => {
+    if (r.cont || Date.parse(r.ts) !== replay.ms) return true;
+    const k = logKey(r), n = replay.keys.get(k) || 0;
+    if (!n) return true;
+    replay.keys.set(k, n - 1);
+    return false;
+  });
+}
+
 function logAtEnd(pane) { return !pane || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 24; }
 
 function onLiveRows(rows) {  // new lines: shown at the end while following, held and counted while paused
   if (!logv.data || !rows.length) return;
+  logv.edge = noteEdge(rows);  // shown or held, they are the page's: a reconnect begins after them
   if (!logv.paused && !logAtEnd(logv.ui && logv.ui.pane)) logv.paused = true;  // scrolled up before the event came
   if (logv.paused) {
     logv.held.push(...rows);
@@ -2133,6 +2172,7 @@ async function loadLogs() {
     return;
   }
   logv.data = got.data;
+  logv.edge = edgeOf(got.data);
   drawLogRows();
   const at = logv.data.rows.find((r) => r.at);
   const node = at && LOG_NODE.get(at);

@@ -321,6 +321,21 @@ def test_9_v5_3_no_secret_in_a_log_view_a_live_tail_or_a_download(tmp_path):
     assert "fresh" in r.text and [s for s in secrets if s in r.text] == []
 
 
+def test_9c_v5_3_review_16_the_stream_begins_at_the_pages_newest_second(tmp_path):
+    """`after` makes the first poll read back from that second: a line written before the stream opened still comes;
+    without it the stream begins at now; a moment that isn't a time is refused."""
+    app, cfg, _runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    with (cfg.instance("dev").data / "lumi.log").open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-10 14:59:30 ERROR lumi.x: written in the gap\n")
+    r = client.get("/api/logs/stream?src=dev-lumi", headers=AUTH)
+    assert r.status_code == 200 and "written in the gap" not in r.text
+    r = client.get("/api/logs/stream", params={"src": "dev-lumi", "after": "2026-11-10T14:59:00+02:00"}, headers=AUTH)
+    assert r.status_code == 200 and "written in the gap" in r.text
+    r = client.get("/api/logs/stream", params={"src": "dev-lumi", "after": "yesterday"}, headers=AUTH)
+    assert r.status_code == 422
+
+
 def test_9b_v5_3_review_12_a_search_never_matches_inside_a_secret(tmp_path):
     """The search runs on the text as shown, so its count can't answer "does a line hold sk-…" a character at a time;
     the redacted mark itself is searchable."""

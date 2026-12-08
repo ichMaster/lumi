@@ -1170,6 +1170,30 @@ def test_v5_3_review_15_a_fold_clicked_twice_opens_once(tmp_path):
     assert got["gone"] and got["dupes"] == 0 and got["same"]  # opened once; a fold not in the rows changes nothing
 
 
+def test_v5_3_review_16_the_stream_opens_at_the_newest_second_and_drops_the_lines_held_once(tmp_path):
+    """The page sends the newest second it holds (`after`); the stream's first answer repeats that second, so the lines
+    already here are dropped once — a new line with the same words later still shows."""
+    got = _node_eval(_logs_script(_logs_answers(tmp_path), """
+(async () => {
+  Object.assign(logv, { src: ["dev-lumi", "box-deploy"], range: "24h" });
+  await renderLogs();
+  const stream = requests.filter((r) => r.startsWith("/api/logs/stream"));
+  const after = new URLSearchParams(stream[0].split("?")[1]).get("after");
+  const ts = "2026-11-10T15:00:00+02:00", r = (m, t = ts) => ({ ts: t, src: "dev-lumi", level: "INFO", message: m });
+  let e = noteEdge([r("a"), r("a"), r("b"), { ts, src: "dev-lumi", cont: true, traceback: ["x"] }], null);
+  const replay = { ms: e.ms, keys: new Map(e.keys) };
+  const first = dropHeld([r("a"), r("a"), r("a"), r("b"), r("c"), r("d", "2026-11-10T15:00:01+02:00")], replay);
+  e = noteEdge([r("z", "2026-11-10T14:59:00+02:00")], e);  // an older line moves nothing
+  console.log(JSON.stringify({ after, to: logv.data.to, edge: logv.edge.ts, first: first.map((x) => x.message),
+                               keys: [...e.keys.entries()], ets: e.ts, nothing: dropHeld([r("a")], null).length }));
+})();
+"""))
+    assert got["after"] == got["to"] == got["edge"]  # the answer's end: lines written after it still come
+    assert got["first"] == ["a", "c", "d"]  # two "a" and the "b" were here; a third "a" is new
+    assert got["ets"] == "2026-11-10T15:00:00+02:00" and got["keys"] == [["dev-lumi||INFO|a", 2], ["dev-lumi||INFO|b", 1]]
+    assert got["nothing"] == 1
+
+
 def test_v5_3_the_logs_view_spans_both_instances_and_the_old_controls_are_gone():
     js = _js()
     nav = js[js.index("const NAV = {"):js.index("const BODY")]
