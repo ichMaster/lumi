@@ -174,3 +174,54 @@ def test_the_reader_joins_the_container_events_inside_the_incident(tmp_path):
     inc = store.all()[0]
     full = store.get(inc.id, T0 + timedelta(minutes=9))
     assert full["events"][0]["oom"] is True and seen[-1][0] == "dev"
+
+
+# --- v5.4 LUMI-360: the deploys and the changes on the Overview's "Last 24 hours" ------------------------------------
+
+
+def _audit(ts: datetime, source: str, action: str, target: str = "", changes: dict | None = None,
+           result: str = "done", instance: str = "dev") -> dict:
+    return {"ts": ts.isoformat(timespec="seconds"), "source": source, "action": action, "instance": instance,
+            "agent": None, "target": target, "changes": changes or {}, "result": result, "prev": "x"}
+
+
+def test_v5_4_the_feed_tells_the_deploys_and_the_changes_and_never_a_value():
+    t = T0 - timedelta(hours=3)
+    entries = [
+        _audit(t, "agent", "deploy", "sha-6b80895", {"from": "sha-1c2e004", "to": "sha-6b80895", "tag": "sha-6b80895",
+                                                     "archive": "data.tar.gz"}),
+        _audit(t + timedelta(minutes=1), "agent", "confirm", "v5.4.0", instance="prod"),
+        _audit(t + timedelta(minutes=2), "agent", "deploy", "v5.4.0", {"from": "v5.3.1", "to": "v5.4.0"},
+               "failed: smoke red — back to v5.3.1", instance="prod"),
+        _audit(t + timedelta(minutes=3), "outside", "settings changed", "settings.yaml",
+               {"thoughts.quiet_hours": ["1-8", "1-7"]}),
+        _audit(t + timedelta(minutes=4), "outside", "secrets changed", "secrets.yaml", {"ANTHROPIC_API_KEY": "(secret)"}),
+        _audit(t + timedelta(minutes=5), "panel", "settings", "a, b", {f"k{i}": [i, i + 1] for i in range(10)}),
+        _audit(t + timedelta(minutes=6), "panel", "settings", "c", {"c": [1, 2]}, "refused: busy"),  # not a change
+        _audit(t + timedelta(minutes=7), "panel", "restart", "server"),  # a service action: the container rows tell it
+        _audit(t + timedelta(minutes=8), "docker", "stop", "server", {"exit_code": 137}),
+        _audit(t + timedelta(minutes=9), "docker", "start", "server", {"after_exit": 137}),  # after a crash: not told
+        _audit(t + timedelta(minutes=10), "docker", "restart", "server"),  # a container row already
+        _audit(t + timedelta(minutes=11), "window", "rename", "notes/a.md → notes/b.md"),  # her files: not the feed's
+        _audit(T0 - timedelta(hours=30), "agent", "deploy", "old"),  # outside the window
+    ]
+    rows = ic.feed([], [], since=T0 - timedelta(hours=24), now=T0, audit_entries=entries)
+    kinds = [(r["kind"], r["source"], r["what"]) for r in rows]
+    assert kinds == [("change", "docker", "stop"), ("change", "panel", "settings"), ("change", "outside", "secrets changed"),
+                     ("change", "outside", "settings changed"), ("deploy", "agent", "deploy"),
+                     ("deploy", "agent", "confirm"), ("deploy", "agent", "deploy")]  # newest first
+    stop, panel, secret, outside, failed, confirm, deploy = rows
+    assert deploy["instance"] == "dev" and deploy["target"] == "sha-6b80895" and deploy["tag"] == "sha-6b80895"
+    assert deploy["from"] == "sha-1c2e004" and deploy["result"] == "done" and deploy["detail"] is None
+    assert failed["instance"] == "prod" and failed["result"] == "failed" and "back to v5.3.1" in failed["detail"]
+    assert confirm["target"] == "v5.4.0" and confirm["result"] == "done"
+    assert outside["keys"] == ["thoughts.quiet_hours"] and outside["target"] == "settings.yaml" and outside["more"] == 0
+    assert secret["keys"] == ["ANTHROPIC_API_KEY"]
+    assert panel["keys"] == [f"k{i}" for i in range(ic.FEED_KEYS)] and panel["more"] == 2  # eight named, the rest counted
+    assert stop["service"] == "server" and stop["exit_code"] == 137
+    text = json.dumps(rows)
+    assert "1-8" not in text and "1-7" not in text and "(secret)" not in text  # the keys, never a value
+
+
+def test_v5_4_the_feed_without_audit_entries_is_as_before():
+    assert ic.feed([], [], since=T0 - timedelta(hours=24), now=T0) == []

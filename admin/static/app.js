@@ -456,7 +456,7 @@ function go(view, { push = true } = {}) {
   state.picker = false;
   savePrefs();
   const h = hashFor(def.id, areaOf(def.id), state.agent) + incidentQuery(def.id)
-    + (def.id === "logs" ? logQuery(logv) : "") + alertQuery(def.id);
+    + (def.id === "logs" ? logQuery(logv) : "") + alertQuery(def.id) + (def.id === "audit" ? auditQuery(auv.f) : "");
   if (location.hash !== h) {
     try { push ? history.pushState(null, "", h) : history.replaceState(null, "", h); } catch (e) { location.hash = h; }
   }
@@ -487,6 +487,12 @@ function applyHash() {
       alv.open = id;
       if (state.view === "alerts") renderView(false);
     }
+  }
+  if (target && target.view === "audit") {  // v5.4: the audit's filters (#/server/audit?source=outside)
+    const f = auditFilters(location.hash);
+    const changed = auditQuery(f) !== auditQuery(auv.f || auditDefaults());
+    if (changed || !auv.f) auv.f = f;
+    if (changed && state.view === "audit") renderView(true);
   }
   if (target && target.view !== state.view) go(target.view, { push: false });
 }
@@ -762,9 +768,39 @@ async function renderOverview() {
     el("div", { class: "ov-pair" }, last24h(feed), usage ? monthCard(usage) : "")));
 }
 
-// One row of the Overview's "Last 24 hours": an incident, an alert or a container event (pure: the row's parts).
+// A change row's keys: "a, b" — "and N more" past the feed's eight; none (a comment or the layout only) named so.
+function feedKeys(e) {
+  const keys = (e.keys || []).join(", ");
+  if (!keys) return t("overview.ev.noKeys");
+  return e.more ? t("overview.ev.moreKeys", { keys, n: e.more }) : keys;
+}
+
+// One row of the Overview's "Last 24 hours": an incident, an alert, a container event, a deploy or a change (v5.4) —
+// pure: the row's parts. A deploy or a change opens the Audit on its source and instance.
 function feedRow(e, ongoingIds) {
   const check = (e.checks || [])[0] || "?";
+  const audit = { source: [e.source], instance: e.instance || "" };
+  if (e.kind === "deploy") {
+    const ok = e.result === "done";
+    const what = e.what === "rollback" ? "rolledBack" : e.what === "confirm" ? "confirmed" : "deployed";
+    return { icon: "rocket-launch", text: t(`overview.ev.${what}`, { target: e.target || e.tag || "?" }),
+             result: auditResult(e.result).text, tone: ok ? "ok" : "bad", title: e.detail || "", to: "audit", audit };
+  }
+  if (e.kind === "change" && e.source === "docker") {
+    return { icon: "cube", text: t(e.what === "start" ? "overview.ev.startedOutside" : "overview.ev.stoppedOutside",
+                                   { service: e.service || "?" }),
+             result: e.exit_code != null ? t("incidents.exit", { code: e.exit_code }) : t("audit.sources.docker"),
+             tone: "dim", to: "audit", audit };
+  }
+  if (e.kind === "change" && e.source === "outside") {
+    return { icon: "file-dashed", text: e.result === "failed" ? t("overview.ev.unreadable", { file: e.target || "?" })
+      : t("overview.ev.changedOutside", { file: e.target || "?", keys: feedKeys(e) }),
+             result: t("audit.sources.outside"), tone: e.result === "failed" ? "bad" : "warn", to: "audit", audit };
+  }
+  if (e.kind === "change") {
+    return { icon: "sliders-horizontal", text: t("overview.ev.changedPanel", { keys: feedKeys(e) }),
+             result: t("audit.sources.panel"), tone: "", to: "audit", audit };
+  }
   if (e.kind === "incident") {
     return { icon: "warning-diamond", text: t("overview.ev.incident", { check, detail: e.detail || "" }),
              result: e.what === "ongoing" ? t("incidents.ongoing") : t("overview.ev.recovered", { d: dur(e.duration_s) }),
@@ -790,6 +826,7 @@ function last24h(feed) {
   const now = new Date();
   const open = (e, row) => {
     if (row.id) state.incident = row.id;
+    if (row.audit) auv.f = { ...auditDefaults(), ...row.audit };
     if (row.to === "containers" && e.service) state.container = `${e.instance}/${e.service}`;
     go(row.to);
   };
@@ -2767,9 +2804,6 @@ async function askConfirm(name, what, { always = false, body, action, diff } = {
 
 const restartedText = (r) => Object.entries(r.restarted || {}).map(([s, x]) => `${s} ${x}`).join(" · ")
   || t("actions.nothingToRestart");
-const changesText = (c) => Object.entries(c || {}).map(([k, v]) => Array.isArray(v)
-  ? `${k}: ${asText(v[0]) || t("settings.defaultValue")} → ${asText(v[1]) || t("settings.defaultValue")}`
-  : `${k} ${v}`).join("; ");
 const changesDiff = (c) => Object.entries(c || {}).filter(([, v]) => Array.isArray(v))
   .map(([k, v]) => ({ k, from: asText(v[0]) || t("settings.defaultValue"), to: asText(v[1]) || t("settings.defaultValue") }));
 
@@ -2913,9 +2947,12 @@ function drawRows() {
 function settingRow(s) {
   const pending = s.key in cfg.edits;
   const shown = pending ? (cfg.edits[s.key] ?? asText(s.default)) : asText(s.value);
+  const outside = ((cfg.view && cfg.view.outside) || {})[s.key];  // v5.4: changed outside the panel since it wrote it
   const head = el("div", { class: "cfg-key" },
     el("div", { class: "line" }, el("span", { class: "k" }, s.key),
-      s.restart ? el("span", { class: "cfg-badge" }, icon("arrow-clockwise", 11), t("settings.needsRestart")) : ""),
+      s.restart ? el("span", { class: "cfg-badge" }, icon("arrow-clockwise", 11), t("settings.needsRestart")) : "",
+      outside ? el("span", { class: "cfg-badge outside", title: t("settings.changedOutsideTitle", { ts: outside }) },
+        icon("file-dashed", 11), t("settings.changedOutside", { time: shortTime(outside, new Date()) })) : ""),
     el("span", { class: "d" }, s.description), el("span", { class: "env" }, s.env || ""));
   let control;
   if (s.container) {
@@ -3292,17 +3329,385 @@ async function applySection(k, s) {  // a schedule or models save on prod keeps 
   renderSections();
 }
 
-// --- the audit (the panel's own lines, as in v2.11 — its sources and chain are v5.4) -----------------------------
+// --- the Audit view (v5.4 LUMI-360, design/v5/handoff/prototype/Audit.dc.html) ----------------------------------------
+// Every change to an instance in one stream (/api/audit, LUMI-357) wherever it came from: the chain's banner (intact,
+// broken, not verified yet) with Verify and the exports, the filters (the source chips, the result, the instance, the
+// agent, the action, the time, the text — all in the hash), the entries newest first with "Load earlier" (paged by the
+// last entry's hash), an entry opened on a click (its diff, its client, its line and hash). An entry holds no secret's
+// value (the panel writes "(secret)"; the server scrubs every answer). The exports are fetched with the token and saved
+// as a blob, so the token is never in a URL.
+const AUDIT_SOURCES = [["panel", "browser"], ["agent", "robot"], ["outside", "file-dashed"], ["window", "app-window"],
+                       ["docker", "cube"]];
+const AUDIT_RESULTS = ["", "refused,failed"];  // any result · refused or failed
+const AUDIT_RANGES = ["24h", "7d", "30d", "all"];
+const AUDIT_RANGE_MS = { "24h": 86400000, "7d": 7 * 86400000, "30d": 30 * 86400000 };
+const AUDIT_PAGE = 200;
+const AUDIT_SECRET = "(secret)";  // admin/edit.py SECRET_SHOWN: a secret's change, never its value
+const AUDIT_NODE = new WeakMap();  // an entry → its node, so opening one redraws one row
+const auv = { f: null, rows: [], more: false, chain: null, open: new Set(), seq: 0, busy: false, verifying: false,
+              ui: null };
+
+function auditDefaults() {
+  return { source: [], result: "", instance: "", agent: "", action: "", range: "all", q: "" };
+}
+
+// The filters → the hash's query ("?source=outside,docker&instance=dev"); a default is left out. source: the chips
+// that are on, none listed = every source.
+function auditQuery(f) {
+  if (!f) return "";
+  const enc = (v) => encodeURIComponent(v).replace(/%2C/g, ",");
+  const parts = [];
+  if (f.source && f.source.length) parts.push(`source=${enc(f.source.join(","))}`);
+  if (f.result) parts.push(`result=${enc(f.result)}`);
+  for (const k of ["instance", "agent", "action"]) if (f[k]) parts.push(`${k}=${enc(f[k])}`);
+  if (f.range && f.range !== "all") parts.push(`range=${f.range}`);
+  if (f.q) parts.push(`q=${enc(f.q)}`);
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+
+// The hash's query → the filters; an unknown value → its default.
+function auditFilters(hash) {
+  const p = new URLSearchParams(String(hash || "").split("?").slice(1).join("?"));
+  const known = AUDIT_SOURCES.map((s) => s[0]);
+  const named = (p.get("source") || "").split(",").map((s) => s.trim());
+  const source = known.filter((s) => named.includes(s));
+  return { source: source.length === known.length ? [] : source,
+           result: AUDIT_RESULTS.includes(p.get("result")) ? p.get("result") : "",
+           instance: p.get("instance") || "", agent: p.get("agent") || "", action: p.get("action") || "",
+           range: AUDIT_RANGES.includes(p.get("range")) ? p.get("range") : "all", q: p.get("q") || "" };
+}
+
+function auditParams(f, now = Date.now()) {  // the filters → the API's query (the range as "from", an ISO time)
+  const p = new URLSearchParams();
+  if (f.source.length) p.set("source", f.source.join(","));
+  if (f.result) p.set("result", f.result);
+  for (const k of ["instance", "agent", "action", "q"]) if (f[k]) p.set(k, f[k]);
+  if (f.range !== "all") p.set("from", isoLocal(now - AUDIT_RANGE_MS[f.range]));
+  return p;
+}
+
+function auditFiltered(f) { return auditQuery(f) !== ""; }
+
+function setAuditHash() {
+  if (state.view !== "audit") return;
+  try { history.replaceState(null, "", hashFor("audit", "server", state.agent) + auditQuery(auv.f)); } catch (e) { /* a convenience */ }
+}
+
+function setAudit(patch) {
+  Object.assign(auv.f, patch);
+  setAuditHash();
+  drawAuditBar();
+  loadAudit();
+}
+
+function toggleAuditSource(name) {  // a chip on or off; one stays on
+  const known = AUDIT_SOURCES.map((s) => s[0]);
+  const on = auv.f.source.length ? auv.f.source : known;
+  const next = on.includes(name) ? on.filter((s) => s !== name) : known.filter((s) => on.includes(s) || s === name);
+  if (!next.length) return;
+  setAudit({ source: next.length === known.length ? [] : next });
+}
+
+// --- pure: an entry's parts (checked in node) ---
+const shortHash = (h) => (h ? `${String(h).slice(0, 4)}…${String(h).slice(-4)}` : "—");
+
+function auditWhen(iso) {  // "11-20 21:41", the browser's local time
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso || "—");
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${clock(d).slice(0, 5)}`;
+}
+
+function auditResult(result) {  // its first word: done, refused, failed — the line's color
+  const w = String(result || "").split(":")[0].split(";")[0].trim();
+  return ["done", "refused", "failed"].includes(w) ? { cls: w, text: t(`audit.results.${w}`) } : { cls: "", text: w || "—" };
+}
+
+function auditValue(v) {
+  if (v === null || v === undefined) return t("audit.default");
+  if (Array.isArray(v)) return v.map(String).join(", ") || "[]";
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
+function auditChanges(e) { return e.changes && typeof e.changes === "object" && !Array.isArray(e.changes) ? e.changes : {}; }
+
+function auditChangeWords(changes) {  // "quiet_hours 1-8 → 1-7, KEY changed" — the first three, then "+N"
+  const all = Object.entries(changes);
+  const words = all.slice(0, 3).map(([k, v]) => (Array.isArray(v) && v.length === 2
+    ? `${k} ${auditValue(v[0])} → ${auditValue(v[1])}`
+    : v === AUDIT_SECRET ? t("audit.secretShort", { key: k }) : `${k} ${auditValue(v)}`));
+  return words.join(", ") + (all.length > 3 ? ` +${all.length - 3}` : "");
+}
+
+function auditTarget(e) {  // the target cell: a deploy's from → to, a container's exit, a write's keys
+  const ch = auditChanges(e), target = String(e.target ?? "");
+  if (e.source === "agent") return ch.from ? `${ch.from} → ${target}` : target;
+  if (e.source === "docker") {
+    const code = ch.exit_code ?? ch.after_exit;
+    return [target, code != null ? t("audit.exit", { code }) : ""].filter(Boolean).join(" · ");
+  }
+  return [target, auditChangeWords(ch)].filter(Boolean).join(" · ");
+}
+
+function auditRow(e) {
+  const name = e.source || "panel";
+  const src = AUDIT_SOURCES.find((s) => s[0] === name) || [name, "circle-dashed"];
+  const agent = e.agent ? ((state.agents.find((a) => a.id === e.agent) || {}).name || e.agent) : "";
+  return { when: auditWhen(e.ts), source: t(`audit.sources.${src[0]}`), icon: src[1], inst: e.instance || "—",
+           instClass: e.instance === "prod" ? "prod" : e.instance ? "" : "none", agent, action: String(e.action ?? ""),
+           target: auditTarget(e), result: auditResult(e.result) };
+}
+
+// The opened entry's diff: a setting old → new (− and +), a secret "(secret) changed", a deploy's from (−) and to (+)
+// and its archive, anything else as it is.
+function auditDiff(e) {
+  const out = [];
+  for (const [k, v] of Object.entries(auditChanges(e))) {
+    if (Array.isArray(v) && v.length === 2) {
+      out.push({ sign: "-", text: `${k}: ${auditValue(v[0])}` }, { sign: "+", text: `${k}: ${auditValue(v[1])}` });
+    } else if (v === AUDIT_SECRET) {
+      out.push({ sign: " ", text: t("audit.diffSecret", { key: k }) });
+    } else if (e.source === "agent" && (k === "from" || k === "to")) {
+      out.push({ sign: k === "from" ? "-" : "+", text: `${k}: ${auditValue(v)}` });
+    } else {
+      out.push({ sign: " ", text: `${k}: ${auditValue(v)}` });
+    }
+  }
+  return out.length ? out : [{ sign: " ", text: t("audit.noDiff") }];
+}
+
+// A request's client: "Safari 18 · Mac · 192.168.1.14"; the window's app by its name.
+function clientText(c) {
+  if (!c || typeof c !== "object") return "";
+  const ua = String(c.browser || "");
+  let m, browser = "";
+  if ((m = /Edg\/(\d+)/.exec(ua))) browser = `Edge ${m[1]}`;
+  else if ((m = /Firefox\/(\d+)/.exec(ua))) browser = `Firefox ${m[1]}`;
+  else if ((m = /Chrome\/(\d+)/.exec(ua))) browser = `Chrome ${m[1]}`;
+  else if ((m = /Version\/(\d+)[\d.]* .*Safari\//.exec(ua))) browser = `Safari ${m[1]}`;
+  else if (/AppleWebKit\//.test(ua)) browser = "WebKit";
+  else if (ua) browser = ua.split(" ")[0].slice(0, 40);
+  const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Mac OS X|Macintosh/.test(ua) ? "Mac"
+    : /Windows/.test(ua) ? "Windows" : /Android/.test(ua) ? "Android" : /Linux/.test(ua) ? "Linux" : "";
+  return [c.app, browser, os, c.addr].filter(Boolean).map(String).join(" · ");
+}
+
+function auditMeta(e) {
+  const out = [{ k: t("audit.meta.when"), v: String(e.ts || "—").replace("T", " ") }];
+  const client = clientText(e.client);
+  if (client) out.push({ k: t("audit.meta.client"), v: client });
+  const r = auditResult(e.result);
+  const reason = String(e.result || "").split(":").slice(1).join(":").trim();
+  if (r.cls !== "done" && reason) out.push({ k: t("audit.meta.reason"), v: reason });
+  else if (r.cls === "done" && /;/.test(String(e.result || ""))) out.push({ k: t("audit.meta.reason"), v: String(e.result) });
+  if (e.line != null) out.push({ k: t("audit.meta.line"), v: t("audit.meta.lineValue", { gen: e.generation ?? 0, line: e.line }) });
+  out.push({ k: t("audit.meta.hash"), v: e.hash || "—" }, { k: t("audit.meta.prev"), v: e.prev || t("audit.meta.first") });
+  return out;
+}
+
+// The banner: the last verify's result (kept with the head), or "not verified yet".
+function chainBanner(chain, now) {
+  const v = chain && chain.verified;
+  if (!v) {
+    return { tone: "", icon: "seal-question", title: t("audit.chain.unverified"),
+             meta: chain && chain.last_hash ? t("audit.chain.lastHash", { hash: shortHash(chain.last_hash) }) : t("audit.chain.empty") };
+  }
+  const time = shortTime(v.at, now);
+  if (!v.ok) {
+    const b = v.broken || {};
+    return { tone: "bad", icon: "link-break", title: t("audit.chain.broken", { line: b.line ?? "?", gen: b.generation ?? "?" }),
+             meta: [b.why, t("audit.chain.checkedAt", { time })].filter(Boolean).join(" · ") };
+  }
+  const n = Number(v.entries || 0);
+  return { tone: "ok", icon: "seal-check", title: t("audit.chain.intact"),
+           meta: [t("audit.chain.verifiedAt", { time }),
+                  plural("audit.chain.entries", n, { n: n.toLocaleString("en-US"), since: String(v.since || "—").slice(0, 10) }),
+                  t("audit.chain.lastHash", { hash: shortHash(v.last_hash) })].join(" · ") };
+}
+
+function auditCountText(n, more) {
+  const base = plural("audit.count", n, { n: n.toLocaleString("en-US") });
+  return more ? `${base} · ${t("audit.countMore")}` : base;
+}
+
+// --- drawing ---
+function auditFrame() {
+  const banner = el("div", { class: "au-banner", role: "status" });
+  const bar = el("div", { class: "au-bar" });
+  const list = el("div", { class: "au-list" });
+  const more = el("div", { class: "au-more" });
+  const count = el("span", { class: "au-count" });
+  auv.ui = { banner, bar, list, more, count };
+  $("#audit").replaceChildren(banner, bar, list, more);
+  drawAuditBanner();
+  drawAuditBar();
+}
+
+function drawAuditBanner() {
+  const b = chainBanner(auv.chain, new Date());
+  const btn = (text, ic, onclick, extra = {}) => el("button", { class: "btn btn-secondary", type: "button", onclick, ...extra },
+    icon(ic, 14), text);
+  const ui = auv.ui;
+  ui.banner.className = `au-banner ${b.tone}`.trim();
+  ui.banner.replaceChildren(icon(b.icon, 18),
+    el("div", { class: "txt" }, el("span", { class: "title" }, b.title), el("span", { class: "meta" }, b.meta)),
+    el("div", { class: "acts" },
+      btn(t("audit.chain.verify"), auv.verifying ? "circle-notch" : "link-simple", verifyChain,
+          auv.verifying ? { disabled: "" } : {}),
+      btn(t("audit.exportCsv"), "file-csv", () => exportAudit("csv")),
+      btn(t("audit.exportJsonl"), "download-simple", () => exportAudit("jsonl"))));
+}
+
+function drawAuditBar() {
+  const f = auv.f, known = AUDIT_SOURCES.map((s) => s[0]);
+  const on = f.source.length ? f.source : known;
+  const radio = (name, value, current, pick, label) => el("label", { class: "seg-opt" }, el("input", { type: "radio", name,
+    value, ...(value === current ? { checked: "" } : {}), onchange: pick }), label);
+  const seg = (label, ...opts) => el("div", { class: "seg", role: "radiogroup", "aria-label": t(label) }, ...opts);
+  const agents = state.agents || [];
+  auv.ui.bar.replaceChildren(
+    el("div", { class: "au-chips", role: "group", "aria-label": t("audit.sourcesLabel") },
+      AUDIT_SOURCES.map(([s, ic]) => el("button", { class: "au-chip", type: "button", "aria-pressed": String(on.includes(s)),
+                                                     onclick: () => toggleAuditSource(s) }, icon(ic, 14), t(`audit.sources.${s}`)))),
+    el("span", { class: "au-sep" }),
+    seg("audit.resultLabel", radio("au-res", "", f.result, () => setAudit({ result: "" }), t("audit.resultAny")),
+      radio("au-res", "refused,failed", f.result, () => setAudit({ result: "refused,failed" }), t("audit.resultBad"))),
+    seg("audit.instanceLabel", radio("au-inst", "", f.instance, () => setAudit({ instance: "" }), t("audit.instanceAny")),
+      ...state.instances.map((i) => radio("au-inst", i, f.instance, () => setAudit({ instance: i }), i))),
+    seg("audit.rangeLabel", ...AUDIT_RANGES.map((r) => radio("au-range", r, f.range, () => setAudit({ range: r }),
+      t(`audit.ranges.${r}`)))),
+    agents.length ? el("select", { class: "input au-agent", "aria-label": t("audit.agentLabel"),
+                                   onchange: (ev) => setAudit({ agent: ev.target.value }) },
+      el("option", { value: "", ...(f.agent ? {} : { selected: "" }) }, t("audit.agentAny")),
+      agents.map((a) => el("option", { value: a.id, ...(f.agent === a.id ? { selected: "" } : {}) }, a.name || a.id))) : "",
+    el("input", { class: "input mono au-action", value: f.action, placeholder: t("audit.action"),
+                  "aria-label": t("audit.actionLabel"), onchange: (ev) => setAudit({ action: ev.target.value.trim() }) }),
+    el("div", { class: "au-search" }, icon("magnifying-glass", 14),
+      el("input", { class: "input", value: f.q, placeholder: t("audit.search"), "aria-label": t("audit.searchLabel"),
+                    onchange: (ev) => setAudit({ q: ev.target.value.trim() }) })),
+    auv.ui.count);
+}
+
+function auditEntry(e, now) {
+  const open = auv.open.has(e.hash);
+  const r = auditRow(e);
+  const node = el("div", { class: `au-entry${open ? " open" : ""}` },
+    el("button", { class: "au-row au-grid", type: "button", "aria-expanded": String(open), onclick: () => toggleAuditEntry(e) },
+      el("span", { class: "when", title: e.ts || "" }, r.when),
+      el("span", { class: "src" }, icon(r.icon, 14), r.source),
+      el("span", { class: `inst-tag ${r.instClass}`.trim() }, r.inst),
+      el("span", { class: r.agent ? "agent" : "agent none" }, r.agent || "—"),
+      el("span", { class: "act" }, r.action),
+      el("span", { class: "tgt", title: r.target }, r.target),
+      el("span", { class: `res ${r.result.cls}`.trim() }, r.result.text),
+      icon(open ? "caret-down" : "caret-right", 12)),
+    open ? el("div", { class: "au-open" },
+      el("div", { class: "au-diff" }, auditDiff(e).map((d) => el("div", { class: d.sign === "+" ? "add" : d.sign === "-" ? "del" : "" },
+        el("span", {}, d.sign), el("span", {}, d.text)))),
+      el("div", { class: "au-meta" }, auditMeta(e).map((m) => el("div", {}, el("span", { class: "k" }, m.k),
+        el("span", { class: "v" }, m.v))))) : "");
+  AUDIT_NODE.set(e, node);
+  return node;
+}
+
+function toggleAuditEntry(e) {
+  if (auv.open.has(e.hash)) auv.open.delete(e.hash); else auv.open.add(e.hash);
+  const old = AUDIT_NODE.get(e);
+  if (old) old.replaceWith(auditEntry(e, new Date()));
+}
+
+function drawAuditRows() {
+  const ui = auv.ui, now = new Date();
+  ui.count.textContent = auditCountText(auv.rows.length, auv.more);
+  if (!auv.rows.length) {
+    ui.list.replaceChildren(emptyState("fingerprint", t("audit.noneTitle"),
+      t(auditFiltered(auv.f) ? "audit.noneFiltered" : "audit.noneSub")));
+    ui.more.replaceChildren();
+    return;
+  }
+  const cols = ["when", "source", "instance", "agent", "action", "target", "result"];
+  ui.list.replaceChildren(el("div", { class: "au-grid au-head" }, cols.map((c) => el("span", {}, t(`audit.columns.${c}`))),
+    el("span", {})), ...auv.rows.map((e) => auditEntry(e, now)));
+  ui.more.replaceChildren(auv.more ? el("button", { class: "btn btn-secondary", type: "button", onclick: loadEarlier },
+    icon("arrow-down", 14), t("audit.loadEarlier")) : "");
+}
+
+// --- loading, verifying, exporting ---
+async function loadAudit() {
+  const ui = auv.ui, seq = ++auv.seq;
+  ui.list.replaceChildren(el("div", { class: "log-loading" }, icon("circle-notch", 14, "spin"), t("audit.loading")));
+  ui.more.replaceChildren();
+  const p = auditParams(auv.f);
+  p.set("limit", String(AUDIT_PAGE));
+  let data;
+  try {
+    data = await api(`/api/audit?${p}`);
+  } catch (e) {
+    if (e.message !== "401" && seq === auv.seq) ui.list.replaceChildren(errorState(t("nav.views.audit"), e.message));
+    return;
+  }
+  if (seq !== auv.seq || state.view !== "audit") return;  // a newer query, or another view
+  Object.assign(auv, { rows: data.entries || [], more: !!data.more, chain: data.chain || null });
+  drawAuditBanner();
+  drawAuditRows();
+}
+
+async function loadEarlier() {
+  const last = auv.rows[auv.rows.length - 1];
+  if (!last || auv.busy) return;
+  auv.busy = true;
+  const seq = auv.seq;
+  const p = auditParams(auv.f);
+  p.set("limit", String(AUDIT_PAGE));
+  p.set("before", last.hash);
+  try {
+    const data = await api(`/api/audit?${p}`);
+    if (seq !== auv.seq) return;
+    auv.rows = [...auv.rows, ...(data.entries || [])];
+    auv.more = !!data.more;
+    drawAuditRows();
+  } catch (e) {
+    if (e.message !== "401") showToast(e.message, "bad");
+  } finally {
+    auv.busy = false;
+  }
+}
+
+async function verifyChain() {
+  if (auv.verifying) return;
+  auv.verifying = true;
+  drawAuditBanner();
+  try {
+    const v = await api("/api/audit/verify", { method: "POST" });
+    auv.chain = { verified: v, last_hash: v.last_hash };
+    const b = v.broken || {};
+    if (v.ok) showToast(plural("audit.chain.verifiedOk", v.entries, { n: Number(v.entries || 0).toLocaleString("en-US") }));
+    else showToast(t("audit.chain.verifiedBroken", { line: b.line ?? "?", gen: b.generation ?? "?" }), "bad");
+  } catch (e) {
+    if (e.message !== "401") showToast(t("audit.chain.verifyFailed", { error: e.message }), "bad");
+  } finally {
+    auv.verifying = false;
+    if (state.view === "audit" && auv.ui) drawAuditBanner();
+  }
+}
+
+async function exportAudit(kind) {  // the filters' entries as a file: fetched with the token, saved as a blob
+  const resp = await fetch(`/api/audit.${kind}?${auditParams(auv.f)}`, { headers: { Authorization: `Bearer ${state.token}` } })
+    .catch(() => null);
+  if (resp && resp.status === 401) { logout(t("signin.refused")); return; }
+  if (!resp || !resp.ok) { showToast(t("audit.exportFailed"), "bad"); return; }
+  const name = (/filename="([^"]+)"/.exec(resp.headers.get("Content-Disposition") || "") || [])[1] || `lumi-audit.${kind}`;
+  const url = URL.createObjectURL(await resp.blob());
+  const a = el("a", { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(t("audit.exported", { name }));
+}
+
 async function renderAudit() {
-  const data = await api("/api/audit?limit=300");
-  const cols = ["when", "action", "instance", "target", "changes", "result"];
-  $("#audit").replaceChildren(el("div", { class: "card" }, el("h2", {}, t("auditLog.title")),
-    el("p", { class: "muted" }, t("auditLog.note")),
-    el("table", {}, el("tr", {}, cols.map((h) => el("th", {}, t(`auditLog.columns.${h}`)))),
-      data.entries.map((a) => el("tr", { class: a.instance === "prod" ? "prodrow" : "" },
-        el("td", {}, (a.ts || "").replace("T", " ").slice(0, 19)), el("td", {}, a.action), el("td", {}, a.instance ?? ""),
-        el("td", {}, a.target ?? ""), el("td", { class: "detail" }, changesText(a.changes)),
-        el("td", { class: a.result === "done" ? "" : "error" }, a.result))))));
+  if (!auv.f) auv.f = auditDefaults();
+  auditFrame();
+  await loadAudit();
 }
 
 // --- sign in / out ---------------------------------------------------------------------------------------------

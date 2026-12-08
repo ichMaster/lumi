@@ -299,13 +299,47 @@ class Incidents:
 
 FEED_CONTAINER = ("die", "restart")  # a start or a health change follows one of these; the feed names the cause
 FEED_MAX = 200
+# v5.4 (LUMI-360): the audit entries the feed tells — the deploy agent's steps, an instance's files written by the panel
+# (done) or changed outside it, a container started / stopped outside the panel (a restart, or a start after a crash,
+# is already a container row)
+FEED_AGENT = ("deploy", "rollback", "confirm")
+FEED_PANEL = ("settings", "secret set", "secret clear", "section", "rollback", "promote")  # admin/app.py write()
+FEED_DOCKER = ("start", "stop")
+FEED_KEYS = 8  # the most keys one change row names (then "and N more")
+
+
+def _result_word(result: Any) -> str:
+    return str(result or "").split(":", 1)[0].split(";", 1)[0].strip()
+
+
+def _audit_row(e: dict) -> dict | None:
+    """One audit entry as a feed row, or ``None`` when the feed doesn't tell it. Keys only — never a value."""
+    source, action = e.get("source") or "panel", e.get("action")
+    word, changes = _result_word(e.get("result")), e.get("changes") or {}
+    if not isinstance(changes, dict):
+        changes = {}
+    base = {"ts": e.get("ts"), "instance": e.get("instance"), "source": source, "what": action}
+    if source == "agent" and action in FEED_AGENT:
+        return base | {"kind": "deploy", "target": e.get("target"), "tag": changes.get("tag"),
+                       "from": changes.get("from"), "result": word,
+                       "detail": None if word == "done" else str(e.get("result") or "")[:200]}
+    if (source == "panel" and action in FEED_PANEL and word == "done") or source == "outside":
+        keys = [str(k) for k in changes]
+        return base | {"kind": "change", "target": e.get("target"), "keys": keys[:FEED_KEYS],
+                       "more": max(0, len(keys) - FEED_KEYS), "result": word}
+    if source == "docker" and action in FEED_DOCKER and "after_exit" not in changes:
+        return base | {"kind": "change", "service": e.get("target"), "exit_code": changes.get("exit_code"),
+                       "result": word}
+    return None
 
 
 def feed(incidents: Iterable[Incident], container_events: Iterable[dict], *, since: datetime, now: datetime,
-         limit: int = FEED_MAX) -> list[dict]:
+         limit: int = FEED_MAX, audit_entries: Iterable[dict] = ()) -> list[dict]:
     """The events between ``since`` and ``now``, newest first, each with its instance: one row per incident that
     opened or closed in the window (or is still open), each container death (the exit code, an OOM kill named) and
-    restart, and each alert its incident sent or held. Pure."""
+    restart, and each alert its incident sent or held; v5.4 — each deploy of the deploy agent (a ``deploy`` row: its
+    step, tag, result) and each change of an instance (a ``change`` row: its files' keys written in the panel or
+    outside it, a container started / stopped outside the panel). Pure."""
 
     def inside(ts: Any) -> bool:
         when = _when(ts)
@@ -326,5 +360,8 @@ def feed(incidents: Iterable[Incident], container_events: Iterable[dict], *, sin
             out.append({"ts": e["ts"], "instance": e.get("group"), "kind": "container", "what": e["what"],
                         "service": e.get("service"), "exit_code": e.get("exit_code"), "oom": e.get("oom") is True,
                         "count": e.get("count")})
+    for e in audit_entries:
+        if inside(e.get("ts")) and (row := _audit_row(e)) is not None:
+            out.append(row)
     out.sort(key=lambda r: _when(r["ts"]) or now, reverse=True)
     return out[:limit]

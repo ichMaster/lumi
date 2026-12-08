@@ -166,6 +166,40 @@ def test_v5_4_a_panel_apply_then_an_outside_edit_are_two_entries_in_order_and_th
     assert verify["ok"] is True and verify["entries"] == 2 and verify["broken"] is None
 
 
+def test_v5_4_a_key_changed_outside_is_marked_in_settings_until_the_panel_writes_it_and_the_overview_lists_both(conf):
+    """LUMI-360: an edit by hand marks its key in the settings answer (its time); the Overview's feed lists it and the
+    panel's write; the panel writing that key again takes the mark away. The audit's filters take several sources."""
+    client, _runner, _cfg, tmp_path = conf
+    watchers = client.app.state.watchers
+    watchers.run()  # the first run seeds
+
+    def apply(value: str) -> None:
+        changes = {"persona.think_show": value}
+        pv = client.post("/api/settings/dev/preview", headers=AUTH, json={"changes": changes}).json()
+        r = client.post("/api/settings/dev/apply", headers=AUTH, json={"changes": changes, "hashes": pv["hashes"]})
+        assert r.status_code == 200, r.text
+
+    apply("open")
+    watchers.run()
+    assert client.get("/api/settings/dev", headers=AUTH).json()["outside"] == {}
+    path = tmp_path / "dev" / "settings.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace("think_show: open", "think_show: debug"), encoding="utf-8")
+    watchers.run()
+    outside = client.get("/api/settings/dev", headers=AUTH).json()["outside"]
+    assert list(outside) == ["persona.think_show"] and outside["persona.think_show"].startswith("2026-")
+    assert client.get("/api/settings/prod", headers=AUTH).json()["outside"] == {}  # per instance
+    rows = [r for r in client.get("/api/events?hours=24", headers=AUTH).json()["events"] if r["kind"] == "change"]
+    assert [(r["source"], r["keys"]) for r in rows] == [("outside", ["persona.think_show"]),
+                                                        ("panel", ["persona.think_show"])]
+    apply("open")
+    watchers.run()
+    assert client.get("/api/settings/dev", headers=AUTH).json()["outside"] == {}  # the panel wrote it since
+    pick = client.get("/api/audit?source=outside,agent", headers=AUTH).json()["entries"]
+    assert [e["source"] for e in pick] == ["outside"]
+    assert client.get("/api/audit?source=outside,nope", headers=AUTH).status_code == 422
+    assert client.get("/api/audit?result=refused,maybe", headers=AUTH).status_code == 422
+
+
 def test_a_dev_setting_is_previewed_applied_with_its_restart_and_rolled_back(conf):
     client, runner, cfg, tmp_path = conf
     view = client.get("/api/settings/dev", headers=AUTH).json()

@@ -165,7 +165,7 @@ def test_v5_1_every_string_key_the_page_uses_exists():
     js, strings = _js(), _strings()
     keys = set(re.findall(r'\bt\("([\w.]+)"', js))
     keys |= set(re.findall(r'"((?:nav|strip|common|overview|signin|switcher|state|settings|secrets|configHistory|'
-                           r'promote|actions|sections|health|incidents|containers|logs|alerts|auditLog)\.(?!yaml")[\w.]+)"',
+                           r'promote|actions|sections|health|incidents|containers|logs|alerts|audit)\.(?!yaml")[\w.]+)"',
                            js))
     assert len(keys) > 60
     missing = sorted(k for k in keys if not _has(strings, k))
@@ -625,7 +625,8 @@ def _incident_answers(tmp_path):
 
 INCIDENT_HELPERS = ("t", "el", "plural", "localStamp", "shortTime", "placeSpan", "timelineWindow", "exitText",
                     "containerEventText", "eventMarks", "incidentMeta", "incidentRow", "incidentPanel", "openIncidents",
-                    "feedRow", "last24h", "ruleWatches", "instanceCard", "lastAnswerText")
+                    "feedKeys", "auditResult", "feedRow", "last24h", "ruleWatches", "instanceCard",
+                    "lastAnswerText")
 
 
 def _incident_script(answers, body):
@@ -1618,3 +1619,263 @@ console.log(JSON.stringify({ kinds: ALERT_KINDS, icons: ALERT_KIND_ICON, sev: AL
     missing = [k for k in dynamic if not _has(strings, k)]
     assert not missing, missing
     assert "innerHTML" not in js and "{time}" in strings["alerts"]["quietNote"]  # sent when the quiet hours end
+
+
+# --- v5.4 LUMI-360: the Audit view, the Overview's deploys and changes, Settings' "changed outside" -----------------
+
+SAFARI = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+          "Version/18.1 Safari/605.1.15")
+NEW_KEY = "sk-NEW-PANEL-KEY-000111"
+
+
+def _audit_answers(tmp_path):
+    """The real answers over a day of every source: a panel apply and a secret set (from Safari), a refused prod
+    restart, the setting edited by hand, a deploy of dev, a window rename; the chain unverified, verified, paged and
+    then broken by a hand edit of one line."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, build_world
+
+    app, cfg, _runner, *_ = build_world(tmp_path)
+    client = TestClient(app, headers={"User-Agent": SAFARI})
+    watchers = app.state.watchers
+    watchers.run()  # seeds
+    changes = {"persona.think_show": "open"}
+    pv = client.post("/api/settings/dev/preview", headers=AUTH, json={"changes": changes}).json()
+    assert client.post("/api/settings/dev/apply", headers=AUTH,
+                       json={"changes": changes, "hashes": pv["hashes"]}).status_code == 200
+    assert client.post("/api/secrets/dev", headers=AUTH,
+                       json={"key": "providers.anthropic_api_key", "value": NEW_KEY}).status_code == 200
+    assert client.post("/api/services/prod/server/restart", headers=AUTH, json={}).status_code == 409
+    watchers.run()
+    dev = cfg.instance("dev")
+    path = dev.root / "settings.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace("think_show: open", "think_show: debug"), encoding="utf-8")
+    with (cfg.agent_lock.parent / "deploy.log").open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-10 14:50:00 dev: deploying sha-6b80895 as sha-6b80895 (was sha-1c2e004, containers)\n"
+                 "2026-11-10 14:51:00 dev: sha-6b80895 is live — the smoke is green\n")
+    with (dev.data / "actions.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": "2026-11-10T14:55:00+02:00", "action": "rename", "path": "notes/a.md",
+                             "to": "notes/b.md", "client": "Lili.app"}) + "\n")
+    watchers.run()
+    get = lambda p: client.get(p, headers=AUTH).json()  # noqa: E731
+    out = {"unverified": get("/api/audit"), "events": get("/api/events?hours=24")}
+    out["verify"] = client.post("/api/audit/verify", headers=AUTH).json()
+    out["intact"] = get("/api/audit")
+    out["first"] = get("/api/audit?limit=3")
+    out["rest"] = get(f"/api/audit?before={out['first']['entries'][-1]['hash']}")
+    log = cfg.home / "audit.jsonl"
+    lines = log.read_text(encoding="utf-8").splitlines()
+    lines[1] = lines[1].replace('"dev"', '"dEv"', 1)  # a hand edit of the second line
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out["brokenVerify"] = client.post("/api/audit/verify", headers=AUTH).json()
+    out["broken"] = get("/api/audit")
+    return out
+
+
+def _audit_section() -> str:
+    js = _js()
+    return js[js.index("// --- the Audit view"):js.index("// --- sign in / out")]
+
+
+AUDIT_DOM = """
+N.prototype.remove = function () { const p = this.parent; if (p) p.children.splice(p.children.indexOf(this), 1); };
+N.prototype.click = function () { clicks.push(this.attrs.download); };
+document.body = new N("body");
+"""
+
+
+def _audit_script(answers, body):
+    """The Audit view in node over the real answers: api answers /api/audit by MODE (a page after ``before``: the
+    rest), the verify by VERIFY; fetch serves an export as a blob; every call, hash, toast and download recorded."""
+    import json
+
+    strings = json.dumps(_strings())
+    return (FAKE_DOM + LOG_DOM + "const clicks = [];\n" + AUDIT_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+            + f"\nconst STRINGS = {strings};\n"
+            + "const clock = (d) => d.toTimeString().slice(0, 8);\nconst pad2 = (n) => String(n).padStart(2, '0');\n"
+            + "const state = { view: 'audit', agents: [{ id: 'lili', name: 'Lili', instances: ['prod', 'dev'] }],"
+              " agent: 'lili', instances: ['prod', 'dev'], token: 'TOKEN-XYZ-123' };\n"
+            + "const SECTION = new N('section');\nconst $ = (sel) => (sel === '#audit' ? SECTION : null);\n"
+            + "const location = { hash: '' };\nconst hashes = [], calls = [], toasts = [], fetches = [], blobs = [];\n"
+            + "const history = { replaceState: (a, b, h) => { hashes.push(h); location.hash = h; } };\n"
+            + "const showToast = (m, tone) => toasts.push([m, tone || 'ok']); const logout = () => {};\n"
+            + "const retryNow = () => {}; const go = () => {};\n"
+            + "URL.createObjectURL = (b) => { blobs.push(b); return 'blob:1'; }; URL.revokeObjectURL = () => {};\n"
+            + f"const A = {json.dumps(answers)};\nlet MODE = 'unverified', VERIFY = 'verify';\n"
+            + """
+const api = async (path, opts = {}) => {
+  calls.push({ path, method: opts.method || "GET" });
+  if (path === "/api/audit/verify") return A[VERIFY];
+  if (path.includes("before=")) return A.rest;
+  return A[MODE];
+};
+const fetch = async (url, opts = {}) => {
+  fetches.push({ url, auth: (opts.headers || {}).Authorization });
+  return { ok: true, status: 200, blob: async () => "BLOB",
+           headers: { get: () => 'attachment; filename="lumi-audit-20261110-150000.csv"' } };
+};
+const flush = () => new Promise((r) => setTimeout(r, 0));
+const byClass = (nodes, c) => nodes.filter((n) => (n.className || "").split(" ").includes(c));
+const texts = (nodes, c) => byClass(nodes, c).map((n) => n.textContent.replace(/\\s+/g, " ").trim());
+const button = (text) => SECTION.all().find((n) => n.tag === "button" && n.textContent.includes(text));
+const banner = () => { const b = byClass(SECTION.all(), "au-banner")[0];
+  return { cls: b.className, title: texts(b.all(), "title")[0], meta: texts(b.all(), "meta")[0] }; };
+""" + _view_helpers("t", "el", "plural", "shortTime", "emptyState", "errorState", "hashFor", "isoLocal", "feedKeys",
+                    "exitText", "feedRow")
+            + _audit_section() + body)
+
+
+def test_v5_4_the_audit_view_renders_the_banner_s_three_states_the_entries_and_an_opened_one_without_html(tmp_path):
+    answers = _audit_answers(tmp_path)
+    got = _node_eval(_audit_script(answers, """
+(async () => {
+  const states = {};
+  for (const mode of ["unverified", "intact", "broken"]) { MODE = mode; await renderAudit(); states[mode] = banner(); }
+  MODE = "intact";
+  await renderAudit();
+  const rows = () => byClass(SECTION.all(), "au-row");
+  const open = (pick) => { rows().find(pick).on.click(); };
+  open((r) => r.textContent.includes("outside change"));
+  open((r) => r.textContent.includes("secret set"));
+  open((r) => r.textContent.includes("deploy agent"));
+  open((r) => r.textContent.includes(" settings ") && r.textContent.includes("panel"));
+  const opened = byClass(SECTION.all(), "au-open").map((o) => ({
+    diff: byClass(o.all(), "au-diff")[0].children.map((d) => [d.className, d.children.map((c) => c.textContent).join("")]),
+    meta: byClass(o.all(), "au-meta")[0].children.map((m) => m.children.map((c) => c.textContent)) }));
+  console.log(JSON.stringify({ states, opened,
+    head: texts(SECTION.all(), "au-head")[0], count: texts(SECTION.all(), "au-count")[0],
+    rows: rows().map((r) => r.textContent.replace(/\\s+/g, " ").trim()),
+    res: rows().map((r) => byClass(r.all(), "res")[0].className),
+    expanded: rows().map((r) => r.attrs["aria-expanded"]),
+    text: SECTION.textContent, html: SECTION.all().some((n) => "innerHTML" in n.attrs) }));
+})();
+"""))
+    s = got["states"]
+    assert s["unverified"]["cls"] == "au-banner" and s["unverified"]["title"] == "Not verified yet"
+    assert s["unverified"]["meta"].startswith("last hash ") and "…" in s["unverified"]["meta"]
+    n = answers["verify"]["entries"]
+    assert s["intact"]["cls"] == "au-banner ok" and s["intact"]["title"] == "The chain is intact"
+    assert s["intact"]["meta"].startswith("verified ") and f"{n} entries since 2026-11-10" in s["intact"]["meta"]
+    assert "last hash " in s["intact"]["meta"]
+    assert s["broken"]["cls"] == "au-banner bad" and s["broken"]["title"] == "The chain is broken at line 3 (generation 0)"
+    assert "doesn't follow the line before it" in s["broken"]["meta"] and "checked " in s["broken"]["meta"]
+    assert got["head"] == "When Source Inst. Agent Action Target Result"
+    assert got["count"] == f"{len(answers['intact']['entries'])} entries · newest first"
+    rows = got["rows"]
+    assert any("window" in r and "Lili" in r and "rename" in r and "notes/a.md → notes/b.md" in r for r in rows)
+    assert any("deploy agent" in r and "sha-1c2e004 → sha-6b80895" in r and "done" in r for r in rows)
+    assert any("outside change" in r and "persona.think_show open → debug" in r for r in rows)
+    assert any("panel" in r and "restart" in r and "refused" in r for r in rows)
+    assert "res refused" in got["res"] and got["expanded"].count("true") == 4
+    diffs = [o["diff"] for o in got["opened"]]
+    assert [["del", "-persona.think_show: open"], ["add", "+persona.think_show: debug"]] in diffs
+    assert [["", " providers.anthropic_api_key: (secret) changed"]] in diffs
+    assert any(d[0] == ["del", "-from: sha-1c2e004"] and ["add", "+to: sha-6b80895"] in d for d in diffs)
+    assert [["del", "-persona.think_show: (default)"], ["add", "+persona.think_show: open"]] in diffs  # the panel's
+    metas = [dict((k, v) for k, v in o["meta"]) for o in got["opened"]]
+    panel_meta = next(m for m in metas if "client" in m)
+    assert panel_meta["client"] == "Safari 18 · Mac · testclient"
+    assert panel_meta["line"].startswith("generation 0 · line ") and len(panel_meta["hash"]) == 64
+    assert len(panel_meta["prev"]) == 64
+    assert NEW_KEY not in got["text"] and got["html"] is False
+
+
+def test_v5_4_the_audit_filters_drive_the_query_and_the_hash_paging_verify_and_the_export(tmp_path):
+    answers = _audit_answers(tmp_path)
+    got = _node_eval(_audit_script(answers, """
+(async () => {
+  MODE = "first";
+  location.hash = "#/server/audit?source=outside,agent,nope&result=refused,failed&instance=dev&range=7d&q=think";
+  auv.f = auditFilters(location.hash);
+  await renderAudit();
+  const q1 = calls[calls.length - 1].path;
+  const chips = byClass(SECTION.all(), "au-chip").map((c) => [c.textContent.trim(), c.attrs["aria-pressed"]]);
+  byClass(SECTION.all(), "au-chip").find((c) => c.textContent.includes("window")).on.click();
+  await flush();
+  const q2 = calls[calls.length - 1].path, h2 = hashes[hashes.length - 1];
+  SECTION.all().find((n) => n.tag === "input" && n.attrs.value === "").on.change();  // "any result"
+  await flush();
+  const h3 = hashes[hashes.length - 1];
+  SECTION.all().find((n) => n.tag === "select").on.change({ target: { value: "lili" } });
+  await flush();
+  const h4 = hashes[hashes.length - 1];
+  const before = byClass(SECTION.all(), "au-row").length;
+  await button("Load earlier").on.click();
+  const paged = calls[calls.length - 1].path, after = byClass(SECTION.all(), "au-row").length;
+  const count = texts(SECTION.all(), "au-count")[0];
+  await button("Verify the chain").on.click();
+  const verified = banner();
+  await button("Export · CSV").on.click();
+  const all = ["panel", "agent", "outside", "window", "docker"];
+  const f = { source: ["outside"], result: "refused,failed", instance: "prod", agent: "lili", action: "deploy",
+              range: "30d", q: "a b" };
+  console.log(JSON.stringify({ q1, chips, q2, h2, h3, h4, before, after, paged, count, verified, toasts, fetches,
+    blobs, clicks, round: auditFilters(auditQuery(f)), allOn: auditFilters("#/server/audit?source=" + all.join(",")).source,
+    empty: auditQuery(auditDefaults()), verifyCalls: calls.filter((c) => c.method === "POST").map((c) => c.path) }));
+})();
+"""))
+    assert "source=agent%2Coutside" in got["q1"] and "result=refused%2Cfailed" in got["q1"]
+    assert "instance=dev" in got["q1"] and "q=think" in got["q1"] and "from=" in got["q1"] and "limit=200" in got["q1"]
+    assert got["chips"] == [["panel", "false"], ["deploy agent", "true"], ["outside change", "true"],
+                            ["window", "false"], ["docker", "false"]]
+    assert "source=agent%2Coutside%2Cwindow" in got["q2"]
+    assert got["h2"] == "#/server/audit?source=agent,outside,window&result=refused,failed&instance=dev&range=7d&q=think"
+    assert got["h3"] == "#/server/audit?source=agent,outside,window&instance=dev&range=7d&q=think"
+    assert got["h4"] == "#/server/audit?source=agent,outside,window&instance=dev&agent=lili&range=7d&q=think"
+    first, rest = answers["first"], answers["rest"]
+    assert f"before={first['entries'][-1]['hash']}" in got["paged"]
+    assert got["before"] == len(first["entries"]) and got["after"] == len(first["entries"]) + len(rest["entries"])
+    assert got["count"] == f"{got['after']} entries · newest first"  # the last page: nothing earlier
+    assert got["verified"]["cls"] == "au-banner ok" and got["verifyCalls"] == ["/api/audit/verify"]
+    n = answers["verify"]["entries"]
+    assert [f"Verified — {n} entries, the chain is intact", "ok"] in got["toasts"]
+    [exp] = got["fetches"]
+    assert exp["url"].startswith("/api/audit.csv?") and "source=agent%2Coutside%2Cwindow" in exp["url"]
+    assert "agent=lili" in exp["url"] and "limit" not in exp["url"] and "before" not in exp["url"]
+    assert "TOKEN-XYZ-123" not in exp["url"] and exp["auth"] == "Bearer TOKEN-XYZ-123"  # the token in a header only
+    assert got["blobs"] == ["BLOB"] and got["clicks"] == ["lumi-audit-20261110-150000.csv"]
+    assert ["Exported — lumi-audit-20261110-150000.csv", "ok"] in got["toasts"]
+    assert got["round"] == {"source": ["outside"], "result": "refused,failed", "instance": "prod", "agent": "lili",
+                            "action": "deploy", "range": "30d", "q": "a b"}
+    assert got["allOn"] == [] and got["empty"] == ""  # every source on is no filter
+
+
+def test_v5_4_the_overview_lists_the_deploys_and_the_changes_and_opens_the_audit_on_them(tmp_path):
+    answers = _audit_answers(tmp_path)
+    got = _node_eval(_audit_script(answers, """
+const rows = A.events.events.filter((e) => e.kind === "deploy" || e.kind === "change");
+console.log(JSON.stringify(rows.map((e) => { const r = feedRow(e, new Set()); return [r.icon, r.text, r.result, r.tone,
+  r.to, r.audit]; })));
+"""))
+    assert ["rocket-launch", "Deploy — sha-6b80895", "done", "ok", "audit", {"source": ["agent"], "instance": "dev"}] in got
+    assert ["file-dashed", "settings.yaml changed outside the panel — persona.think_show", "outside change", "warn",
+            "audit", {"source": ["outside"], "instance": "dev"}] in got
+    assert ["sliders-horizontal", "Settings changed in the panel — persona.think_show", "panel", "", "audit",
+            {"source": ["panel"], "instance": "dev"}] in got
+    assert ["sliders-horizontal", "Settings changed in the panel — providers.anthropic_api_key", "panel", "", "audit",
+            {"source": ["panel"], "instance": "dev"}] in got
+    assert NEW_KEY not in str(got) and len(got) == 4  # the refused restart and the window's rename are not the feed's
+
+
+def test_v5_4_settings_marks_a_key_changed_outside_with_its_time():
+    got = _node_eval(FAKE_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+                     + f"\nconst STRINGS = {__import__('json').dumps(_strings())};\n"
+                     + "const clock = (d) => d.toTimeString().slice(0, 8);\nconst pad2 = (n) => String(n).padStart(2, '0');\n"
+                     + "const editSetting = () => {}; const toggleSwitch = () => new N('span');\n"
+                     + "const asText = (v) => v == null ? '' : Array.isArray(v) ? v.join(', ') : String(v);\n"
+                     + "const cfg = { edits: {}, view: { outside: { 'persona.think_show': '2026-11-19T22:14:00' } } };\n"
+                     + _view_helpers("t", "el", "shortTime", "settingRow") + """
+const s = (key) => ({ key, env: "", type: "str", description: "d", restart: false, value: "x", default: "y",
+                      source: "settings.yaml", choices: [] });
+const marked = settingRow(s("persona.think_show")), plain = settingRow(s("memory.window"));
+const badge = (r) => r.all().filter((n) => n.className === "cfg-badge outside");
+console.log(JSON.stringify({ marked: badge(marked).map((b) => [b.textContent.trim(), b.attrs.title]),
+                             plain: badge(plain).length }));
+""")
+    [[text, title]] = got["marked"]
+    assert text.startswith("changed outside · ") and text.endswith("22:14")
+    assert title.startswith("Changed outside the panel at 2026-11-19T22:14:00")
+    assert got["plain"] == 0

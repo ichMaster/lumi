@@ -220,7 +220,17 @@
       "sent": "sent",
       "died": "Container — {service} {exit}",
       "error": "error",
-      "restarted": "Container — {service} restarted"
+      "restarted": "Container — {service} restarted",
+      "deployed": "Deploy — {target}",
+      "rolledBack": "Rollback — back to {target}",
+      "confirmed": "Confirmed — {target} for prod",
+      "changedPanel": "Settings changed in the panel — {keys}",
+      "changedOutside": "{file} changed outside the panel — {keys}",
+      "unreadable": "{file} changed outside the panel and can't be read",
+      "startedOutside": "Container — {service} started outside the panel",
+      "stoppedOutside": "Container — {service} stopped outside the panel",
+      "noKeys": "a comment or the layout",
+      "moreKeys": "{keys} and {n} more"
     },
     "loadSpark": "the load over the last 24 hours",
     "kernel": "Linux {kernel}",
@@ -631,7 +641,7 @@
   },
   "settings": {
     "needsRestart": "needs a restart",
-    "changedOutside": "changed outside",
+    "changedOutside": "changed outside · {time}",
     "default": "default {value}",
     "resetToDefault": "Reset to default",
     "review": "Review the diff and apply",
@@ -659,7 +669,8 @@
     "pendingOne": "1 change not applied",
     "restart": "{r} need a restart of lumi-{instance}-server",
     "restartOne": "1 needs a restart of lumi-{instance}-server",
-    "applyTitleOne": "Apply 1 change to {instance}?"
+    "applyTitleOne": "Apply 1 change to {instance}?",
+    "changedOutsideTitle": "Changed outside the panel at {ts}; the panel hasn't written this key since"
   },
   "secrets": {
     "set": "set",
@@ -722,22 +733,89 @@
     "titleOne": "Promote 1 setting to prod?"
   },
   "audit": {
-    "sources": [
-      "panel",
-      "deploy agent",
-      "outside change",
-      "window",
-      "docker"
-    ],
-    "results": [
-      "done",
-      "refused",
-      "failed"
-    ],
-    "verify": "Verify the chain",
-    "intact": "The chain is intact",
-    "broken": "The chain is broken at line {n}",
-    "export": "Export · JSONL"
+    "loading": "Reading the audit…",
+    "chain": {
+      "intact": "The chain is intact",
+      "broken": "The chain is broken at line {line} (generation {gen})",
+      "unverified": "Not verified yet",
+      "verifiedAt": "verified {time}",
+      "checkedAt": "checked {time}",
+      "entries": "{n} entries since {since}",
+      "entriesOne": "1 entry since {since}",
+      "lastHash": "last hash {hash}",
+      "empty": "no entries yet",
+      "verify": "Verify the chain",
+      "verifiedOk": "Verified — {n} entries, the chain is intact",
+      "verifiedOkOne": "Verified — 1 entry, the chain is intact",
+      "verifiedBroken": "Verified — broken at line {line} (generation {gen})",
+      "verifyFailed": "The verify failed: {error}"
+    },
+    "exportCsv": "Export · CSV",
+    "exportJsonl": "Export · JSONL",
+    "exported": "Exported — {name}",
+    "exportFailed": "The export failed",
+    "sourcesLabel": "Sources",
+    "sources": {
+      "panel": "panel",
+      "agent": "deploy agent",
+      "outside": "outside change",
+      "window": "window",
+      "docker": "docker"
+    },
+    "resultLabel": "Result",
+    "resultAny": "any result",
+    "resultBad": "refused or failed",
+    "instanceLabel": "Instance",
+    "instanceAny": "both",
+    "agentLabel": "Agent",
+    "agentAny": "any agent",
+    "action": "action",
+    "actionLabel": "The action, exactly",
+    "rangeLabel": "Time",
+    "ranges": {
+      "24h": "24 h",
+      "7d": "7 days",
+      "30d": "30 days",
+      "all": "all"
+    },
+    "search": "action, target or client",
+    "searchLabel": "Search the audit",
+    "count": "{n} entries · newest first",
+    "countOne": "1 entry · newest first",
+    "countMore": "earlier ones below",
+    "columns": {
+      "when": "When",
+      "source": "Source",
+      "instance": "Inst.",
+      "agent": "Agent",
+      "action": "Action",
+      "target": "Target",
+      "result": "Result"
+    },
+    "results": {
+      "done": "done",
+      "refused": "refused",
+      "failed": "failed"
+    },
+    "loadEarlier": "Load earlier",
+    "noneTitle": "No entries",
+    "noneSub": "Every change to an instance lands here — the panel's, the deploy agent's, the ones outside the panel, the window's and Docker's",
+    "noneFiltered": "None pass these filters",
+    "default": "(default)",
+    "noDiff": "no diff for this entry",
+    "diffSecret": "{key}: (secret) changed",
+    "secretShort": "{key} changed",
+    "exit": "exit {code}",
+    "meta": {
+      "when": "when",
+      "client": "client",
+      "reason": "reason",
+      "line": "line",
+      "lineValue": "generation {gen} · line {line}",
+      "hash": "hash",
+      "prev": "prev",
+      "first": "— (the first chained line)"
+    }
   },
   "agentState": {
     "moodOfTheDay": "Mood of the day",
@@ -1017,18 +1095,6 @@
       "mood": "Mood",
       "housekeeping": "Housekeeping",
       "voice": "Voice"
-    }
-  },
-  "auditLog": {
-    "title": "Audit log",
-    "note": "Every action the panel took or refused, the newest first. A secret shows as (secret).",
-    "columns": {
-      "when": "When",
-      "action": "Action",
-      "instance": "Instance",
-      "target": "Target",
-      "changes": "Changes",
-      "result": "Result"
     }
   }
 }

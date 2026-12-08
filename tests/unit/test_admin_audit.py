@@ -210,6 +210,10 @@ def test_v5_4_the_filters_paging_and_the_exports(tmp_path):
     assert pick(instance="dev") == ["settings changed"] and pick(agent="lili") == ["upload"]
     assert pick(result="refused") == ["promote"] and pick(result="failed") == ["deploy"]
     assert pick(action="upload") == ["upload"] and pick(q="MEMORY.WINDOW") == ["promote", "settings changed"]
+    # v5.4 LUMI-360: several sources (the view's chips) and "refused or failed"
+    assert pick(source=("outside", "window")) == ["upload", "settings changed"]
+    assert pick(result=("refused", "failed")) == ["deploy", "promote"]
+    assert pick(source=("panel", "agent"), result=("refused", "failed"), instance="prod") == ["deploy", "promote"]
     assert pick(start=datetime(2026, 11, 11, 13, 0, tzinfo=TZ)) == ["deploy", "promote", "upload", "restart"]
     assert pick(end=datetime(2026, 11, 11, 13, 0, tzinfo=TZ)) == ["settings changed"]
     first, more = audit.entries(limit=2)

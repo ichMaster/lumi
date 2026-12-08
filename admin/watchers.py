@@ -166,6 +166,29 @@ def snapshot_diff(old: dict[str, list], new: dict[str, list], name: str) -> dict
     return out
 
 
+PANEL_WRITES = ("settings", "secret set", "secret clear", "section", "rollback", "promote")  # admin/app.py write()
+
+
+def outside_marks(entries: list[dict]) -> dict[str, str]:
+    """v5.4 (LUMI-360): one instance's audit entries, newest first → ``{key: ts}`` — each key's newest change outside
+    the panel, unless the panel wrote that key after it (the Settings view's "changed outside" mark). Keys and times
+    only — never a value. Pure."""
+    marks: dict[str, str] = {}
+    written: set[str] = set()
+    for e in entries:
+        source, changes = e.get("source") or "panel", e.get("changes")
+        if not isinstance(changes, dict):
+            continue
+        done = str(e.get("result") or "").split(":", 1)[0].split(";", 1)[0].strip() == "done"
+        if source == "panel" and e.get("action") in PANEL_WRITES and done:
+            written.update(str(k) for k in changes)
+        elif source == "outside" and done:
+            for key in changes:
+                if str(key) not in written and str(key) not in marks and e.get("ts"):
+                    marks[str(key)] = str(e["ts"])
+    return marks
+
+
 # --- docker: a container's events, read together ---------------------------------------------------------------------
 
 

@@ -992,3 +992,70 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .al-diff { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--color-neutral-900); font: 12px/1.55 var(--mono);
   max-height: 40vh; overflow: auto; white-space: pre; }
 .al-diff .add { color: var(--ok); } .al-diff .del { color: var(--bad); }
+
+/* --- v5.4 LUMI-360: the Audit view (design/v5/handoff/prototype/Audit.dc.html) and "changed outside" in Settings --- */
+#audit.view { padding-top: 16px; display: flex; flex-direction: column; gap: 14px; font-size: 13px; }
+.au-banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 12px; border-radius: 8px;
+  background: var(--color-surface); }
+.au-banner > .icon { flex: none; color: var(--color-neutral-400); }
+.au-banner.ok > .icon { color: var(--ok); }
+.au-banner.bad { background: color-mix(in srgb, var(--bad) 10%, var(--color-surface)); }
+.au-banner.bad > .icon { color: var(--bad); }
+.au-banner .txt { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.au-banner .title { font-size: 13.5px; }
+.au-banner .meta { font: 11.5px var(--mono); color: var(--color-neutral-400); overflow-wrap: anywhere; }
+.au-banner .acts { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+.au-banner .btn, .au-more .btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; font-size: 12.5px; }
+.au-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.au-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.au-chip { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border-radius: 4px; cursor: pointer;
+  border: 1px solid var(--color-divider); background: transparent; color: var(--color-neutral-400); font: inherit;
+  font-size: 12px; white-space: nowrap; }
+.au-chip:hover { border-color: var(--color-neutral-500); }
+.au-chip[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text);
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent); }
+.au-sep { width: 1px; height: 18px; background: var(--color-divider); margin: 0 4px; }
+.au-bar .seg-opt { padding: 4px 9px; font-size: 12px; }
+.au-bar select.input, .au-action.input { width: auto; min-height: 28px; padding: 3px 8px; font-size: 12px; }
+.au-action.input { width: 120px; font-family: var(--mono); }
+.au-search { position: relative; flex: 1; min-width: 200px; max-width: 340px; }
+.au-search > .icon { position: absolute; left: 9px; top: 7px; color: var(--color-neutral-500); }
+.au-search .input { min-height: 28px; padding: 3px 8px 3px 28px; font-size: 12.5px; }
+.au-count { margin-left: auto; font: 11.5px var(--mono); color: var(--color-neutral-400); white-space: nowrap; }
+.au-list { display: flex; flex-direction: column; overflow-x: auto; }
+.au-grid { display: grid; min-width: 960px; gap: 12px; align-items: center;
+  grid-template-columns: 118px 116px 48px 58px minmax(110px, .8fr) minmax(220px, 1.6fr) 76px 16px; }
+.au-head { padding: 0 10px 6px; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--color-neutral-500); }
+.au-entry { min-width: 960px; display: flex; flex-direction: column; border-radius: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-text) 9%, transparent); }
+.au-entry.open { background: color-mix(in srgb, var(--color-text) 3%, transparent); }
+.au-row { min-height: 34px; padding: 3px 10px; border: 0; background: none; color: inherit; font: inherit; font-size: 12.5px;
+  text-align: left; cursor: pointer; }
+.au-row:hover { background: color-mix(in srgb, var(--color-text) 4%, transparent); }
+.au-row .when { font: 12px var(--mono); color: var(--color-neutral-400); }
+.au-row .src { display: flex; align-items: center; gap: 6px; color: var(--color-neutral-300); white-space: nowrap; }
+.au-row .src .icon { color: var(--color-neutral-400); }
+.au-row .inst-tag { justify-self: start; }
+.inst-tag.none { background: transparent; color: var(--color-neutral-500); }
+.au-row .agent { font-size: 12px; color: var(--agent); } .au-row .agent.none { color: var(--color-neutral-500); }
+.au-row .act { font: 12px var(--mono); overflow-wrap: anywhere; }
+.au-row .tgt { min-width: 0; font: 12px var(--mono); color: var(--color-neutral-300); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.au-row .res { font-size: 12px; color: var(--color-neutral-300); }
+.au-row .res.refused { color: var(--warn); } .au-row .res.failed { color: var(--bad); }
+.au-row > .icon:last-child { color: var(--color-neutral-500); }
+.au-open { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 300px); gap: 16px; padding: 4px 10px 14px 140px; }
+.au-diff { display: flex; flex-direction: column; padding: 8px 0; border-radius: 6px; background: var(--color-bg);
+  font: 12px/20px var(--mono); }
+.au-diff > div { display: grid; grid-template-columns: 18px minmax(0, 1fr); padding: 0 10px; white-space: pre-wrap;
+  overflow-wrap: anywhere; color: var(--color-neutral-400); }
+.au-diff > .add { color: var(--ok); background: color-mix(in srgb, var(--ok) 9%, transparent); }
+.au-diff > .del { color: var(--bad); background: color-mix(in srgb, var(--bad) 9%, transparent); }
+.au-meta { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.au-meta > div { display: flex; flex-direction: column; }
+.au-meta .k { font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--color-neutral-500); }
+.au-meta .v { font-family: var(--mono); color: var(--color-neutral-200); word-break: break-all; }
+.au-more { display: flex; justify-content: center; }
+.au-more:empty { display: none; }
+.cfg-badge.outside { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }

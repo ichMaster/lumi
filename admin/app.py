@@ -224,13 +224,16 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
     @app.get("/api/events", dependencies=guarded)
     def events(hours: int = 24) -> dict:
-        """v5.2 (LUMI-350): the last ``hours``' incidents, container deaths and restarts, and alerts, newest first."""
+        """v5.2 (LUMI-350): the last ``hours``' incidents, container deaths and restarts, and alerts; v5.4 (LUMI-360) the
+        deploys and the changes from the audit — newest first."""
         if not 1 <= hours <= EVENT_HOURS_MAX:
             raise HTTPException(status_code=422, detail=f"hours must be 1–{EVENT_HOURS_MAX}")
         now = clock()
         since = now - timedelta(hours=hours)
-        rows = ic.feed(health.incidents.all(), samples.events(since=since), since=since, now=now)
-        return {"hours": hours, "events": rows}
+        changes = audit.entries(start=since, end=now, limit=au.READ_MAX)[0]  # v5.4: the deploys and the changes
+        rows = ic.feed(health.incidents.all(), samples.events(since=since), since=since, now=now,
+                       audit_entries=changes)
+        return scrub({"hours": hours, "events": rows})
 
     # --- v5.2: the containers and the box (LUMI-347) -------------------------------------------------------------
 
@@ -367,7 +370,9 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     @app.get("/api/settings/{instance}", dependencies=guarded)
     def settings_view(instance: str) -> dict:
         inst = instance_or_404(instance)
-        return ed.view(inst.root) | {"instance": inst.name, "deploy_busy": gd.agent_busy(cfg.agent_lock)}
+        outside = wt.outside_marks(audit.entries(instance=inst.name, limit=au.READ_MAX)[0])  # v5.4: keys + times only
+        return ed.view(inst.root) | {"instance": inst.name, "deploy_busy": gd.agent_busy(cfg.agent_lock),
+                                     "outside": scrub(outside)}
 
     @app.post("/api/settings/{instance}/preview", dependencies=guarded)
     def settings_preview(instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
@@ -471,9 +476,13 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
     def audit_filters(source: str, instance: str, agent: str, action: str, result: str, start: str,
                       end: str, q: str) -> dict[str, Any]:
-        if source and source not in au.SOURCES:
+        """The query's filters; ``source`` and ``result`` may name several, comma-separated (v5.4 LUMI-360: the
+        view's source chips, "refused or failed")."""
+        sources = tuple(s.strip() for s in source.split(",") if s.strip())
+        results = tuple(r.strip() for r in result.split(",") if r.strip())
+        if any(s not in au.SOURCES for s in sources):
             raise HTTPException(status_code=422, detail=f"source must be one of {', '.join(au.SOURCES)}")
-        if result and result not in au.RESULTS:
+        if any(r not in au.RESULTS for r in results):
             raise HTTPException(status_code=422, detail=f"result must be one of {', '.join(au.RESULTS)}")
         if instance:
             instance_or_404(instance)
@@ -483,8 +492,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
             hi = lg.window("custom", end, end, now)[0] if end else None
         except lg.Refused as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
-        return {"source": source or None, "instance": instance or None, "agent": agent or None,
-                "action": action or None, "result": result or None, "start": lo, "end": hi, "q": q or None}
+        return {"source": sources or None, "instance": instance or None, "agent": agent or None,
+                "action": action or None, "result": results or None, "start": lo, "end": hi, "q": q or None}
 
     @app.get("/api/audit", dependencies=guarded)
     def audit_view(instance: str = "", source: str = "", agent: str = "", action: str = "", result: str = "",

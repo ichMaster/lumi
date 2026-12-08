@@ -20,7 +20,8 @@
     nothing else — never a data root — and a back-test writes nothing at all.
 13. (v5.4, LUMI-357/358) the audit: no secret in an entry, its answer or an export; the watchers read Docker with GET
     only (``/events`` too), and no secret value reaches a watcher's entry or its cursor file (``audit-watch.json``) —
-    a secret changed outside the panel is named, never shown.
+    a secret changed outside the panel is named, never shown; (LUMI-360) nor ``/api/events``' deploy and change rows
+    or ``/api/settings/{instance}``'s ``outside`` marks (keys and times only).
 """
 
 from __future__ import annotations
@@ -95,6 +96,7 @@ CALLS = [
     ("POST", "/api/alerts/rules/any-check-red/off", None), ("POST", "/api/alerts/rules/any-check-red/on", None),
     # v5.4 (LUMI-357) — the audit: its filters, its chain, its export (last, so the writes above are in it)
     ("GET", "/api/audit?source=panel&result=done&q=secret", None), ("GET", "/api/audit?instance=dev&limit=5", None),
+    ("GET", "/api/audit?source=panel,outside&result=refused,failed", None), ("GET", "/api/events?hours=24", None),
     ("POST", "/api/audit/verify", None), ("GET", "/api/audit.csv", None), ("GET", "/api/audit.jsonl?instance=dev", None),
 ]
 
@@ -397,6 +399,41 @@ def test_9e_v5_4_no_secret_value_in_a_watchers_entry_or_its_cursor_file(tmp_path
     texts = [(cfg.home / name).read_text(encoding="utf-8") for name in ("audit.jsonl", "audit-watch.json")]
     texts += [client.get(p, headers=AUTH).text for p in ("/api/audit", "/api/audit.csv", "/api/audit.jsonl")]
     for text in texts:
+        assert [s for s in never if s in text] == [], text[:300]
+
+
+def test_9f_v5_4_no_secret_in_the_overview_s_deploys_and_changes_or_the_settings_outside_marks(tmp_path):
+    """LUMI-360: a secret rotated outside the panel, a setting changed outside it, a deploy whose ref carries a secret —
+    ``/api/events`` tells the deploy and the changes, ``/api/settings/dev`` marks the keys, and no secret value (old or
+    new) is in either answer."""
+    from tests._admin_world import SECRETS
+
+    app, cfg, _runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    watchers = app.state.watchers
+    watchers.run()  # seeds
+    dev = cfg.instance("dev")
+    rotated = "sk-ROTATED-OUTSIDE-SECRET-0078"
+    path = dev.root / "secrets.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace(SECRETS["dev"]["providers.anthropic_api_key"], rotated),
+                    encoding="utf-8")
+    with (dev.root / "settings.yaml").open("a", encoding="utf-8") as fh:
+        fh.write("think_show: debug\n")
+    token = SECRETS["dev"]["server.token"]
+    with (cfg.agent_lock.parent / "deploy.log").open("a", encoding="utf-8") as fh:  # the world's clock is 15:00
+        fh.write(f"2026-11-10 14:58:00 dev: deploying {token} as sha-x (was y, containers)\n"
+                 f"2026-11-10 14:59:00 dev: `docker compose pull --quiet {token}` failed: {token}\n")
+    watchers.run()
+    events = client.get("/api/events?hours=24", headers=AUTH)
+    view = client.get("/api/settings/dev", headers=AUTH)
+    assert events.status_code == 200 and view.status_code == 200
+    rows = events.json()["events"]
+    assert {(r["kind"], r["source"]) for r in rows} >= {("deploy", "agent"), ("change", "outside")}
+    assert next(r for r in rows if r["kind"] == "deploy")["result"] == "failed"
+    outside = view.json()["outside"]
+    assert set(outside) == {"providers.anthropic_api_key", "think_show"}
+    never = [*all_secret_values(), rotated]
+    for text in (events.text, view.text):
         assert [s for s in never if s in text] == [], text[:300]
 
 

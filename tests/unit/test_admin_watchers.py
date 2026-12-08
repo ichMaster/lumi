@@ -344,3 +344,26 @@ def test_docker_an_unreachable_daemon_skips_the_minute_and_keeps_the_cursor(tmp_
     clock.when = NOW + timedelta(seconds=300)
     watchers.run()  # never raises
     assert watchers.state()["docker"]["since"] == since and rows(audit) == []
+
+
+# --- v5.4 LUMI-360: the Settings view's "changed outside" marks --------------------------------------------------------
+
+
+def test_v5_4_outside_marks_name_each_key_changed_outside_since_the_panel_last_wrote_it():
+    def e(ts: str, source: str, action: str, changes: dict, result: str = "done") -> dict:
+        return {"ts": f"2026-11-19T{ts}:00+02:00", "source": source, "action": action, "changes": changes,
+                "result": result}
+
+    newest_first = [
+        e("22:30", "panel", "settings", {"a": [1, 2]}),  # the panel wrote a after its outside change: no mark
+        e("22:20", "panel", "settings", {"b": [1, 2]}, "refused: busy"),  # a refused write changes nothing
+        e("22:14", "outside", "settings changed", {"a": ["1", "3"], "b": ["x", "y"], "TOKEN": "(secret)"}),
+        e("22:10", "outside", "settings changed", {"b": ["w", "x"], "c": [1, 2]}),  # b's newer change is the mark
+        e("22:05", "outside", "settings changed", {"d": [1, 2]}, "failed: unreadable"),  # unreadable: no keys known
+        e("21:00", "panel", "settings", {"c": [0, 1]}),  # before c's outside change: the mark stays
+        e("20:00", "window", "rename", {"size": 3}),
+    ]
+    marks = wt.outside_marks(newest_first)
+    assert marks == {"b": "2026-11-19T22:14:00+02:00", "TOKEN": "2026-11-19T22:14:00+02:00",
+                     "c": "2026-11-19T22:10:00+02:00"}
+    assert wt.outside_marks([]) == {}

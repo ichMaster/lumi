@@ -36,7 +36,7 @@ import json
 import os
 import re
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -66,6 +66,13 @@ def result_word(result: Any) -> str:
     """``done`` / ``refused`` / ``failed`` — the result's first word (``done; restart {...}`` is ``done``)."""
     m = re.match(r"[a-z]+", str(result or ""))
     return m.group(0) if m else ""
+
+
+def _one_of(value: str | Iterable[str] | None) -> set[str] | None:
+    """A filter's value → the set it accepts; none given → ``None`` (no filter)."""
+    if not value:
+        return None
+    return {value} if isinstance(value, str) else set(value)
 
 
 def _when(ts: Any) -> datetime | None:
@@ -193,15 +200,16 @@ class Audit:
             for i in range(len(lines) - 1, -1, -1):
                 yield n, i + 1, lines[i]
 
-    def entries(self, *, source: str | None = None, instance: str | None = None, agent: str | None = None,
-                action: str | None = None, result: str | None = None, start: datetime | None = None,
-                end: datetime | None = None, q: str | None = None, before: str | None = None,
-                limit: int = READ_MAX) -> tuple[list[dict[str, Any]], bool]:
-        """The entries newest first that pass every filter given — the source (a v2.11 line is ``panel``), the
-        instance, the agent, the action, the result's first word, a time range, a text (case-insensitive, in the line
-        as written — already redacted) — after the entry whose hash is ``before`` (paging); each with its ``hash``,
-        ``generation`` and ``line``. Also whether more were left."""
+    def entries(self, *, source: str | Iterable[str] | None = None, instance: str | None = None,
+                agent: str | None = None, action: str | None = None, result: str | Iterable[str] | None = None,
+                start: datetime | None = None, end: datetime | None = None, q: str | None = None,
+                before: str | None = None, limit: int = READ_MAX) -> tuple[list[dict[str, Any]], bool]:
+        """The entries newest first that pass every filter given — the source (a v2.11 line is ``panel``; one, or
+        several — v5.4 LUMI-360), the instance, the agent, the action, the result's first word (one or several), a
+        time range, a text (case-insensitive, in the line as written — already redacted) — after the entry whose hash
+        is ``before`` (paging); each with its ``hash``, ``generation`` and ``line``. Also whether more were left."""
         needle = q.casefold() if q else None
+        sources, results = _one_of(source), _one_of(result)
         out: list[dict[str, Any]] = []
         passed = before is None
         for gen, num, line in self._newest_first():
@@ -218,7 +226,7 @@ class Audit:
             if not isinstance(entry, dict):
                 continue
             entry.setdefault("source", "panel")
-            if source and entry.get("source") != source:
+            if sources is not None and entry.get("source") not in sources:
                 continue
             if instance and entry.get("instance") != instance:
                 continue
@@ -226,7 +234,7 @@ class Audit:
                 continue
             if action and entry.get("action") != action:
                 continue
-            if result and result_word(entry.get("result")) != result:
+            if results is not None and result_word(entry.get("result")) not in results:
                 continue
             if start is not None or end is not None:
                 when = _when(entry.get("ts"))
