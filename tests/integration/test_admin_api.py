@@ -39,7 +39,7 @@ def test_v5_1_the_overview_answers_what_the_shells_cards_draw(world):
     client, runner, servers, health = world
     before = client.get("/api/overview", headers=AUTH).json()
     assert all(i["checks"] == [] for i in before["instances"])  # no health run yet → no checks, not an error
-    assert before["alerts"]["on"] is False and before["alerts"]["failing"] == []
+    assert before["alerts"]["on"] is False and "failing" not in before["alerts"]  # v5.3: /api/alerts has the firing
     health.run_once()
     servers.down.add("dev")
     runner.act("dev", "server", "stop")
@@ -52,7 +52,7 @@ def test_v5_1_the_overview_answers_what_the_shells_cards_draw(world):
     assert all(set(c) == {"name", "status", "detail"} for c in by["dev"]["checks"])  # the history stays in /api/health
     assert {c["name"]: c["status"] for c in by["dev"]["checks"]}["server"] == "red"
     assert by["dev"]["up"] is False and by["dev"]["services"]["server"] == "stopped"
-    assert set(data["alerts"]) == {"on", "why", "instances", "failing"}  # no last_sent, no token
+    assert set(data["alerts"]) == {"on", "why", "instances"}  # no last_sent, no token; v5.3: no failing list
 
 
 def test_health_turns_red_when_a_server_stops_and_green_after(world):

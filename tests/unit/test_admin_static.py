@@ -165,7 +165,7 @@ def test_v5_1_every_string_key_the_page_uses_exists():
     js, strings = _js(), _strings()
     keys = set(re.findall(r'\bt\("([\w.]+)"', js))
     keys |= set(re.findall(r'"((?:nav|strip|common|overview|signin|switcher|state|settings|secrets|configHistory|'
-                           r'promote|actions|sections|health|incidents|containers|logs|auditLog)\.(?!yaml")[\w.]+)"',
+                           r'promote|actions|sections|health|incidents|containers|logs|alerts|auditLog)\.(?!yaml")[\w.]+)"',
                            js))
     assert len(keys) > 60
     missing = sorted(k for k in keys if not _has(strings, k))
@@ -625,7 +625,7 @@ def _incident_answers(tmp_path):
 
 INCIDENT_HELPERS = ("t", "el", "plural", "localStamp", "shortTime", "placeSpan", "timelineWindow", "exitText",
                     "containerEventText", "eventMarks", "incidentMeta", "incidentRow", "incidentPanel", "openIncidents",
-                    "feedRow", "last24h", "instanceCard", "lastAnswerText")
+                    "feedRow", "last24h", "ruleWatches", "instanceCard", "lastAnswerText")
 
 
 def _incident_script(answers, body):
@@ -885,7 +885,7 @@ def _func(name: str) -> str:
 def _logs_section() -> str:
     """The Logs view's whole section of app.js (its consts, its state and its functions), as the page has it."""
     js = _js()
-    return js[js.index("// --- the Logs view"):js.index("// --- v2.11 configure")]
+    return js[js.index("// --- the Logs view"):js.index("// --- the Alerts view")]
 
 
 def _logs_answers(tmp_path):
@@ -1166,3 +1166,375 @@ def test_v5_3_the_logs_view_spans_both_instances_and_the_old_controls_are_gone()
         assert _has(strings, f"logs.ranges.{r}")
     assert _has(strings, "logs.from") and _has(strings, "logs.to")
     assert "innerHTML" not in js
+
+
+# --- v5.3 LUMI-356: the Alerts view, and the firing alerts on the Overview and the strip ----------------------------
+
+ALERT_RULES = """rules:
+  - {id: any-check-red, kind: check, scope: [prod, dev], severity: critical}
+  - {id: restart, kind: container, scope: [prod, dev], event: restart_or_oom, severity: warning, repeat_min: 30,
+     quiet: "01:00-08:00"}
+  - {id: tools, kind: log, scope: [prod], logger: lumi.tools, count: 3, window_min: 10}
+  - {id: cost, kind: usage, scope: [lili], measure: cost_today, over: 5, severity: info}
+  - {id: brief, kind: schedule, scope: [lili, prod], row: morning-brief, hours: 26, between: "08:00-23:30"}
+  - {id: disk, kind: check, scope: [box], check: disk, 'on': false, severity: critical}
+"""
+TOOLS = {"id": "tools", "kind": "log", "scope": ["prod"], "logger": "lumi.tools", "count": 3, "window_min": 10}
+
+
+def _alerts_answers(tmp_path):
+    """The real answers of the alerts world: dev's server dies (OOM) — two rules fire on dev, one message —, the
+    restart acknowledged, the check rule snoozed; the view, the history, a back-test, a refused rule, a preview."""
+    from datetime import timedelta
+
+    from tests._admin_world import AUTH, alerts_world
+
+    client, _alerts, sender, (_cfg, runner, servers, _health), t, run = alerts_world(tmp_path, ALERT_RULES)
+    run()
+    died = (t[0] - timedelta(seconds=4)).isoformat(timespec="seconds")
+    servers.down.add("dev")
+    runner.samples[("dev", "server")] = {"state": "exited", "finished_at": died, "exit_code": 137, "oom_killed": True}
+    run()
+    assert len(sender.sent) == 1
+    view = client.get("/api/alerts", headers=AUTH).json()
+    restart = next(f for f in view["firing"] if f["rule"] == "restart")
+    assert client.post(f"/api/alerts/firing/{restart['id']}/ack", headers=AUTH).status_code == 200
+    assert client.post("/api/alerts/rules/any-check-red/snooze", headers=AUTH, json={"until": "1h"}).status_code == 200
+    post = lambda path, body: client.post(path, headers=AUTH, json=body)  # noqa: E731
+    refused = post("/api/alerts/backtest", {"rule": TOOLS | {"count": 0}})
+    assert refused.status_code == 422
+    preview = post("/api/alerts/rules/preview", {"rule": TOOLS | {"count": 5}}).json()
+    return {"view": client.get("/api/alerts", headers=AUTH).json(),
+            "history": client.get("/api/alerts/history?days=30", headers=AUTH).json(),
+            "backtest": post("/api/alerts/backtest", {"rule": TOOLS}).json(), "refused": refused.json()["detail"],
+            "preview": preview}
+
+
+def _alerts_section() -> str:
+    js = _js()
+    return js[js.index("// --- the Alerts view"):js.index("// --- v2.11 configure")]
+
+
+ALERT_DOM = """
+N.prototype.remove = function () { const p = this.parent; if (p) p.children.splice(p.children.indexOf(this), 1); };
+"""
+
+
+def _alerts_script(answers, body, *, confirm="undefined", apply_error=None):
+    """The Alerts view in node over the real answers: api answers by path and records every call (its method and
+    body), the confirmation resolves ``confirm``, an apply can be refused."""
+    import json
+
+    strings = json.dumps(_strings())
+    return (FAKE_DOM + LOG_DOM + ALERT_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+            + f"\nconst STRINGS = {strings};\n"
+            + "const clock = (d) => d.toTimeString().slice(0, 8);\nconst pad2 = (n) => String(n).padStart(2, '0');\n"
+            + "const dur = (s) => s == null ? '—' : s < 90 ? `${s} s` : s < 5400 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;\n"
+            + "const state = { view: 'alerts', agents: [{ id: 'lili', name: 'Lili', instances: ['prod', 'dev'] }],"
+              " agent: 'lili', instances: ['prod', 'dev'], data: {} };\n"
+            + "const SECTION = new N('section'), ROOT = new N('div');\n"
+            + "const $ = (sel) => (sel === '#alerts' ? SECTION : sel === '#dialog-root' ? ROOT : null);\n"
+            + "const location = { hash: '' };\nconst hashes = [], calls = [], toasts = [], dialogs = [];\n"
+            + "const history = { replaceState: (a, b, h) => { hashes.push(h); location.hash = h; } };\n"
+            + "const showToast = (m, tone) => toasts.push([m, tone || 'ok']); const renderStrip = () => {};\n"
+            + "const renderRail = () => {}; const go = () => {};\n"
+            + f"const confirmDialog = async (o) => {{ dialogs.push(o); return {confirm}; }};\n"
+            + f"const A = {json.dumps(answers)};\nconst APPLY_ERROR = {json.dumps(apply_error)};\n"
+            + """
+const api = async (path, opts = {}) => {
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  calls.push({ path, method: opts.method || "GET", body });
+  if (path === "/api/alerts") return A.view;
+  if (path.startsWith("/api/alerts/history")) return A.history;
+  if (path === "/api/alerts/backtest") { if (body.rule.count === 0) throw new Error(A.refused); return A.backtest; }
+  if (path === "/api/alerts/rules/preview") return A.preview;
+  if (path === "/api/alerts/rules/apply") { if (APPLY_ERROR) throw new Error(APPLY_ERROR);
+                                            return { ...A.view, applied: { id: A.preview.id, words: A.preview.words } }; }
+  if (path.endsWith("/snooze")) return { snoozed_until: "2026-11-10T16:01:00+02:00" };
+  return {};
+};
+""" + _view_helpers("t", "el", "plural", "localStamp", "shortTime", "toggleSwitch", "checkLabel", "hashFor")
+            + _alerts_section()
+            + "\nconst inSection = () => SECTION.all(), inDrawer = () => ROOT.all();\n"
+            + "const byClass = (nodes, c) => nodes.filter((n) => (n.className || n.attrs.class || '').split(' ').includes(c));\n"
+            + "const texts = (nodes, c) => byClass(nodes, c).map((n) => n.textContent.replace(/\\s+/g, ' ').trim());\n"
+            + "const labels = () => inDrawer().filter((n) => n.tag === 'label' && n.parent && n.parent.className === 'field')"
+              ".map((n) => n.textContent.replace(/\\s+/g, ' ').trim());\n"
+            + "const button = (nodes, text) => nodes.find((n) => n.tag === 'button' && n.textContent.includes(text));\n"
+            + body)
+
+
+def test_v5_3_the_alerts_view_renders_the_firing_the_rules_and_the_history_without_html(tmp_path):
+    got = _node_eval(_alerts_script(_alerts_answers(tmp_path), """
+(async () => {
+  await renderAlerts();
+  const nodes = inSection();
+  const cards = byClass(nodes, "al-firing");
+  const rows = byClass(nodes, "al-rule").filter((r) => !r.className.includes("head"));
+  console.log(JSON.stringify({
+    heads: texts(nodes, "al-head"), cards: cards.map((c) => c.className),
+    titles: texts(nodes, "title"), metas: texts(nodes, "meta"),
+    acks: cards.map((c) => { const b = c.all().find((n) => n.tag === "button"); return [b.textContent.trim(), "disabled" in b.attrs]; }),
+    rows: rows.map((r) => r.textContent.replace(/\\s+/g, " ").trim()), off: rows.map((r) => r.className.includes("off")),
+    chips: rows.map((r) => byClass(r.all(), "inst-tag").map((c) => [c.textContent, c.className])),
+    sevs: rows.map((r) => byClass(r.all(), "dot").map((d) => d.className)[0]),
+    kinds: rows.map((r) => r.all().find((n) => n.tag === "svg").children.length),
+    hist: texts(nodes, "al-hist"), res: byClass(nodes, "res").map((n) => n.className),
+    more: texts(nodes, "al-more"), html: [...nodes, ...inDrawer()].some((n) => "innerHTML" in n.attrs) }));
+})();
+"""))
+    firing, rules, history = got["heads"]
+    assert firing.startswith("Firing 2 firing · 1 acknowledged")
+    assert rules.startswith("Rules 5 on · 1 off") and rules.endswith("New rule")
+    assert history.startswith("History sent and held, and why · 30 days")
+    assert got["cards"] == ["al-firing bad", "al-firing warn"]  # critical red, warning amber
+    assert got["titles"][0].startswith("server (") and "OOM killed" in got["titles"][1]
+    check, restart = got["metas"]
+    assert check.startswith("critical · firing since ") and " · sent " in check and " to Telegram" in check
+    assert "snoozed until " in check and check.endswith("rule “any check red”")
+    assert restart.startswith("warning · ") and restart.endswith("rule “a restart or an OOM kill”")
+    assert got["acks"][0] == ["Acknowledge", False] and got["acks"][1][0].startswith("Acknowledged ")
+    assert got["acks"][1][1] is True  # acknowledged: the button stays, disabled
+    rows = got["rows"]
+    assert rows[0].startswith("check any check red") and "critical" in rows[0] and "dev ·" in rows[0]
+    assert "snoozed until" in rows[0]
+    assert rows[1].startswith("container a restart or an OOM kill") and "01:00–08:00" in rows[1]
+    assert rows[2].startswith("log ERROR from lumi.tools, 3 times in 10 minutes") and rows[2].endswith("never")
+    assert rows[3].startswith("usage today’s cost over $5.00") and rows[4].startswith("schedule no firing of morning-brief")
+    assert got["off"] == [False, False, False, False, False, True]
+    assert got["chips"][0] == [["prod", "inst-tag prod"], ["dev", "inst-tag"]]
+    assert got["chips"][3] == [["Lili", "inst-tag agent"]] and got["chips"][4] == [["Lili", "inst-tag agent"], ["prod", "inst-tag prod"]]
+    assert got["chips"][5] == [["box", "inst-tag box"]]
+    assert got["sevs"] == ["dot bad", "dot warn", "dot warn", "dot info", "dot warn", "dot bad"]
+    assert all(n == 1 for n in got["kinds"])  # every kind's icon is inlined (a path drawn)
+    assert any("dev a restart or an OOM kill sent — Telegram" in h for h in got["hist"])  # no reason: sent
+    assert all("res sent" == r for r in got["res"])
+    assert got["more"] == ["Show 90 days"] and got["html"] is False
+
+
+def test_v5_3_the_firing_cards_actions_call_their_routes(tmp_path):
+    got = _node_eval(_alerts_script(_alerts_answers(tmp_path), """
+(async () => {
+  await renderAlerts();
+  const first = byClass(inSection(), "al-firing")[0];
+  await button(first.all(), "Acknowledge").on.click();
+  button(byClass(inSection(), "al-firing")[0].all(), "Snooze").on.click();
+  const menu = texts(inSection(), "al-snooze-row");
+  await button(byClass(inSection(), "al-snooze")[0].all(), "1 hour").on.click();
+  await button(byClass(inSection(), "al-firing")[1].all(), "Mute rule").on.click();
+  const sw = inSection().find((n) => n.attrs.role === "switch" && n.attrs["aria-checked"] === "false");
+  await sw.on.click();
+  console.log(JSON.stringify({ menu, posts: calls.filter((c) => c.method === "POST").map((c) => [c.path, c.body]),
+    toasts, snoozeOpen: byClass(inSection(), "al-snooze").length }));
+})();
+"""))
+    assert got["menu"][0].startswith("1 hour until ") and got["menu"][1] == "Until the morning 08:00"
+    posts = [p for p, _ in got["posts"]]
+    assert posts[0].startswith("/api/alerts/firing/") and posts[0].endswith("/ack")
+    assert got["posts"][1] == ["/api/alerts/rules/any-check-red/snooze", {"until": "1h"}]
+    assert posts[2] == "/api/alerts/rules/restart/mute" and posts[3] == "/api/alerts/rules/disk/on"
+    assert got["toasts"][1][0].startswith("Snoozed — its messages are held until ")  # the answer's time, local
+    assert got["toasts"][3] == ["Rule on — disk red", "ok"] and len(got["toasts"]) == 4
+    assert got["snoozeOpen"] == 0
+
+
+def test_v5_3_the_rule_drawer_draws_each_kinds_fields_and_back_tests_the_rule(tmp_path):
+    got = _node_eval(_alerts_script(_alerts_answers(tmp_path), """
+(async () => {
+  await renderAlerts();
+  openRule(null);
+  await new Promise((r) => setTimeout(r, 0));
+  const out = { title: texts(inDrawer(), "ed-head")[0], id: alv.ed.rule.id, bt: texts(inDrawer(), "ed-backtest")[0], kinds: {} };
+  for (const k of ALERT_KINDS) {
+    inDrawer().find((n) => n.tag === "input" && n.attrs.name === "rule-kind" && n.attrs.value === k).on.change();
+    out.kinds[k] = { labels: labels(), rule: JSON.parse(JSON.stringify(alv.ed.rule)),
+                     chips: byClass(inDrawer(), "ed-chip").map((c) => [c.textContent.trim(), c.attrs["aria-pressed"]]) };
+  }
+  // usage: a click on prod leaves dev alone → the rule narrows to dev
+  button(inDrawer(), "prod").on.click();
+  out.narrowed = alv.ed.rule.scope;
+  // an invalid count: the line says why, naming the field
+  inDrawer().find((n) => n.tag === "input" && n.attrs.name === "rule-kind" && n.attrs.value === "log").on.change();
+  inDrawer().find((n) => n.tag === "input" && n.attrs.name === "count").on.input({ target: { value: "0" } });
+  await runBacktest();
+  out.refused = texts(inDrawer(), "ed-backtest")[0];
+  out.backtests = calls.filter((c) => c.path === "/api/alerts/backtest").length;
+  closeRule();
+  out.closed = ROOT.children.length;
+  console.log(JSON.stringify(out));
+})();
+"""))
+    assert got["title"].startswith("New rule") and got["id"] == "log-1"
+    assert got["bt"].startswith("In the last 7 days this would ")
+    k = got["kinds"]
+    assert k["check"]["labels"][:6] == ["Id", "Kind", "Check", "Turns", "For at least (min)", "Instances"]
+    assert k["log"]["labels"][2:7] == ["Logger", "Level at least", "Text or regex · optional", "Times", "Within (min)"]
+    assert k["usage"]["labels"][2:5] == ["Measure", "Over", "Agent"]
+    assert k["container"]["labels"][2:5] == ["Event", "Held for (min)", "Containers · none chosen: all of them"]
+    assert k["schedule"]["labels"][2:6] == ["Row", "No firing in (h)", "Between", "and"]
+    for kind in k.values():
+        assert kind["labels"][-6:] == ["Instances", "Severity", "Quiet from", "Quiet until", "Remind every (min) · 0 = once",
+                                       "At most one message in (min)"]
+    assert k["check"]["chips"] == [["prod", "false"], ["dev", "true"], ["box", "false"]]  # a new rule starts on dev
+    assert k["usage"]["chips"] == [["prod", "true"], ["dev", "true"]] and k["usage"]["rule"]["scope"] == ["lili"]
+    assert k["usage"]["rule"]["id"] == "usage-1" and k["usage"]["rule"]["over"] is None  # a fresh id per kind
+    # from the usage rule (its agent's instances, summed) the container rule takes both instances
+    assert k["container"]["rule"] | {"id": "x"} == {
+        "id": "x", "kind": "container", "on": True, "scope": ["prod", "dev"], "severity": "warning", "quiet": None,
+        "rate_limit_min": 10, "repeat_min": 0, "muted": False, "event": "restart_or_oom", "services": [], "window_min": 10}
+    assert got["narrowed"] == ["lili", "dev"]
+    assert got["refused"].startswith("Not checked — ") and "count" in got["refused"]
+    assert got["backtests"] >= 2 and got["closed"] == 0
+
+
+def test_v5_3_saving_a_rule_previews_the_diff_then_applies_with_its_hash(tmp_path):
+    answers = _alerts_answers(tmp_path)
+    flow = """
+(async () => {
+  await renderAlerts();
+  openRule(A.view.rules.find((r) => r.id === "tools"));
+  inDrawer().find((n) => n.tag === "input" && n.attrs.name === "count").on.input({ target: { value: "5" } });
+  const hash = location.hash;
+  await saveRule(false);
+  const d = dialogs[0];
+  console.log(JSON.stringify({ hash, calls: calls.filter((c) => c.path.startsWith("/api/alerts/rules")).map((c) => [c.path, c.body]),
+    title: d.title, instance: d.instance, typed: "typed" in d, body: d.body.textContent.replace(/\\s+/g, " "),
+    adds: byClass(d.body.all(), "add").map((n) => n.textContent), dels: byClass(d.body.all(), "del").map((n) => n.textContent),
+    toasts, open: !!alv.ed, drawer: ROOT.children.length, error: alv.ed ? alv.ed.error : null,
+    edError: texts(inDrawer(), "ed-error"), after: location.hash }));
+})();
+"""
+    ok = _node_eval(_alerts_script(answers, flow))
+    assert ok["hash"] == "#/server/alerts?rule=tools"  # the opened rule rides the hash
+    (preview, sent), (apply, applied) = ok["calls"]
+    assert preview == "/api/alerts/rules/preview" and sent["rule"]["count"] == 5 and "words" not in sent["rule"]
+    assert apply == "/api/alerts/rules/apply" and applied == {"rule": sent["rule"], "hash": answers["preview"]["hash"]}
+    assert ok["title"] == "Save the rule tools?" and ok["instance"] == "box" and ok["typed"] is False
+    assert "ERROR from lumi.tools, 5 times in 10 minutes" in ok["body"]
+    assert any("count: 5" in a for a in ok["adds"]) and any("count: 3" in d for d in ok["dels"])
+    assert ok["toasts"] == [["Rule tools saved — it applies from the next check", "ok"]]
+    assert ok["open"] is False and ok["drawer"] == 0 and ok["after"] == "#/server/alerts"
+
+    stale = _node_eval(_alerts_script(answers, flow, apply_error="alerts.yaml changed since the preview — preview again"))
+    assert stale["open"] is True and stale["drawer"] == 1 and stale["edError"] == ["alerts.yaml changed since the preview — preview again"]
+    assert stale["toasts"] == []
+
+    cancelled = _node_eval(_alerts_script(answers, flow, confirm="null"))
+    assert [c[0] for c in cancelled["calls"]] == ["/api/alerts/rules/preview"]  # nothing applied
+    assert cancelled["edError"] == ["Cancelled — alerts.yaml not changed."]
+
+
+def test_v5_3_the_back_test_line_says_how_often_and_where_it_is_approximate():
+    import json
+
+    script = ("const clock = (d) => d.toTimeString().slice(0, 8);\nconst pad2 = (n) => String(n).padStart(2, '0');\n"
+              f"const STRINGS = {json.dumps(_strings())};\n"
+              "const state = { agents: [{ id: 'lili', name: 'Lili', instances: ['prod', 'dev'] }] };\n"
+              + "".join(_func(n) for n in ("t", "plural", "shortTime", "agentLabel", "backtestText")) + """
+const f = (since, scope) => ({ since, until: null, scope });
+console.log(JSON.stringify([
+  backtestText({ days: 7, fired: 0, firings: [], notes: [] }),
+  backtestText({ days: 7, fired: 1, firings: [f("2026-11-03T08:31:00+02:00", "prod")], notes: [] }),
+  backtestText({ days: 7, fired: 5, approximate: true, notes: ["the model's hourly failures aren't replayed"],
+                 firings: [f("2026-11-03T08:31:00+02:00", "dev"), f("2026-11-04T08:31:00+02:00", "lili"),
+                           f("2026-11-05T08:31:00+02:00", "dev")] }),
+  backtestText({ error: "rule (x): count = 0 — a whole number 1–10000" }), backtestText(null)]));
+""")
+    none, once, many, bad, loading = _node_eval(script)
+    assert none == "In the last 7 days this would not have fired."
+    assert once.startswith("In the last 7 days this would have fired once: ") and once.endswith(" on prod")
+    assert many.startswith("In the last 7 days this would have fired 5 times: ") and " on Lili" in many
+    assert "and 2 more" in many and "approximate — part of it from the hourly rows" in many
+    assert many.endswith("the model's hourly failures aren't replayed")
+    assert bad == "Not checked — rule (x): count = 0 — a whole number 1–10000"
+    assert loading == "Replaying the last 7 days…"
+
+
+def test_v5_3_the_strip_the_rail_and_the_overview_read_the_firing_alerts(tmp_path):
+    import json
+
+    view = _alerts_answers(tmp_path)["view"]
+    got = _node_eval("const TONE = { green: 'ok', amber: 'warn', red: 'bad', off: 'off' };\n" + _whole("runStart")
+                     + _whole("openIncidents") + _whole("attentionItems") + _whole("railBadges")
+                     + f"\nconst alerts = {json.dumps(view)};\n" + """
+const dev = alerts.firing.find((f) => f.rule === "any-check-red");
+const incidents = { incidents: [{ id: dev.incident, instance: "dev", ongoing: true, start: "t0", checks: ["server"] }] };
+console.log(JSON.stringify({ alone: attentionItems({ instances: {} }, { instances: [] }, null, alerts),
+  folded: attentionItems({ instances: {} }, { instances: [] }, incidents, alerts),
+  badges: railBadges({ instances: {} }, { instances: [] }, null, alerts),
+  warnOnly: railBadges({}, {}, null, { firing: [{ severity: "warning" }] }), none: railBadges({}, {}, null, { firing: [] }) }));
+""")
+    assert [(i["inst"], i["kind"], i["tone"], i["to"]) for i in got["alone"]] == [
+        ("dev", "alert", "bad", "alerts"), ("dev", "alert", "warn", "alerts")]  # critical first
+    assert [i["kind"] for i in got["folded"]] == ["incident"]  # the open incident names its alerts
+    assert got["badges"]["alerts"] == {"n": 2, "tone": "bad"}
+    assert got["warnOnly"] == {"alerts": {"n": 1, "tone": "warn"}} and got["none"] == {}
+
+    answers = _incident_answers(tmp_path / "inc")
+    card = _node_eval(_incident_script(answers, f"state.agents = [{{ id: 'lili', name: 'Lili', instances: ['prod', 'dev'] }}];\n"
+                                       f"const alerts = {json.dumps(view)};\n" + """
+const dev = overview.instances.find((i) => i.name === "dev"), prod = overview.instances.find((i) => i.name === "prod");
+const quiet = { incidents: [] };
+const c = instanceCard(dev, alerts, quiet), p = instanceCard(prod, alerts, quiet);
+const off = instanceCard(dev, { ...alerts, rules: alerts.rules.map((r) => ({ ...r, on: false })) }, quiet);
+const metric = (card) => card.all().filter((n) => n.className === "metric")[1];
+const banner = c.all().find((n) => (n.className || "").startsWith("banner"));
+console.log(JSON.stringify({ dev: metric(c).textContent, prod: metric(p).textContent, off: metric(off).textContent,
+  devTone: metric(c).all().find((n) => (n.className || "").startsWith("v ")).className,
+  banner: banner ? [banner.className, banner.textContent] : null }));
+"""))
+    assert card["dev"].startswith("Alerts 2") and "firing — the admin bot told you" in card["dev"]
+    assert card["prod"].startswith("Alerts 0") and "none firing" in card["prod"]
+    assert card["off"].startswith("Alerts —") and "alerts off" in card["off"]  # no rule that is on covers it
+    assert card["devTone"] == "v bad"
+    kind, text = card["banner"]  # no incident, no red check: the alert's own banner, red (critical), to Alerts
+    assert kind == "banner bad" and "rule “any check red”" in text and text.endswith("Open Alerts")
+
+
+def test_v5_3_the_alerts_view_is_in_the_rail_its_lists_are_the_servers_and_every_key_exists():
+    from admin import containers as ct
+    from admin import health as hl
+    from admin import logs as lg
+    from admin import rules as rl
+
+    js = _js()
+    nav = js[js.index("const NAV = {"):js.index("const BODY")]
+    assert ('{ id: "alerts", label: "nav.views.alerts", icon: "bell-simple-ringing", both: true, section: "alerts" }'
+            in nav) and nav.index('id: "logs"') < nav.index('id: "alerts"') < nav.index('name: "nav.groups.configuration"')
+    assert "alerts: renderAlerts" in js
+    assert '<section id="alerts" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
+    assert "alertQuery(def.id)" in _whole("go") and "ruleHashId(location.hash)" in _whole("applyHash")
+    assert "alv.open = ruleHashId(location.hash)" in _whole("enterApp")  # a rule's link opens it on the first load
+    assert 'if (def.id !== "alerts" && alv.ed) closeRule();' in _whole("renderView")
+    assert "if (alv.ed) closeRule();" in _whole("logout")
+    assert '"alerts"' in _whole("tick")  # refreshed with the Overview, Health and Incidents
+    got = _node_eval(_consts("ALERT_KINDS", "ALERT_KIND_ICON", "ALERT_SEVERITIES", "ALERT_CHECKS", "ALERT_LEVELS",
+                             "ALERT_TURNS", "ALERT_MEASURES", "ALERT_EVENTS", "ALERT_SERVICES", "ALERT_FIELDS",
+                             "ALERT_EVENT_FIELDS", "ALERT_WHAT") + _whole("parseHash") + _whole("ruleHashId") + """
+console.log(JSON.stringify({ kinds: ALERT_KINDS, icons: ALERT_KIND_ICON, sev: ALERT_SEVERITIES, checks: ALERT_CHECKS,
+  levels: ALERT_LEVELS, turns: ALERT_TURNS, measures: ALERT_MEASURES, events: ALERT_EVENTS, services: ALERT_SERVICES,
+  fields: ALERT_FIELDS, eventFields: ALERT_EVENT_FIELDS, what: ALERT_WHAT,
+  parsed: parseHash("#/server/alerts?rule=tools", { server: ["logs", "alerts"], agent: [] }, []),
+  ids: [ruleHashId("#/server/alerts?rule=tools"), ruleHashId("#/server/alerts"), ruleHashId("#/server/alerts?rule=a%2Db")] }));
+""")
+    assert got["kinds"] == list(rl.KINDS) and sorted(got["sev"]) == sorted(rl.SEVERITIES)
+    assert got["checks"] == list(hl.CHECKS) and got["levels"] == list(lg.LEVELS) and got["services"] == list(ct.SERVICES)
+    assert got["turns"] == list(rl.TURNS) and got["measures"] == list(rl.USAGE_MEASURES)
+    assert got["events"] == list(rl.CONTAINER_EVENTS)
+    assert {k: v for k, v in got["fields"].items() if k != "container"} == {
+        k: v for k, v in rl.FIELDS.items() if k != "container"}
+    for event, keep in rl.EVENT_FIELDS.items():  # each event keeps exactly the server's fields
+        assert sorted(("event", "services", *got["eventFields"][event])) == sorted(keep), event
+    assert got["parsed"] == {"view": "alerts"} and got["ids"] == ["tools", None, "a-b"]
+    icons = (STATIC / "icons.js").read_text(encoding="utf-8")
+    for name in [*got["icons"].values(), "bell-simple-slash", "moon", "pencil-simple", "trash", "clock-counter-clockwise"]:
+        assert f'"{name}": "M' in icons, name
+    strings = _strings()
+    dynamic = ([f"alerts.kinds.{k}" for k in rl.KINDS] + [f"alerts.severity.{s}" for s in rl.SEVERITIES]
+               + [f"alerts.measures.{m}" for m in rl.USAGE_MEASURES] + [f"alerts.events.{e}" for e in rl.CONTAINER_EVENTS]
+               + [f"alerts.cols.{c}" for c in ("on", "kind", "condition", "scope", "severity", "quiet", "lastFired")]
+               + [f"alerts.result.{r}" for r in ("sent", "held", "notSent")]
+               + [f"alerts.what.{w}" for w in got["what"].values()] + ["alerts.firingCountOne", "alerts.backtest.firedOne"])
+    missing = [k for k in dynamic if not _has(strings, k)]
+    assert not missing, missing
+    assert "innerHTML" not in js and "{time}" in strings["alerts"]["quietNote"]  # sent when the quiet hours end

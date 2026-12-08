@@ -225,7 +225,10 @@
     "loadSpark": "the load over the last 24 hours",
     "kernel": "Linux {kernel}",
     "cores": "{n} cores",
-    "coresOne": "{n} core"
+    "coresOne": "{n} core",
+    "firingHeld": "firing — not sent yet",
+    "alertBannerMeta": "alert firing since {time} · rule “{words}” · Alerts has the history",
+    "openAlerts": "Open Alerts"
   },
   "health": {
     "range": {
@@ -457,29 +460,160 @@
   },
   "alerts": {
     "firing": "Firing",
+    "firingCount": "{n} firing",
+    "firingCountOne": "{n} firing",
+    "ackedCount": "{n} acknowledged",
+    "noneFiring": "nothing firing",
     "rules": "Rules",
     "history": "History",
+    "historySub": "sent and held, and why · {days} days",
+    "historyNone": "No message sent or held in the last {days} days.",
+    "historyMore": "Show {days} days",
     "acknowledge": "Acknowledge",
+    "acknowledged": "Acknowledged {time}",
     "snooze": "Snooze",
     "snooze1h": "1 hour",
     "snoozeMorning": "Until the morning",
+    "snoozeUntil": "until {time}",
     "mute": "Mute rule",
+    "unmute": "Unmute rule",
     "newRule": "New rule",
-    "kinds": [
-      "check",
-      "log",
-      "usage",
-      "container",
-      "schedule"
-    ],
-    "severity": [
-      "info",
-      "warning",
-      "critical"
-    ],
-    "sent": "sent",
-    "held": "held",
-    "quietNote": "Held during quiet hours and sent at 08:00 as one message. Critical rules ignore quiet hours."
+    "edit": "Edit rule",
+    "onOff": "{on} on · {off} off",
+    "never": "never",
+    "lastFired": "{scope} · {time}",
+    "mutedTag": "muted",
+    "snoozedTag": "snoozed until {time}",
+    "off": "Alerts are off — nothing is evaluated or sent",
+    "problemFix": "Fix {file} by hand: the editor and the switches wait until the file reads again.",
+    "kinds": {
+      "check": "check",
+      "log": "log",
+      "usage": "usage",
+      "container": "container",
+      "schedule": "schedule"
+    },
+    "severity": {
+      "info": "info",
+      "warning": "warning",
+      "critical": "critical"
+    },
+    "meta": {
+      "since": "firing since {time} ({d})",
+      "sent": "sent {time} to Telegram",
+      "queued": "held for the quiet hours",
+      "notSent": "not sent",
+      "snoozed": "snoozed until {time}",
+      "muted": "rule muted",
+      "rule": "rule “{words}”"
+    },
+    "cols": {
+      "on": "On",
+      "kind": "Kind",
+      "condition": "Condition",
+      "scope": "Scope",
+      "severity": "Severity",
+      "quiet": "Quiet",
+      "lastFired": "Last fired"
+    },
+    "result": {
+      "sent": "sent",
+      "held": "held",
+      "notSent": "not sent"
+    },
+    "what": {
+      "recovered": "recovered",
+      "reminder": "reminder",
+      "batch": "quiet-hours batch"
+    },
+    "channel": "Telegram",
+    "editTitle": "Edit rule",
+    "newTitle": "New rule",
+    "optional": "optional",
+    "anyCheck": "any check",
+    "anyLogger": "any logger — e.g. lumi.tools",
+    "allContainers": "none chosen: all of them",
+    "agentAll": "{name} · its instances summed",
+    "agentOne": "{name} · {instance} only",
+    "fields": {
+      "id": "Id",
+      "kind": "Kind",
+      "check": "Check",
+      "turns": "Turns",
+      "forMin": "For at least (min)",
+      "failures": "Or failures in 1 h",
+      "logger": "Logger",
+      "level": "Level at least",
+      "text": "Text or regex",
+      "regex": "A regular expression",
+      "count": "Times",
+      "windowMin": "Within (min)",
+      "measure": "Measure",
+      "over": "Over",
+      "provider": "Provider",
+      "agent": "Agent",
+      "event": "Event",
+      "percent": "Over (%)",
+      "heldMin": "Held for (min)",
+      "containers": "Containers",
+      "row": "Row",
+      "hours": "No firing in (h)",
+      "between": "Between",
+      "and": "and",
+      "instances": "Instances",
+      "agentInstances": "Instances",
+      "severity": "Severity",
+      "quietFrom": "Quiet from",
+      "quietUntil": "Quiet until",
+      "repeat": "Remind every (min)",
+      "rate": "At most one message in (min)"
+    },
+    "measures": {
+      "cost_today": "today’s cost",
+      "forecast_month": "the month’s forecast",
+      "provider_cost_today": "one provider’s cost today",
+      "turns_hour": "turns in an hour"
+    },
+    "events": {
+      "restart_or_oom": "a restart, or OOM killed",
+      "oom": "OOM killed",
+      "exit_nonzero": "exit non-zero",
+      "restarts": "restarts in a window",
+      "memory": "memory over % of the limit",
+      "cpu": "CPU over %"
+    },
+    "quietNote": "Held during quiet hours and sent at {time} as one message. Critical rules ignore quiet hours.",
+    "quietNone": "No quiet hours: a message goes when the rule fires.",
+    "repeatNote": "0 = once",
+    "backtest": {
+      "loading": "Replaying the last 7 days…",
+      "invalid": "Not checked — {detail}",
+      "at": "{time} on {scope}",
+      "more": "and {n} more",
+      "fired": "In the last {days} days this would have fired {n} times: {list}",
+      "firedOne": "In the last {days} days this would have fired once: {list}",
+      "none": "In the last {days} days this would not have fired.",
+      "approximate": "approximate — part of it from the hourly rows"
+    },
+    "delete": "Delete",
+    "save": "Save rule",
+    "cancelled": "Cancelled — alerts.yaml not changed.",
+    "preview": {
+      "title": "Save the rule {id}?",
+      "deleteTitle": "Delete the rule {id}?",
+      "firstWrite": "alerts.yaml doesn’t exist yet: it is written with the default rule and this change.",
+      "unchanged": "Nothing changes in alerts.yaml."
+    },
+    "toast": {
+      "acked": "Acknowledged — no more reminders; it stays here until it clears",
+      "snoozed": "Snoozed — its messages are held until {time}",
+      "muted": "Muted — still evaluated and recorded, never sent",
+      "unmuted": "Unmuted — its messages go again",
+      "on": "Rule on — {words}",
+      "off": "Rule off — {words}",
+      "saved": "Rule {id} saved — it applies from the next check",
+      "deleted": "Rule {id} deleted"
+    }
   },
   "settings": {
     "needsRestart": "needs a restart",

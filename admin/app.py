@@ -131,14 +131,13 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
     def alerts_status() -> dict:
         return alerts.status() if alerts is not None else {"on": False, "why": cfg.alerts.off_reason or "alerts are off",
-                                                           "instances": list(cfg.alerts.instances), "failing": [],
-                                                           "last_sent": {}}
+                                                           "instances": list(cfg.alerts.instances), "last_sent": {}}
 
     @app.get("/api/overview", dependencies=guarded)
     def overview() -> dict:
         """v2.10 the instances side by side and the box; v5.1 adds what the shell's cards draw: each instance's latest
         checks (name, status, detail — no history), its server's port (for "can't reach" lines) and the alerts'
-        on / off and who is failing."""
+        on / off (v5.3: the firing alerts themselves are ``/api/alerts``'s)."""
         now = clock()
         out = []
         for inst in cfg.instances:
@@ -177,7 +176,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         running, total = samples.running()
         return {"now": now.isoformat(timespec="seconds"), "instances": out,
                 "box": rd.box([i.root for i in cfg.instances], proc=proc) | {"running": running, "total": total},
-                "alerts": {k: status.get(k) for k in ("on", "why", "instances", "failing")}}
+                "alerts": {k: status.get(k) for k in ("on", "why", "instances")}}
 
     @app.get("/api/health", dependencies=guarded)
     def health_view(range: str = "24h") -> dict:  # noqa: A002 — the query's own name

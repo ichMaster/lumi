@@ -29,7 +29,7 @@ def test_a_health_run_fires_the_rules_sends_one_message_and_lands_in_the_history
     assert message.endswith(f"\n{PANEL_URL}/#/server/incidents?id={incident}")
 
     view = client.get("/api/alerts", headers=AUTH).json()
-    assert view["on"] is True and view["failing"] == ["dev"] and view["problem"] is None
+    assert view["on"] is True and "failing" not in view and view["problem"] is None  # v5.3: the firing list instead
     assert [(f["rule"], f["incident"], f["sent"]) for f in view["firing"]] == [
         ("any-check-red", incident, True), ("restart", incident, True)]
     assert [(r["id"], r["words"], r["last_fired"]["scope"]) for r in view["rules"]] == [

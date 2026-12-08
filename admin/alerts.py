@@ -930,13 +930,11 @@ class Alerts:
                 "muted": bool(rule and rule.muted)}
 
     def status(self) -> dict:
-        """For the page's strip and the overview: on / off (and why), the instances watched, who's failing, the last
-        message times."""
+        """On / off (and why), the instances ``admin.yaml`` names, the last message times. (The v2.11 ``failing`` list
+        is gone since LUMI-356: the page reads the firing alerts of :meth:`view`.)"""
         with self._lock:
             return {"on": self.on, "why": None if self.on else (self.cfg.off_reason or "alerts are off"),
-                    "instances": list(self.cfg.instances),
-                    "failing": sorted({f.scope for f in self.firings.values()}),
-                    "last_sent": dict(self.last_sent)}
+                    "instances": list(self.cfg.instances), "last_sent": dict(self.last_sent)}
 
     def view(self) -> dict:
         """``GET /api/alerts``: the status, the rules with their words and last firing, the firing alerts with their

@@ -79,7 +79,8 @@ const NAV = {
       { id: "health", label: "nav.views.health", icon: "heartbeat", both: true, section: "health" },
       { id: "incidents", label: "nav.views.incidents", icon: "warning-diamond", both: true, section: "incidents" },
       { id: "containers", label: "nav.views.containers", icon: "cube", both: true, section: "services" },
-      { id: "logs", label: "nav.views.logs", icon: "scroll", both: true, section: "logs" }] },
+      { id: "logs", label: "nav.views.logs", icon: "scroll", both: true, section: "logs" },
+      { id: "alerts", label: "nav.views.alerts", icon: "bell-simple-ringing", both: true, section: "alerts" }] },
     { name: "nav.groups.configuration", items: [
       { id: "settings", label: "nav.views.settings", icon: "sliders-horizontal", section: "settings" },
       { id: "secrets", label: "nav.views.secrets", icon: "key", section: "secrets" },
@@ -142,7 +143,7 @@ function runStart(history, status) {  // when the check's current state began: t
   return since;
 }
 
-function attentionItems(health, overview, incidents) {
+function attentionItems(health, overview, incidents, alerts) {
   const out = [];
   const checked = (health && health.instances) || {};
   for (const inst of (overview && overview.instances) || []) {
@@ -165,6 +166,12 @@ function attentionItems(health, overview, incidents) {
                  since: runStart(c.history, c.status), to: "health" });
     }
   }
+  // v5.3: each firing alert — unless an open incident it belongs to is listed already (that chip stands for it)
+  for (const f of (alerts && alerts.firing) || []) {
+    if (f.incident && open.some((i) => i.id === f.incident)) continue;
+    out.push({ inst: f.scope, kind: "alert", tone: f.severity === "critical" ? "bad" : "warn", check: null,
+               detail: f.detail || f.words, since: f.since, to: "alerts" });
+  }
   return out.sort((a, b) => (a.tone === b.tone ? 0 : a.tone === "bad" ? -1 : 1));
 }
 
@@ -172,7 +179,7 @@ function openIncidents(incidents) {  // the ongoing incidents of a /api/incident
   return ((incidents && incidents.incidents) || []).filter((i) => i.ongoing);
 }
 
-function railBadges(health, overview, incidents) {  // v5.2: the counts from each instance's summary when it has one
+function railBadges(health, overview, incidents, alerts) {  // v5.2: the counts from each instance's summary when it has one
   const out = {};
   let red = 0, amber = 0;
   for (const [name, checks] of Object.entries((health && health.instances) || {})) {
@@ -186,6 +193,8 @@ function railBadges(health, overview, incidents) {  // v5.2: the counts from eac
   if (down) out.containers = { n: down, tone: "bad" };
   const open = openIncidents(incidents).length;
   if (open) out.incidents = { n: open, tone: "bad" };
+  const firing = (alerts && alerts.firing) || [];  // v5.3: the firing alerts, red when one of them is critical
+  if (firing.length) out.alerts = { n: firing.length, tone: firing.some((f) => f.severity === "critical") ? "bad" : "warn" };
   return out;
 }
 
@@ -343,10 +352,10 @@ function agentName() {
 }
 
 function renderStrip() {
-  const items = attentionItems(state.data.health, state.data.overview, state.data.incidents);
+  const items = attentionItems(state.data.health, state.data.overview, state.data.incidents, state.data.alerts);
   const worst = items.some((i) => i.tone === "bad") ? "bad" : items.length ? "warn" : null;
   const red = items.filter((i) => i.tone === "bad").length, amber = items.length - red;
-  const alerts = ((state.data.alerts && state.data.alerts.failing) || []).length;
+  const alerts = ((state.data.alerts && state.data.alerts.firing) || []).length;  // v5.3: the firing alerts
   const incidentsOpen = openIncidents(state.data.incidents).length;
   const strip = $("#strip");
   strip.className = `strip ${worst || ""}`.trim();
@@ -357,9 +366,10 @@ function renderStrip() {
       class: "strip-chip", type: "button", title: t("strip.open", { view: t(viewDef(i.to).label) }),
       onclick: () => { if (i.kind === "incident") state.incident = i.id; go(i.to); } },
       el("span", { class: `dot ${i.tone}` }),
-      el("span", { class: `inst-tag ${i.inst === "prod" ? "prod" : ""}` }, i.inst),
+      el("span", { class: `inst-tag ${i.inst === "prod" ? "prod" : i.inst === "box" ? "box" : ""}`.trim() }, i.inst),
       el("span", { class: "kind" }, t(KIND_KEYS[i.kind])),
       el("span", {}, i.kind === "panel" ? t("strip.unreachable", { instance: i.inst })
+        : i.kind === "alert" ? i.detail
         : i.kind === "incident" ? t("overview.bannerRed", { check: i.check, detail: i.detail })
           : `${i.check}${i.detail ? ` — ${i.detail}` : ""}`),
       i.since ? el("span", { class: "age" }, ageText(i.since)) : "",
@@ -377,7 +387,7 @@ function railItem(it, badges, top) {
 }
 
 function renderRail() {
-  const badges = railBadges(state.data.health, state.data.overview, state.data.incidents);
+  const badges = railBadges(state.data.health, state.data.overview, state.data.incidents, state.data.alerts);
   const name = agentName();
   const initial = (name || "?").slice(0, 1).toUpperCase();
   const picker = el("div", { class: "picker-wrap" },
@@ -446,7 +456,7 @@ function go(view, { push = true } = {}) {
   state.picker = false;
   savePrefs();
   const h = hashFor(def.id, areaOf(def.id), state.agent) + incidentQuery(def.id)
-    + (def.id === "logs" ? logQuery(logv) : "");
+    + (def.id === "logs" ? logQuery(logv) : "") + alertQuery(def.id);
   if (location.hash !== h) {
     try { push ? history.pushState(null, "", h) : history.replaceState(null, "", h); } catch (e) { location.hash = h; }
   }
@@ -470,7 +480,19 @@ function applyHash() {
     if (changed) Object.assign(logv, f);
     if (changed && state.view === "logs") renderView(true);
   }
+  if (target && target.view === "alerts") {  // v5.3: an opened rule (#/server/alerts?rule=<id>)
+    const id = ruleHashId(location.hash);
+    if (id !== alv.open) {
+      if (alv.ed) closeRule();
+      alv.open = id;
+      if (state.view === "alerts") renderView(false);
+    }
+  }
   if (target && target.view !== state.view) go(target.view, { push: false });
+}
+
+function ruleHashId(hash) {  // "#/server/alerts?rule=tools" → the opened rule's id, or null
+  return new URLSearchParams(String(hash || "").split("?")[1] || "").get("rule");
 }
 
 function hashId(hash) {  // "#/server/incidents?id=dev-20261119-215208" → the opened incident's id, or null
@@ -490,13 +512,14 @@ function setInstance(name) {
 }
 
 const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderContainers,
-                logs: renderLogs,
+                logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSections };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
   if (def.id !== "logs") stopFollow();  // v5.3: the live tail lives only while its view is shown
+  if (def.id !== "alerts" && alv.ed) closeRule();  // v5.3: so does the rule editor
   const section = $(`#${def.section}`);
   document.querySelectorAll(".view").forEach((s) => { s.hidden = s !== section; });
   const body = BODY[def.section] ? $(BODY[def.section]) : section;
@@ -539,7 +562,7 @@ async function tick() {
   if ($("#app").hidden) return;
   try { await refreshData(); } catch (e) { return; }
   renderFrame();
-  if (state.view === "overview" || state.view === "health" || state.view === "incidents") refresh();
+  if (["overview", "health", "incidents", "alerts"].includes(state.view)) refresh();
 }
 
 async function loadAgents() {  // the registry's agents once LUMI-342 serves them; until then the default one
@@ -589,6 +612,15 @@ function boxStrip(box, instances, series) {  // v5.2: the kernel, the cores, the
         t("overview.dockerSub", { stopped: Math.max(0, total - running - restarting), restarting }))));
 }
 
+function ruleWatches(r, name) {  // v5.3: a rule covers this instance (an agent's rule: its instances, or the one it names)
+  const s = r.scope || [];
+  if (r.kind === "usage" || r.kind === "schedule") {
+    const agent = (state.agents || []).find((a) => a.id === s[0]);
+    return s.length > 1 ? s[1] === name : !agent || (agent.instances || []).includes(name);
+  }
+  return s.includes(name);
+}
+
 function instanceCard(inst, alerts, incidents) {
   const checks = inst.checks || [];
   const green = checks.filter((c) => c.status === "green").length;
@@ -596,8 +628,11 @@ function instanceCard(inst, alerts, incidents) {
   const services = Object.values(inst.services || {});
   const running = services.filter((s) => s === "running").length;
   const restarts = Object.values(inst.restarts || {}).reduce((a, n) => a + (n || 0), 0);
-  const watched = alerts && alerts.on && (alerts.instances || []).includes(inst.name);
-  const firing = watched && (alerts.failing || []).includes(inst.name);
+  // v5.3: watched when a rule that is on covers it (the v2.11 instances when the answer has no rules); its firing alerts
+  const rules = alerts && alerts.rules;
+  const watched = !!(alerts && alerts.on) && (rules ? rules.some((r) => r.on && ruleWatches(r, inst.name))
+    : (alerts.instances || []).includes(inst.name));
+  const firing = watched ? ((alerts && alerts.firing) || []).filter((f) => f.scope === inst.name) : [];
   const reachable = inst.up || inst.version != null;
   const tone = !reachable ? "off" : inst.up ? "ok" : "bad";
   const stateWord = !reachable ? t("overview.cantReach") : inst.up ? t("overview.up") : t("overview.down");
@@ -628,6 +663,12 @@ function instanceCard(inst, alerts, incidents) {
       el("div", { class: "txt" }, el("span", {}, t("overview.bannerRed", { check: red[0].name, detail: red[0].detail })),
         el("span", { class: "m" }, t("overview.bannerRedMeta", { n: red.length }))),
       el("button", { class: "btn btn-secondary", type: "button", onclick: () => go("health") }, t("nav.views.health")));
+  } else if (firing.length) {  // v5.3: a firing alert, linking to Alerts
+    const f = firing[0];
+    banner = el("div", { class: `banner ${f.severity === "critical" ? "bad" : "warn"}` }, icon("bell-simple-ringing", 16),
+      el("div", { class: "txt" }, el("span", {}, f.detail || f.words),
+        el("span", { class: "m" }, t("overview.alertBannerMeta", { time: clock(new Date(f.since)).slice(0, 5), words: f.words }))),
+      el("button", { class: "btn btn-secondary", type: "button", onclick: () => go("alerts") }, t("overview.openAlerts")));
   }
   const det = inst.state || {};
   const mood = inst.mood_today || {};
@@ -641,9 +682,10 @@ function instanceCard(inst, alerts, incidents) {
         !mine ? t("overview.unknown") : ongoing.length ? t("overview.incidentOngoing", { d: dur(ongoing[0].duration_s) })
           : mine.length ? t("overview.incidentLast", { when: shortTime(mine[0].start, new Date()) })
             : t("overview.incidentNone"), ongoing.length ? "bad" : "", "incidents"),
-      metric(t("overview.metrics.alerts"), watched ? (firing ? "1" : "0") : "—",
-        !watched ? t("overview.alertsOff") : firing ? t("overview.firing") : t("overview.noneFiring"),
-        firing ? "bad" : "", "health"),
+      metric(t("overview.metrics.alerts"), watched ? String(firing.length) : "—",
+        !watched ? t("overview.alertsOff") : !firing.length ? t("overview.noneFiring")
+          : firing.some((f) => f.sent) ? t("overview.firing") : t("overview.firingHeld"),
+        firing.some((f) => f.severity === "critical") ? "bad" : firing.length ? "warn" : "", "alerts"),
       metric(t("overview.metrics.checks"), checks.length ? `${green}/${checks.length}` : "—",
         !checks.length ? "" : notGreen || t("overview.allGreen"), red.length ? "bad" : amber.length ? "warn" : "", "health",
         { text: t("overview.errorsLine", { n: (inst.errors || {}).errors_24h ?? "—",
@@ -2107,6 +2149,543 @@ async function renderLogs() {
   await loadLogs();
 }
 
+// --- the Alerts view (v5.3 LUMI-356, design/v5/handoff/prototype/Alerts.dc.html) ------------------------------------
+// What is firing (acknowledge, snooze, mute), the rules (on / off; the editor with the back-test, saved through a
+// preview of alerts.yaml's diff and its hash) and the history of every message sent or held, and why. alerts.yaml is
+// the panel's own file: nothing here writes an instance.
+const ALERT_KINDS = ["check", "log", "usage", "container", "schedule"];
+const ALERT_KIND_ICON = { check: "heartbeat", log: "scroll", usage: "coins", container: "cube", schedule: "calendar-blank" };
+const ALERT_SEVERITIES = ["info", "warning", "critical"];
+const SEV_TONE = { critical: "bad", warning: "warn", info: "info" };
+// the server's own lists (admin/health.py CHECKS, admin/logs.py LEVELS, admin/containers.py SERVICES, admin/rules.py)
+const ALERT_CHECKS = ["server", "state", "mood", "model", "telegram", "scheduler", "disk", "marker", "deploy", "archive",
+                      "drift", "room", "voice"];
+const ALERT_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
+const ALERT_TURNS = ["red", "amber or red"];
+const ALERT_MEASURES = ["cost_today", "forecast_month", "provider_cost_today", "turns_hour"];
+const ALERT_EVENTS = ["restart_or_oom", "oom", "exit_nonzero", "restarts", "memory", "cpu"];
+const ALERT_SERVICES = ["server", "telegram-inbound", "telegram-outbound"];
+const ALERT_FIELDS = {  // each kind's fields and their defaults (admin/rules.py FIELDS)
+  check: { check: "any", turns: "red", for_min: 0, failures: null },
+  log: { logger: "", level: "ERROR", text: "", regex: false, count: 1, window_min: 10 },
+  usage: { measure: "cost_today", over: null, provider: null },
+  container: { event: "restart_or_oom", services: [], window_min: 10 },
+  schedule: { row: "any", hours: null, between: null },
+};
+const ALERT_EVENT_FIELDS = {  // the fields a container event keeps besides event and services (admin/rules.py)
+  restart_or_oom: { window_min: 10 }, oom: { window_min: 10 }, exit_nonzero: { window_min: 10 },
+  restarts: { count: 3, window_min: 10 }, memory: { percent: null, for_min: 0 }, cpu: { percent: null, for_min: 0 } };
+const ALERT_VIEW_ONLY = ["words", "evaluated", "snoozed_until", "last_fired"];  // the answer's, never sent back
+const ALERT_WHAT = { recovered: "recovered", reminder: "reminder", "quiet-hours batch": "batch" };
+const HISTORY_STEPS = [30, 90, 400];  // "more on request": 30 days, then 90, then all the panel keeps
+const BACKTEST_WAIT_MS = 400;
+const alv = { data: null, history: null, days: 30, snooze: null, open: null, ed: null, node: null, timer: null, seq: 0 };
+
+function agentLabel(id) {
+  const a = (state.agents || []).find((x) => x.id === id);
+  return a ? a.name : id;
+}
+
+function agentInstances(id) {
+  const a = (state.agents || []).find((x) => x.id === id);
+  return a && a.instances ? a.instances : state.instances;
+}
+
+function isAgentKind(kind) { return kind === "usage" || kind === "schedule"; }
+
+function scopeChips(rule) {  // the rules table's chips: the agent by its name (her color), prod in red, the box its own
+  const s = rule.scope || [];
+  if (isAgentKind(rule.kind)) {
+    return [{ text: agentLabel(s[0]), cls: "agent" }, ...s.slice(1).map((x) => ({ text: x, cls: x === "prod" ? "prod" : "" }))];
+  }
+  return s.map((x) => ({ text: x, cls: x === "prod" ? "prod" : x === "box" ? "box" : "" }));
+}
+
+function scopeTag(scope) {  // a firing's or a history line's scope: an instance, the box, or the agent (a usage rule's)
+  const agent = (state.agents || []).some((a) => a.id === scope);
+  const cls = scope === "prod" ? "prod" : scope === "box" ? "box" : agent ? "agent" : "";
+  return el("span", { class: `inst-tag ${cls}`.trim() }, agent ? agentLabel(scope) : scope || "—");
+}
+
+function hhmm(iso) { return iso ? clock(new Date(iso)).slice(0, 5) : "—"; }
+
+function quietText(q) { return q ? String(q).replace("-", "–") : "—"; }
+
+function firingMeta(f) {  // "warning · firing since 21:02 (38 min) · sent 21:02 to Telegram · rule “…”"
+  return [t(`alerts.severity.${f.severity || "warning"}`),
+    t("alerts.meta.since", { time: hhmm(f.since), d: dur(f.duration_s) }),
+    f.sent ? t("alerts.meta.sent", { time: hhmm(f.last_sent || f.since) })
+      : f.queued ? t("alerts.meta.queued") : t("alerts.meta.notSent"),
+    f.snoozed_until ? t("alerts.meta.snoozed", { time: hhmm(f.snoozed_until) }) : "",
+    f.muted ? t("alerts.meta.muted") : "",
+    t("alerts.meta.rule", { words: f.words })].filter(Boolean).join(" · ");
+}
+
+function firingCountText(firing) {
+  if (!firing.length) return t("alerts.noneFiring");
+  const acked = firing.filter((f) => f.acked).length;
+  return plural("alerts.firingCount", firing.length, { n: firing.length })
+    + (acked ? ` · ${t("alerts.ackedCount", { n: acked })}` : "");
+}
+
+function snoozeMenu(f, now) {
+  const row = (label, when, until) => el("button", { class: "al-snooze-row", type: "button", role: "menuitem",
+      onclick: () => { alv.snooze = null; alertAct(`/api/alerts/rules/${encodeURIComponent(f.rule)}/snooze`, { until },
+        (out) => t("alerts.toast.snoozed", { time: hhmm(out.snoozed_until) })); } },
+    el("span", {}, label), el("span", { class: "when" }, when));
+  return el("div", { class: "al-snooze", role: "menu" },
+    row(t("alerts.snooze1h"), t("alerts.snoozeUntil", { time: clock(new Date(now + 3600e3)).slice(0, 5) }), "1h"),
+    row(t("alerts.snoozeMorning"), "08:00", "morning"));
+}
+
+function firingCard(f) {
+  const open = alv.snooze === f.id;
+  const rule = encodeURIComponent(f.rule);
+  return el("div", { class: `al-firing ${SEV_TONE[f.severity] || "warn"}` }, icon("bell-simple-ringing", 18),
+    el("div", { class: "txt" },
+      el("div", { class: "head" }, scopeTag(f.scope), el("span", { class: "title" }, f.detail || f.words)),
+      el("span", { class: "meta" }, firingMeta(f))),
+    el("div", { class: "acts" },
+      el("button", { class: "btn btn-secondary", type: "button", disabled: f.acked ? "" : null,
+                     onclick: () => alertAct(`/api/alerts/firing/${encodeURIComponent(f.id)}/ack`, {},
+                                             t("alerts.toast.acked")) },
+        icon("check", 13), f.acked ? t("alerts.acknowledged", { time: hhmm(f.acked) }) : t("alerts.acknowledge")),
+      el("button", { class: "btn btn-secondary", type: "button", "aria-haspopup": "menu",
+                     "aria-expanded": open ? "true" : "false",
+                     onclick: () => { alv.snooze = open ? null : f.id; drawAlerts(); } },
+        icon("moon", 13), t("alerts.snooze"), icon("caret-down", 12)),
+      el("button", { class: "btn btn-secondary", type: "button",
+                     onclick: () => alertAct(`/api/alerts/rules/${rule}/${f.muted ? "unmute" : "mute"}`, {},
+                                             t(f.muted ? "alerts.toast.unmuted" : "alerts.toast.muted")) },
+        icon("bell-simple-slash", 13), t(f.muted ? "alerts.unmute" : "alerts.mute")),
+      open ? snoozeMenu(f, Date.now()) : ""));
+}
+
+function lastFiredText(r, now) {
+  const l = r.last_fired;
+  if (!l || !l.ts) return t("alerts.never");
+  return t("alerts.lastFired", { scope: agentLabel(l.scope), time: shortTime(l.ts, now) });
+}
+
+function ruleRow(r) {
+  const edit = () => openRule(r);
+  const sel = alv.ed && alv.ed.id === r.id;
+  return el("div", { class: ["al-rule", r.on ? "" : "off", sel ? "sel" : ""].filter(Boolean).join(" ") },
+    toggleSwitch(r.on, t("alerts.cols.on"), (on) => alertAct(`/api/alerts/rules/${encodeURIComponent(r.id)}/${on ? "on" : "off"}`,
+                                                            {}, t(on ? "alerts.toast.on" : "alerts.toast.off", { words: r.words }))),
+    el("span", { class: "kind" }, icon(ALERT_KIND_ICON[r.kind] || "bell-simple-ringing", 14), t(`alerts.kinds.${r.kind}`)),
+    el("button", { class: "cond", type: "button", title: r.words, onclick: edit }, el("span", { class: "w" }, r.words),
+      r.muted ? el("span", { class: "al-tag" }, t("alerts.mutedTag")) : "",
+      r.snoozed_until ? el("span", { class: "al-tag" }, t("alerts.snoozedTag", { time: hhmm(r.snoozed_until) })) : ""),
+    el("span", { class: "chips" }, scopeChips(r).map((c) => el("span", { class: `inst-tag ${c.cls}`.trim() }, c.text))),
+    el("span", { class: "sev" }, el("span", { class: `dot ${SEV_TONE[r.severity] || ""}`.trim() }),
+      t(`alerts.severity.${r.severity}`)),
+    el("span", { class: "mono" }, quietText(r.quiet)),
+    el("span", { class: "mono last" }, lastFiredText(r, new Date())),
+    el("button", { class: "pen", type: "button", "aria-label": t("alerts.edit"), title: t("alerts.edit"), onclick: edit },
+      icon("pencil-simple", 14)));
+}
+
+function whyText(h) { return h.why ? String(h.why).replace(/^(held|not sent) — /, "") : "—"; }
+
+function historyResult(h) { return h.sent ? "sent" : h.reason === "refused" ? "notSent" : "held"; }
+
+function historyRow(h) {
+  const res = historyResult(h);
+  const what = ALERT_WHAT[h.what] ? ` — ${t(`alerts.what.${ALERT_WHAT[h.what]}`)}` : "";
+  return el("div", { class: "al-hist" },
+    el("span", { class: "mono when" }, localStamp(h.ts)),
+    scopeTag(h.scope),
+    el("span", { class: "rule", title: h.words || h.rule }, `${h.words || h.rule}${what}`),
+    el("span", { class: `res ${res}` }, t(`alerts.result.${res}`)),
+    el("span", { class: "why", title: h.why || "" }, whyText(h)),
+    el("span", { class: "ch" }, h.sent ? t("alerts.channel") : "—"));
+}
+
+function historySection(hist) {
+  const entries = (hist && hist.entries) || [];
+  const next = HISTORY_STEPS.find((d) => d > alv.days);
+  return el("section", { class: "al-sec scroll-x" },
+    el("div", { class: "al-head" }, el("h2", {}, t("alerts.history")),
+      el("span", { class: "sub" }, t("alerts.historySub", { days: alv.days }))),
+    entries.length ? entries.map(historyRow) : el("div", { class: "al-empty" }, t("alerts.historyNone", { days: alv.days })),
+    next ? el("button", { class: "btn btn-ghost al-more", type: "button",
+                          onclick: () => { alv.days = next; renderAlerts(); } }, t("alerts.historyMore", { days: next })) : "");
+}
+
+function drawAlerts() {
+  const d = alv.data || {};
+  const firing = d.firing || [];
+  const rules = d.rules || [];
+  const on = rules.filter((r) => r.on).length;
+  $("#alerts").replaceChildren(el("div", { class: "al" },
+    d.on === false ? el("div", { class: "banner off" }, icon("bell-simple-slash", 16), el("div", { class: "txt" },
+      el("span", {}, t("alerts.off")), el("span", { class: "m" }, d.why || ""))) : "",
+    d.problem ? el("div", { class: "banner bad" }, icon("warning-diamond", 16), el("div", { class: "txt" },
+      el("span", {}, d.problem), el("span", { class: "m" }, t("alerts.problemFix", { file: d.file || "alerts.yaml" })))) : "",
+    el("section", { class: "al-sec" },
+      el("div", { class: "al-head" }, el("h2", {}, t("alerts.firing")), el("span", { class: "count" }, firingCountText(firing))),
+      firing.map(firingCard)),
+    el("section", { class: "al-sec scroll-x" },
+      el("div", { class: "al-head wide" }, el("h2", {}, t("alerts.rules")),
+        el("span", { class: "count" }, t("alerts.onOff", { on, off: rules.length - on })),
+        el("button", { class: "btn btn-primary", type: "button", onclick: () => openRule(null) }, icon("plus", 13),
+          t("alerts.newRule"))),
+      el("div", { class: "al-rule head" }, ["on", "kind", "condition", "scope", "severity", "quiet", "lastFired"]
+        .map((k) => el("span", {}, t(`alerts.cols.${k}`))), el("span")),
+      rules.map(ruleRow)),
+    historySection(alv.history)));
+}
+
+async function renderAlerts() {
+  const [data, hist] = await Promise.all([api("/api/alerts"), api(`/api/alerts/history?days=${alv.days}`)]);
+  if (state.view !== "alerts") return;
+  alv.data = data;
+  alv.history = hist;
+  state.data.alerts = data;  // the strip, the rail's badge and the Overview read the same answer
+  renderStrip();
+  renderRail();
+  drawAlerts();
+  if (alv.open && !alv.ed) {
+    const r = (data.rules || []).find((x) => x.id === alv.open);
+    if (r) openRule(r); else { alv.open = null; setAlertsHash(); }
+  }
+}
+
+async function alertAct(path, body, message) {  // one owner action, its outcome as a toast, then the view again
+  try {
+    const out = await api(path, { method: "POST", body: JSON.stringify(body || {}) });
+    showToast(typeof message === "function" ? message(out) : message);
+  } catch (e) {
+    if (e.message === "401") return;
+    showToast(e.message, "bad");
+  }
+  await renderAlerts();
+}
+
+function setAlertsHash() {  // the opened rule in the hash, so the link opens it again
+  const h = hashFor("alerts", "server", "") + alertQuery("alerts");
+  if (location.hash !== h) { try { history.replaceState(null, "", h); } catch (e) { location.hash = h; } }
+}
+
+function alertQuery(view) {
+  return view === "alerts" && alv.open ? `?rule=${encodeURIComponent(alv.open)}` : "";
+}
+
+// --- the rule editor: a drawer over the view (in the dialog root, so a refresh of the view never closes it) ---------
+function newRuleId(kind, rules) {
+  let n = 1;
+  while ((rules || []).some((r) => r.id === `${kind}-${n}`)) n += 1;
+  return `${kind}-${n}`;
+}
+
+function scopeChoices(kind, agent) {  // the instance chips a kind offers (and the box for a check or a container rule)
+  return [...(isAgentKind(kind) ? agentInstances(agent) : state.instances),
+          ...(kind === "check" || kind === "container" ? ["box"] : [])];
+}
+
+function scopePicked(rule) {  // the chips that are on: an agent rule's instances (all of them unless it names one)
+  const s = rule.scope || [];
+  if (isAgentKind(rule.kind)) return s.length > 1 ? s.slice(1) : agentInstances(s[0]);
+  return s;
+}
+
+function scopeFrom(kind, agent, picked) {  // the chips back to a scope: [agent] or [agent, one]; the instances in order
+  const choices = scopeChoices(kind, agent);
+  const inst = choices.filter((c) => picked.includes(c));
+  if (isAgentKind(kind)) {
+    const only = inst.filter((c) => c !== "box");
+    return only.length === 1 && agentInstances(agent).length > 1 ? [agent, only[0]] : [agent];
+  }
+  return inst;
+}
+
+function ruleFor(kind, base, rules) {  // a rule of this kind keeping the common fields (and the instances) of `base`
+  const prev = base || {};
+  const agent = isAgentKind(prev.kind) && prev.scope ? prev.scope[0] : state.agent;
+  const picked = prev.kind ? scopePicked(prev) : [state.instances.includes("dev") ? "dev" : state.instances[0]];
+  // an agent's rule starts on all its instances (the design's "summed"); from one, the instances it had
+  const scope = isAgentKind(kind) && !isAgentKind(prev.kind) ? [agent] : scopeFrom(kind, agent, picked);
+  const fields = JSON.parse(JSON.stringify(ALERT_FIELDS[kind]));
+  return { id: prev.id || newRuleId(kind, rules), kind, on: prev.on ?? true, scope,
+           severity: prev.severity || "warning", quiet: prev.quiet ?? null, rate_limit_min: prev.rate_limit_min ?? 10,
+           repeat_min: prev.repeat_min ?? 0, muted: prev.muted ?? false, ...fields };
+}
+
+function ruleCopy(r) {  // a rule of the answer as alerts.yaml keeps it (the view's own keys dropped)
+  return JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(r).filter(([k]) => !ALERT_VIEW_ONLY.includes(k)))));
+}
+
+function numOf(raw) {  // a number field: empty → null (the default, or the server names what it needs), else the number
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : s;  // not a number: sent as typed, so the refusal names the field
+}
+
+function setRuleField(key, value) {  // one field; the fields that depend on it follow (admin/rules.py's rules)
+  const r = alv.ed.rule;
+  if (value === null && ["for_min", "count", "window_min", "rate_limit_min", "repeat_min", "failures"].includes(key)) {
+    delete r[key];  // an empty whole number: its default
+  } else {
+    r[key] = value;
+  }
+  if (key === "check" && value !== "model") r.failures = null;
+  if (key === "check" && value !== "disk") r.scope = r.scope.filter((s) => s !== "box");
+  if (key === "measure") r.provider = value === "provider_cost_today" ? (r.provider || "") : null;
+  if (key === "event") {
+    for (const k of ["count", "window_min", "percent", "for_min"]) delete r[k];
+    Object.assign(r, ALERT_EVENT_FIELDS[value] || {});
+  }
+  queueBacktest();
+}
+
+function quietParts(q) { return q ? String(q).split("-") : ["", ""]; }
+
+function setWindow(key, which, value) {  // a pair of time fields → "HH:MM-HH:MM"; both empty → none
+  const [a, b] = quietParts(alv.ed.rule[key]);
+  const next = which === 0 ? [value, b] : [a, value];
+  alv.ed.rule[key] = next[0] || next[1] ? `${next[0]}-${next[1]}` : null;
+  queueBacktest();
+}
+
+function edField(label, control, note) {
+  return el("div", { class: "field" }, el("label", {}, label, note ? el("span", { class: "opt" }, ` · ${note}`) : ""), control);
+}
+
+function edInput(key, { num = false, placeholder = "", mono = true } = {}) {
+  const v = alv.ed.rule[key];
+  return el("input", { class: `input ${mono ? "mono" : ""}`.trim(), name: key, value: v == null ? "" : String(v),
+                       placeholder, autocomplete: "off", spellcheck: "false",
+                       oninput: (ev) => setRuleField(key, num ? numOf(ev.target.value) : ev.target.value) });
+}
+
+function edSelect(key, options, label = (o) => o) {
+  const v = String(alv.ed.rule[key] ?? "");
+  return el("select", { class: "input", name: key, onchange: (ev) => { setRuleField(key, ev.target.value); drawEditor(); } },
+    options.map((o) => el("option", { value: o, ...(o === v ? { selected: "" } : {}) }, label(o))));
+}
+
+function edTime(key, which, label) {
+  return edField(label, el("input", { class: "input mono", type: "time", name: `${key}-${which}`,
+                                      value: quietParts(alv.ed.rule[key])[which] || "",
+                                      onchange: (ev) => { setWindow(key, which, ev.target.value); drawEditor(); } }));
+}
+
+function edGrid(...fields) { return el("div", { class: "ed-grid" }, fields); }
+
+function kindFields(r) {  // each kind's fields, as the design draws them
+  if (r.kind === "check") {
+    return [edGrid(edField(t("alerts.fields.check"), edSelect("check", ["any", ...ALERT_CHECKS],
+                                                              (o) => (o === "any" ? t("alerts.anyCheck") : checkLabel(o)))),
+                   edField(t("alerts.fields.turns"), edSelect("turns", ALERT_TURNS))),
+            edGrid(edField(t("alerts.fields.forMin"), edInput("for_min", { num: true, placeholder: "0" })),
+                   r.check === "model" ? edField(t("alerts.fields.failures"), edInput("failures", { num: true, placeholder: "—" }),
+                                                 t("alerts.optional")) : "")];
+  }
+  if (r.kind === "log") {
+    return [edGrid(edField(t("alerts.fields.logger"), edInput("logger", { placeholder: t("alerts.anyLogger") })),
+                   edField(t("alerts.fields.level"), edSelect("level", ALERT_LEVELS))),
+            edField(t("alerts.fields.text"), el("div", { class: "ed-text" }, edInput("text", { placeholder: "TimeoutError|429" }),
+              el("button", { class: "log-re", type: "button", "aria-pressed": r.regex ? "true" : "false", title: t("alerts.fields.regex"),
+                             onclick: () => { setRuleField("regex", !r.regex); drawEditor(); } }, ".*")), t("alerts.optional")),
+            edGrid(edField(t("alerts.fields.count"), edInput("count", { num: true, placeholder: "1" })),
+                   edField(t("alerts.fields.windowMin"), edInput("window_min", { num: true, placeholder: "10" })))];
+  }
+  if (r.kind === "usage") {
+    const agent = (r.scope || [])[0];
+    const one = (r.scope || [])[1];
+    return [edGrid(edField(t("alerts.fields.measure"), edSelect("measure", ALERT_MEASURES, (o) => t(`alerts.measures.${o}`))),
+                   edField(t("alerts.fields.over"), edInput("over", { num: true, placeholder: r.measure === "turns_hour" ? "60" : "5" }))),
+            r.measure === "provider_cost_today" ? edField(t("alerts.fields.provider"), edInput("provider", { placeholder: "anthropic" })) : "",
+            edField(t("alerts.fields.agent"), el("div", { class: "ed-agent" },
+              el("span", { class: "initial s18" }, agentLabel(agent).slice(0, 1).toUpperCase()),
+              one ? t("alerts.agentOne", { name: agentLabel(agent), instance: one })
+                : t("alerts.agentAll", { name: agentLabel(agent) })))];
+  }
+  if (r.kind === "container") {
+    const ev = r.event;
+    const picked = r.services || [];
+    return [edGrid(edField(t("alerts.fields.event"), edSelect("event", ALERT_EVENTS, (o) => t(`alerts.events.${o}`))),
+                   ev === "memory" || ev === "cpu" ? edField(t("alerts.fields.percent"), edInput("percent", { num: true, placeholder: "85" }))
+                     : ev === "restarts" ? edField(t("alerts.fields.count"), edInput("count", { num: true, placeholder: "3" }))
+                       : edField(t("alerts.fields.heldMin"), edInput("window_min", { num: true, placeholder: "10" }))),
+            ev === "memory" || ev === "cpu" ? edField(t("alerts.fields.forMin"), edInput("for_min", { num: true, placeholder: "0" }))
+              : ev === "restarts" ? edField(t("alerts.fields.windowMin"), edInput("window_min", { num: true, placeholder: "10" })) : "",
+            edField(t("alerts.fields.containers"), el("div", { class: "ed-tags" }, ALERT_SERVICES.map((s) => el("button", {
+              class: "ed-chip", type: "button", "aria-pressed": picked.includes(s) ? "true" : "false",
+              onclick: () => { setRuleField("services", picked.includes(s) ? picked.filter((x) => x !== s)
+                : ALERT_SERVICES.filter((x) => x === s || picked.includes(x))); drawEditor(); } }, s))),
+              picked.length ? "" : t("alerts.allContainers"))];
+  }
+  return [edGrid(edField(t("alerts.fields.row"), edInput("row", { placeholder: "any" })),
+                 edField(t("alerts.fields.hours"), edInput("hours", { num: true, placeholder: "12" }))),
+          edGrid(edTime("between", 0, t("alerts.fields.between")), edTime("between", 1, t("alerts.fields.and")))];
+}
+
+function instanceChips(r) {
+  const agent = isAgentKind(r.kind) ? (r.scope || [])[0] : state.agent;
+  const picked = scopePicked(r);
+  return el("div", { class: "ed-tags" }, scopeChoices(r.kind, agent).map((c) => el("button", {
+    class: `ed-chip ${c === "prod" ? "prod" : c === "box" ? "box" : ""}`.trim(), type: "button",
+    "aria-pressed": picked.includes(c) ? "true" : "false",
+    onclick: () => {
+      const next = picked.includes(c) ? picked.filter((x) => x !== c) : [...picked, c];
+      alv.ed.rule.scope = scopeFrom(r.kind, agent, next);
+      queueBacktest();
+      drawEditor();
+    } }, icon(picked.includes(c) ? "check" : "plus", 12), c)));
+}
+
+function backtestText(bt) {  // "In the last 7 days this would have fired 2 times: 11-14 08:31 on prod, …"
+  if (!bt) return t("alerts.backtest.loading");
+  if (bt.error) return t("alerts.backtest.invalid", { detail: bt.error });
+  const now = new Date();
+  const list = (bt.firings || []).slice(0, 3).map((f) => t("alerts.backtest.at", { time: shortTime(f.since, now),
+                                                                                    scope: agentLabel(f.scope) }));
+  const more = bt.fired > list.length ? ` ${t("alerts.backtest.more", { n: bt.fired - list.length })}` : "";
+  const text = bt.fired ? plural("alerts.backtest.fired", bt.fired, { days: bt.days, n: bt.fired, list: list.join(", ") }) + more
+    : t("alerts.backtest.none", { days: bt.days });
+  return [text, bt.approximate ? t("alerts.backtest.approximate") : "", ...(bt.notes || [])].filter(Boolean).join(" · ");
+}
+
+function queueBacktest() {
+  clearTimeout(alv.timer);
+  if (!alv.ed) return;
+  alv.ed.bt = null;
+  drawBacktest();
+  alv.timer = setTimeout(runBacktest, BACKTEST_WAIT_MS);
+}
+
+async function runBacktest() {  // POST the rule as it stands; the newest answer wins (an older one is dropped)
+  if (!alv.ed) return;
+  const seq = ++alv.seq;
+  let bt;
+  try {
+    bt = await api("/api/alerts/backtest", { method: "POST", body: JSON.stringify({ rule: alv.ed.rule }) });
+  } catch (e) {
+    if (e.message === "401") return;
+    bt = { error: e.message };
+  }
+  if (!alv.ed || seq !== alv.seq) return;
+  alv.ed.bt = bt;
+  drawBacktest();
+}
+
+function drawBacktest() {
+  if (alv.ed && alv.ed.btNode) alv.ed.btNode.replaceChildren(backtestText(alv.ed.bt));
+}
+
+function openRule(r) {  // an existing rule (its copy), or a new one; the back-test runs at once
+  const rules = (alv.data && alv.data.rules) || [];
+  alv.ed = { id: r ? r.id : null, rule: r ? ruleCopy(r) : ruleFor("log", null, rules), bt: null, error: "", busy: false,
+             btNode: null };
+  alv.open = r ? r.id : null;
+  setAlertsHash();
+  drawEditor();
+  if (state.view === "alerts") drawAlerts();  // the row it edits, marked
+  clearTimeout(alv.timer);
+  runBacktest();
+}
+
+function closeRule() {
+  clearTimeout(alv.timer);
+  alv.ed = null;
+  alv.open = null;
+  if (alv.node) { alv.node.remove(); alv.node = null; }
+  if (state.view === "alerts") { setAlertsHash(); drawAlerts(); }
+}
+
+function pickKind(kind) {  // a new rule's own id follows its kind ("log-1" → "usage-1"); a typed or saved one stays
+  const ed = alv.ed;
+  const rules = (alv.data && alv.data.rules) || [];
+  const auto = !ed.id && ed.rule.id === newRuleId(ed.rule.kind, rules);
+  ed.rule = ruleFor(kind, auto ? { ...ed.rule, id: null } : ed.rule, rules);
+  queueBacktest();
+  drawEditor();
+}
+
+function drawEditor() {
+  const ed = alv.ed;
+  if (!ed) return;
+  const r = ed.rule;
+  const [qa, qb] = quietParts(r.quiet);
+  ed.btNode = el("span", {}, backtestText(ed.bt));
+  const kinds = el("div", { class: "seg ed-kinds", role: "radiogroup", "aria-label": t("alerts.fields.kind") },
+    ALERT_KINDS.map((k) => el("label", { class: "seg-opt" },
+      el("input", { type: "radio", name: "rule-kind", value: k, ...(k === r.kind ? { checked: "" } : {}),
+                    onchange: () => pickKind(k) }),
+      icon(ALERT_KIND_ICON[k], 13), t(`alerts.kinds.${k}`))));
+  const sevs = el("div", { class: "seg", role: "radiogroup", "aria-label": t("alerts.fields.severity") },
+    ALERT_SEVERITIES.map((s) => el("label", { class: "seg-opt" },
+      el("input", { type: "radio", name: "rule-sev", value: s, ...(s === r.severity ? { checked: "" } : {}),
+                    onchange: () => { setRuleField("severity", s); drawEditor(); } }),
+      el("span", { class: `dot ${SEV_TONE[s]}` }), t(`alerts.severity.${s}`))));
+  const aside = el("aside", { class: "al-drawer", role: "dialog", "aria-modal": "true",
+                              "aria-label": t(ed.id ? "alerts.editTitle" : "alerts.newTitle") },
+    el("div", { class: "ed-head" }, el("span", { class: "t" }, t(ed.id ? "alerts.editTitle" : "alerts.newTitle")),
+      ed.id ? el("span", { class: "id mono" }, ed.id) : "",
+      el("button", { class: "btn btn-ghost", type: "button", "aria-label": t("common.close"), onclick: closeRule }, icon("x", 16))),
+    el("div", { class: "ed-body" },
+      ed.id ? "" : edField(t("alerts.fields.id"), edInput("id", { placeholder: "server-red" })),
+      edField(t("alerts.fields.kind"), kinds),
+      kindFields(r),
+      edField(t(isAgentKind(r.kind) ? "alerts.fields.agentInstances" : "alerts.fields.instances"), instanceChips(r)),
+      edField(t("alerts.fields.severity"), sevs),
+      edGrid(edTime("quiet", 0, t("alerts.fields.quietFrom")), edTime("quiet", 1, t("alerts.fields.quietUntil"))),
+      el("div", { class: "ed-note" }, r.quiet ? t("alerts.quietNote", { time: qb || qa }) : t("alerts.quietNone")),
+      edGrid(edField(t("alerts.fields.repeat"), edInput("repeat_min", { num: true, placeholder: "0" }), t("alerts.repeatNote")),
+             edField(t("alerts.fields.rate"), edInput("rate_limit_min", { num: true, placeholder: "10" }))),
+      el("div", { class: "ed-backtest" }, icon("clock-counter-clockwise", 15), ed.btNode),
+      ed.error ? el("p", { class: "ed-error", role: "alert" }, ed.error) : ""),
+    el("div", { class: "ed-foot" },
+      ed.id ? el("button", { class: "btn btn-ghost del", type: "button", disabled: ed.busy ? "" : null,
+                             onclick: () => saveRule(true) }, icon("trash", 14), t("alerts.delete")) : "",
+      el("button", { class: "btn btn-secondary", type: "button", style: "margin-left:auto", onclick: closeRule },
+        t("common.confirm.cancel")),
+      el("button", { class: "btn btn-primary", type: "button", disabled: ed.busy ? "" : null, onclick: () => saveRule(false) },
+        icon("check", 14), t("alerts.save"))));
+  const wrap = el("div", { class: "al-drawer-wrap" }, el("div", { class: "al-drawer-backdrop", onclick: closeRule }), aside);
+  if (alv.node) alv.node.replaceWith(wrap); else $("#dialog-root").append(wrap);
+  alv.node = wrap;
+}
+
+function diffBlock(text) {  // alerts.yaml's diff, a line each: added green, removed red (text only, never markup)
+  return el("div", { class: "al-diff" }, String(text || "").split("\n").filter((l) => !/^(---|\+\+\+|@@)/.test(l))
+    .map((l) => el("div", { class: l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "" }, l || " ")));
+}
+
+// Save or delete: the preview (the change in words, alerts.yaml's diff, its hash) → the dialog → apply with that hash;
+// alerts.yaml changed in between → the server refuses (409) and the drawer says so, nothing written.
+async function saveRule(remove) {
+  const ed = alv.ed;
+  if (!ed || ed.busy) return;
+  const change = remove ? { delete: ed.id } : { rule: ed.rule };
+  ed.busy = true;
+  ed.error = "";
+  drawEditor();
+  try {
+    const p = await api("/api/alerts/rules/preview", { method: "POST", body: JSON.stringify(change) });
+    const ok = await confirmDialog({ instance: "box",  // the panel's own file: no typed "prod"
+      title: t(remove ? "alerts.preview.deleteTitle" : "alerts.preview.title", { id: p.id }),
+      body: el("div", {}, el("div", {}, p.words || ""), p.first_write ? el("div", { class: "ed-note" }, t("alerts.preview.firstWrite")) : "",
+        p.changed === false ? el("div", { class: "ed-note" }, t("alerts.preview.unchanged")) : "", diffBlock(p.diff)),
+      action: t(remove ? "alerts.delete" : "alerts.save") });
+    if (ok === null) { ed.busy = false; ed.error = t("alerts.cancelled"); drawEditor(); return; }
+    const out = await api("/api/alerts/rules/apply", { method: "POST", body: JSON.stringify({ ...change, hash: p.hash }) });
+    showToast(t(remove ? "alerts.toast.deleted" : "alerts.toast.saved", { id: out.applied ? out.applied.id : p.id }));
+    alv.data = out;
+    closeRule();
+    await renderAlerts();
+  } catch (e) {
+    if (e.message === "401") return;
+    if (!alv.ed) return;
+    ed.busy = false;
+    ed.error = e.message;
+    drawEditor();
+  }
+}
+
 // --- v2.11 configure, restyled in v5.1 as the design draws it (design/v5/handoff/prototype/Configuration.dc.html) --
 // Every write: preview (the diff) → the confirmation dialog (the diff; prod asks for "prod") → apply → the running
 // services restart → the audit log. The outcome stays on the page (actionLine, the v2.10 review #1 rule).
@@ -2687,6 +3266,7 @@ function logout(reason) {
   clearInterval(ticker);
   clearInterval(countdown);
   stopFollow();  // v5.3: the live tail closes with the timers
+  if (alv.ed) closeRule();  // v5.3: and the rule editor with its back-test
   $("#app").hidden = true; $("#login").hidden = false;
   loginMessage(reason || "");
 }
@@ -2718,6 +3298,7 @@ async function enterApp() {
   state.view = viewDef((target && target.view) || prefs.view || "overview").id;
   if (state.view === "incidents") state.incident = hashId(location.hash);
   if (target && target.view === "logs") Object.assign(logv, logFilters(location.hash));
+  if (target && target.view === "alerts") alv.open = ruleHashId(location.hash);  // v5.3: a rule's link opens it
   try { await refreshData(); } catch (e) { if (e.message === "401") return; }
   clearInterval(ticker);
   ticker = setInterval(tick, REFRESH_MS);
@@ -2733,6 +3314,8 @@ document.addEventListener("keydown", (ev) => {
   const typing = tg && (tg.tagName === "INPUT" || tg.tagName === "TEXTAREA" || tg.tagName === "SELECT"
                         || tg.isContentEditable);
   if (ev.key === "Escape") {
+    if (alv.ed) { closeRule(); return; }  // v5.3: the rule editor, then the snooze menu
+    if (alv.snooze) { alv.snooze = null; drawAlerts(); return; }
     if (state.picker) { state.picker = false; renderRail(); }
     return;
   }

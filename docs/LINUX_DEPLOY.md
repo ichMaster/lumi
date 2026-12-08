@@ -547,6 +547,13 @@ message sent or held, and why, is in `~/lumi/admin/alerts-history.jsonl` (400 da
 engine's state (the firings, acknowledgements, snoozes, rate windows, the held queue) is
 `~/lumi/admin/alerts-state.json`, so a panel restart continues where it was.
 
+**The Alerts view (LUMI-356)** — Operations → Alerts: the firing alerts with Acknowledge, Snooze and Mute; the rules
+(a switch turns one on or off, a click on its condition or **New rule** opens the editor: the kind's fields, the
+instances, the severity, the quiet hours, the reminder, the back-test line, then **Save rule** shows the file's diff
+before it is written); the history, 30 days and more on request. A link to one rule is
+`http://192.168.1.197:8767/#/server/alerts?rule=<id>`. The rail's Alerts badge counts the firing alerts, the
+attention strip lists them, and each instance's card on the Overview counts its own.
+
 | You see | Meaning | Fix |
 |---|---|---|
 | `docker logs lumi-admin-admin-1`: `admin.token is missing / too short` | no `~/lumi/admin/secrets.yaml` token of 32+ characters | write it as above, `chmod 600`, `up -d` again |

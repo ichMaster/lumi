@@ -59,8 +59,8 @@ def test_one_failing_and_one_recovery_message_per_episode():
     assert sender.sent == ["⚠ Lumi prod failing: server (down — unreachable), state (down — unreachable)"
                            " — «any check red»",  # v5.3: the text gains the rule
                            "✓ Lumi prod recovered after 2 min — «any check red»"]
-    assert alerts.status() | {"last_sent": {}} == {"on": True, "why": None, "instances": ["prod"], "failing": [],
-                                                   "last_sent": {}}
+    assert alerts.status() | {"last_sent": {}} == {"on": True, "why": None, "instances": ["prod"], "last_sent": {}}
+    assert alerts.view()["firing"] == []  # v5.3 LUMI-356: the page reads the firing alerts, not a failing list
 
 
 def test_a_flapping_instance_sends_one_failing_message_within_the_window():
@@ -460,7 +460,7 @@ def test_v5_3_mute_keeps_a_rule_evaluated_and_recorded_but_never_sent(tmp_path):
     assert problem is None and [(r.id, r.muted) for r in written] == [("any-check-red", True)]
     events = alerts.observe({"prod": _run(server=RED)})
     assert events[0]["why"] == al.HELD_MUTED and sender.sent == []
-    assert alerts.view()["firing"][0]["muted"] is True and alerts.status()["failing"] == ["prod"]
+    assert [(f["scope"], f["muted"]) for f in alerts.view()["firing"]] == [("prod", True)]
     clock.tick(1)
     alerts.unmute("any-check-red")
     alerts.observe({"prod": _run(server=RED)})
