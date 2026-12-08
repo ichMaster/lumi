@@ -883,6 +883,34 @@ def test_v5_3_lumi_354_schedule_rules_fire_on_a_stale_row_inside_their_window_an
                                "23:00»", "✓ Lumi dev recovered after 5 min — «no firing of morning-walk in 26 h»"]
 
 
+def test_v5_3_review_9_a_schedule_firing_clears_when_the_scheduler_is_off_and_reminds_only_inside_its_window(
+        tmp_path):
+    dev = _inst(tmp_path, "dev")
+    (dev.data / "schedule.state").write_text(json.dumps({"%brief#at 08:00##": (T0 - timedelta(hours=13)).isoformat()}),
+                                             encoding="utf-8")
+    alerts, clock, sender = _engine354(
+        tmp_path, _rule(id="brief", kind="schedule", scope="[lili, dev]", row="'%brief'", hours=12,
+                        between="'08:00-23:00'", severity="critical", repeat_min=30, rate_limit_min=0),
+        instances=[dev])
+    alerts.observe({})  # 18:00: fails
+    assert len(sender.sent) == 1
+    clock.now = datetime(2026, 11, 11, 22, 59, tzinfo=TZ)
+    alerts.observe({})
+    reminders = len(sender.sent) - 1
+    assert reminders >= 1  # inside the window: reminders every 30 minutes
+    for _ in range(4):  # 23:00 on: outside the window, no data, the firing stays — and no reminder
+        clock.tick(30)
+        alerts.observe({})
+    assert len(sender.sent) == 1 + reminders and alerts.view()["firing"]
+    (dev.root / "settings.yaml").write_text("instance:\n  env: dev\nscheduler:\n  enabled: false\n", encoding="utf-8")
+    clock.now = datetime(2026, 11, 12, 9, 0, tzinfo=TZ)
+    alerts.observe({})  # the scheduler switched off: the firing clears, no recovery, nothing more
+    assert alerts.view()["firing"] == [] and len(sender.sent) == 1 + reminders
+    clock.tick(60)
+    alerts.observe({})
+    assert len(sender.sent) == 1 + reminders
+
+
 def test_v5_3_lumi_354_a_box_check_reads_the_box_disk_from_the_newest_host_sample(tmp_path):
     samples = FakeSamples()
     alerts, clock, sender = _engine(tmp_path, _rule(id="box-disk", kind="check", scope="[box]", check="disk",

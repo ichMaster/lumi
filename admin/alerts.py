@@ -285,6 +285,10 @@ class _Run:
                 self._schedules[name] = (ev.schedule_state(inst), tail.poll(self.now))
         return self._schedules[name]
 
+    def scheduler_off(self, name: str) -> bool:
+        """A known instance whose scheduler is off (or unreadable): its ``schedule`` rules have nothing to watch."""
+        return name in self.engine.instances and self.schedule(name) is None
+
     def log_entries(self, name: str) -> list[lg.Entry] | None:
         """The instance's log lines its log rules may count (their lowest level, their longest window)."""
         if name not in self._logs:
@@ -649,6 +653,9 @@ class Alerts:
                     continue
                 for scope in rl.scopes(rule, self.known):
                     key = f"{rule.id}|{scope}"
+                    if rule.kind == "schedule" and run.scheduler_off(scope):
+                        continue  # switched off: its firing clears without a recovery, as a rule switched off does
+                        # (code review #9 — it stayed, "no data", with its reminders, for ever)
                     result = self._evaluate(rule, scope, latest, run)
                     if result is None:
                         if key in self.firings or key in self.holding:
@@ -820,6 +827,8 @@ class Alerts:
             rule = self.rule(firing.rule)
             if rule is None or not rule.repeat_min or not firing.sent or firing.acked:
                 continue
+            if rule.kind == "schedule" and rule.fields.get("between") and not rl.in_window(rule.fields["between"], now):
+                continue  # its condition says nothing outside the window: no reminder there either (code review #9)
             last = _when(firing.last_sent) or now
             if now - last < timedelta(minutes=rule.repeat_min):
                 continue
