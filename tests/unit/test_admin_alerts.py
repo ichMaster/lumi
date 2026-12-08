@@ -710,6 +710,28 @@ def test_v5_3_lumi_354_a_log_rule_fires_once_after_n_lines_and_recovers_when_its
     assert len(sender.sent) == 3 and "timeout •••" in sender.sent[2] and "SECRET-XYZ" not in sender.sent[2]
 
 
+def test_v5_3_review_6_a_log_storm_is_counted_on_its_newest_lines_and_never_recovers_on_a_backlog(tmp_path):
+    dev = _inst(tmp_path, "dev")
+    lumi = dev.data / "lumi.log"
+    lumi.write_text("", encoding="utf-8")
+    alerts, clock, sender = _engine354(
+        tmp_path, _rule(id="errors", kind="log", scope="[dev]", level="ERROR", count=3, window_min=10,
+                        rate_limit_min=0, severity="critical"), instances=[dev])
+    alerts.observe({})  # the first read: an empty file
+    old = _line(clock.now - timedelta(minutes=30), "INFO", "lumi.chatter", "x" * 200)
+    _add(lumi, old * (2_500_000 // len(old)))  # 2.5 MB of half-hour-old chatter not yet read …
+    _add(lumi, _line(clock.now, "ERROR", "lumi.brain", "boom") * 5)  # … and the errors of the last minute after it
+    clock.tick(1)
+    alerts.observe({})
+    assert [m[:40] for m in sender.sent] == ["⚠ Lumi dev failing: 5 matching lines in "]
+    for _ in range(3):  # the storm goes on, more than one read a minute: the firing holds, no recovery
+        _add(lumi, old * (1_500_000 // len(old)) + _line(clock.now + timedelta(minutes=1), "ERROR", "lumi.brain",
+                                                         "boom") * 3)
+        clock.tick(1)
+        alerts.observe({})
+    assert len(sender.sent) == 1
+
+
 def _usage_home(tmp_path, home) -> None:
     """The month's earlier days in the panel's rollups: $1 a day on dev, closed through 2026-11-10."""
     (home / us.USAGE_DIR).mkdir(parents=True, exist_ok=True)

@@ -245,6 +245,25 @@ class LogTail:
         self.entries: list[lg.Entry] = []
         self.last: dict[str, lg.Entry] = {}  # each source's newest line (a continuation folds under it)
 
+    def _jump(self) -> list[list[lg.Entry]]:
+        """A file whose unread part is more than one read: its newest bytes instead, as the first read takes them
+        (code review #6) — a log storm is counted on its newest lines, never on a backlog older than every window."""
+        found: list[list[lg.Entry]] = []
+        if self.follower is None:
+            return found
+        for s in self.sources:
+            cur = self.follower.files.get(s.id)
+            try:
+                size = s.path.stat().st_size  # type: ignore[union-attr]
+            except OSError:
+                continue
+            if cur is None or size - cur.offset <= lg.Follower.READ_MAX:
+                continue  # one read takes it (a trimmed file — smaller than its offset — is the follower's)
+            text, end = _seed(s.path, min(size - cur.offset, LOG_FIRST_READ))  # type: ignore[arg-type]
+            self.follower.files[s.id] = lg._FileCursor(end)
+            found.append(lg.parse_text(s, text, self.tz))
+        return found
+
     def poll(self, now: datetime, keep: timedelta, level: str) -> list[lg.Entry]:
         floor = lg.LEVELS.index(level) if level in lg.LEVELS else 0
         if self.follower is None:
@@ -256,7 +275,8 @@ class LogTail:
                 found.append(lg.parse_text(s, text, self.tz))
             new = lg.merge(found, [s.id for s in self.sources])
         else:
-            new = self.follower.poll(containers=False)
+            jumped = self._jump()
+            new = [e for part in jumped for e in part] + self.follower.poll(containers=False)
         for e in new:
             if e.level == "CONT":
                 prev = self.last.get(e.src)
