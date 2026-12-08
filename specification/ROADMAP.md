@@ -2342,20 +2342,31 @@ banner (intact or broken, when verified, the number of entries, the last hash), 
 action, result, time range, text), the diff of an entry with its client, line and hash, CSV / JSONL export. A setting
 changed outside the panel is marked "changed outside" with its time in the Settings view.
 
+**An alert on a change (the owner, 2026-12-08).** A sixth alert rule kind, `change`, reads the new entries of this
+stream: a setting changed (from the panel or outside — the keys named, a secret's value never), a deploy, confirm or
+rollback, a container started, stopped or restarted outside the panel; its fields are the sources and the instances.
+One message per change (several in one run come as one), no "recovered" message — a change has no end. Until then
+the v5.3 `stop-start` log rule (prod and dev) tells only that a server or a Telegram daemon stopped or started (an
+applied setting restarts them), not what changed.
+
 **Tasks:**
 - The sources (agent, outside, window, docker) as read-only watchers; the client on panel entries.
+- The `change` alert rule kind over the stream (its fields, its words, the editor's form, the back-test), one
+  message per change and no recovery.
 - The hash chain, the verify action, the rotation with the chain carried over.
 - The Audit view with the chain's banner, its filters, the diff and the export; the "changed outside" mark in
   Settings; the Overview's last 24 hours gain the deploys and the changes.
 
 **DoD:** a `lumi-cli config set` on dev appears as an outside change with its diff within a minute; a prod deploy
 appears with its tag and archive; a window action appears with its source; a hand-edited line of `audit.jsonl` is
-found by verify; no secret value in any entry.
+found by verify; no secret value in any entry; a `change` rule on dev sends one admin-bot message naming the key a
+`lumi-cli config set` changed, and none on recovery.
 
 **Tests:** unit — each source's watcher over fixtures (a changed file → one entry, an unchanged one → none, a secret
 named only), the chain and verify (an edited, a removed, an inserted line), the rotation keeping the chain, the
-filters; contract — no secret in an entry or an export; integration — a panel apply and an outside edit → two
-entries in order.
+filters, the `change` rule (a matching entry → one message, a secret's value never in it, no recovery);
+contract — no secret in an entry or an export; integration — a panel apply and an outside edit → two entries in
+order.
 
 ### v5.5 — The schedule and the models
 

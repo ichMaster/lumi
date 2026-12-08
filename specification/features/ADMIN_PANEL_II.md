@@ -264,6 +264,10 @@ One stream, `~/lumi/admin/audit.jsonl`, with a `source` on every entry, and the 
 - **Retention:** 12 generations of 2 MB (today: one).
 - **The page:** filters (instance, agent, source, action, result, time range, text), the diff of an entry, export as
   CSV or JSONL.
+- **An alert on a change** (the owner, 2026-12-08): a sixth rule kind, `change`, over this stream — a setting changed
+  (panel or outside; the keys named, never a secret's value), a deploy / confirm / rollback, a container started,
+  stopped or restarted outside the panel; fields: the sources and the instances; one message per change, no
+  "recovered". (In v5.3 the `stop-start` log rule only tells that a server or a Telegram daemon stopped or started.)
 
 ## v5.5 — the schedule and the models
 
