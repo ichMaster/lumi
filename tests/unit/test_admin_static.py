@@ -165,7 +165,8 @@ def test_v5_1_every_string_key_the_page_uses_exists():
     js, strings = _js(), _strings()
     keys = set(re.findall(r'\bt\("([\w.]+)"', js))
     keys |= set(re.findall(r'"((?:nav|strip|common|overview|signin|switcher|state|settings|secrets|configHistory|'
-                           r'promote|actions|sections|health|incidents|containers|auditLog)\.(?!yaml")[\w.]+)"', js))
+                           r'promote|actions|sections|health|incidents|containers|logs|auditLog)\.(?!yaml")[\w.]+)"',
+                           js))
     assert len(keys) > 60
     missing = sorted(k for k in keys if not _has(strings, k))
     assert not missing, missing
@@ -864,3 +865,304 @@ def test_v5_2_containers_follow_both_instances_and_drop_the_old_table():
     assert '{ id: "containers", label: "nav.views.containers", icon: "cube", both: true, section: "services" }' in nav
     assert "containers: renderContainers" in js and "renderServices" not in js
     assert '<section id="services" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
+
+
+# --- v5.3 LUMI-355: the Logs view ------------------------------------------------------------------------------------
+
+
+def _func(name: str) -> str:
+    """One top-level function of the page, a one-liner too: from its name to the brace that closes it."""
+    js = _js()
+    start = js.index(f"function {name}(")
+    depth, i = 0, js.index("{", js.index(")", start))
+    while True:
+        depth += {"{": 1, "}": -1}.get(js[i], 0)
+        if depth == 0:
+            return js[start:i + 1] + "\n"
+        i += 1
+
+
+def _logs_section() -> str:
+    """The Logs view's whole section of app.js (its consts, its state and its functions), as the page has it."""
+    js = _js()
+    return js[js.index("// --- the Logs view"):js.index("// --- v2.11 configure")]
+
+
+def _logs_answers(tmp_path):
+    """The real answers of the fixture world: the sources, a search for a word from an error on dev across every
+    source (its traceback in her log and in her server container's), the plain last day of two sources, a refusal."""
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, build_world
+
+    app, _cfg, runner, *_ = build_world(tmp_path)
+    with (tmp_path / "dev" / "data" / "lumi.log").open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-10 14:50:00,001 ERROR lumi.brain: the kettle tool broke\nTraceback (most recent call last):\n"
+                 '  File "tools.py", line 7, in run\nKeyError: \'kettle\'\n')
+    runner.log_lines[("dev", "server")] += [
+        "2026-11-10T12:50:00.5Z 2026-11-10 14:50:00 ERROR lumi.brain: the kettle tool broke",
+        "2026-11-10T12:50:00.6Z Traceback (most recent call last):", "2026-11-10T12:50:00.7Z KeyError: 'kettle'"]
+    client = TestClient(app)
+    every = ",".join(f"{i}-{s}" for i in ("prod", "dev") for s in ("lumi", "mood", "tg-in", "tg-out", "ctr"))
+    get = lambda path: client.get(path, headers=AUTH)  # noqa: E731
+    refused = get("/api/logs?src=dev-lumi&range=24h&q=(a%2B)%2B&regex=true")
+    assert refused.status_code == 422
+    return {"sources": get("/api/logs/sources").json(),
+            "search": get(f"/api/logs?src={every},box-panel,box-deploy&range=24h&q=kettle").json(),
+            "plain": get("/api/logs?src=dev-lumi,box-deploy&range=24h").json(),
+            "refused": refused.json(), "every": f"{every},box-panel,box-deploy"}
+
+
+# The fake DOM's extras the view uses: a parent for replaceWith, replaceChildren, a class toggle.
+LOG_DOM = """
+N.prototype.append = function (...c) {
+  for (const x of c) { const n = typeof x === "string" ? new T(x) : x; n.parent = this; this.children.push(n); }
+};
+N.prototype.replaceChildren = function (...c) { this.children = []; this.append(...c); };
+N.prototype.replaceWith = function (x) { const p = this.parent, i = p.children.indexOf(this); p.children[i] = x; x.parent = p; };
+Object.defineProperty(N.prototype, "classList", { get() { const self = this; return { toggle(c, on) {
+  const s = new Set(self.className.split(" ").filter(Boolean)); if (on) s.add(c); else s.delete(c);
+  self.className = [...s].join(" "); } }; } });
+"""
+
+
+def _logs_script(answers, body):
+    """The Logs view in node over the real answers: fetch answers /api/logs by the query it sends (a search, a plain
+    read, a refusal), and the stream never sends; every request is recorded."""
+    import json
+
+    strings = json.dumps(_strings())
+    return (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8") + f"\nconst STRINGS = {strings};\n"
+            + "const PANEL_GROUP = 'box';\nconst clock = (d) => d.toTimeString().slice(0, 8);\n"
+            + "const pad2 = (n) => String(n).padStart(2, '0');\n"
+            + "const state = { view: 'logs', instance: 'dev', token: 'x', agent: 'lili' };\n"
+            + "const SECTION = new N('section');\nconst APP = { hidden: false };\n"
+            + "const $ = (sel) => (sel === '#logs' ? SECTION : sel === '#app' ? APP : null);\n"
+            + "const hashes = [], requests = [], toasts = [];\n"
+            + "const history = { replaceState: (a, b, h) => hashes.push(h) };\n"
+            + "const showToast = (m) => toasts.push(m); const logout = () => {}; const renderView = () => {};\n"
+            + "const go = () => {};\n"
+            + f"const A = {json.dumps(answers)};\n"
+            + """
+const api = async (path) => { requests.push(path); return A.sources; };
+const fetch = async (path, opts) => {
+  requests.push(path);
+  if (path.startsWith("/api/logs/stream")) {
+    return { ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } };
+  }
+  const q = new URLSearchParams(path.split("?")[1]);
+  const [status, body] = q.get("regex") ? [422, A.refused] : q.get("q") ? [200, A.search] : [200, A.plain];
+  return { ok: status === 200, status, json: async () => body };
+};
+""" + _view_helpers("t", "el", "plural", "emptyState", "errorState", "hashFor") + _logs_section()
+        + "\nconst all = () => SECTION.all();\n"
+        + "const byClass = (c) => all().filter((n) => (n.className || '').split(' ').includes(c));\n"
+        + "const texts = (c) => byClass(c).map((n) => n.textContent.trim());\n"
+        + body)
+
+
+def test_v5_3_the_logs_view_renders_a_search_across_every_source_without_html(tmp_path):
+    answers = _logs_answers(tmp_path)
+    got = _node_eval(_logs_script(answers, """
+(async () => {
+  Object.assign(logv, { src: A.every.split(","), range: "24h", q: "kettle" });
+  await renderLogs();
+  const kettle = logv.data.rows.find((r) => r.src === "dev-lumi" && r.match);
+  console.log(JSON.stringify({
+    groups: byClass("log-group").map((g) => g.textContent.trim()),
+    tags: byClass("inst-tag").map((n) => n.className),
+    pressed: byClass("log-chip").filter((n) => n.attrs["aria-pressed"] === "true").length,
+    absent: byClass("absent").map((n) => n.attrs.title),
+    count: texts("log-count")[0], days: texts("log-day"), gaps: texts("log-gap"), tb: texts("log-tb-btn"),
+    open: texts("log-tb"), marks: all().filter((n) => n.tag === "mark").map((n) => n.textContent),
+    links: byClass("log-link").length, lines: byClass("log-entry").length, src: texts("log-src"),
+    levels: texts("log-lvl"), follow: texts("log-follow")[0], followHidden: byClass("log-follow")[0].hidden,
+    live: texts("log-live")[0], pill: byClass("log-pill")[0].hidden, notes: texts("log-notes")[0],
+    link: logLink(kettle), requests, hashes,
+    html: all().some((n) => "innerHTML" in n.attrs) }));
+})();
+"""))
+    assert got["groups"][0].startswith("prod lumi.log mood.log telegram-in telegram-out containers")
+    assert got["groups"][2] == "box panel.log deploy-agent.log"
+    assert got["tags"] == ["inst-tag prod", "inst-tag", "inst-tag box"]  # prod in red, the box its own
+    assert got["pressed"] == 12 and got["absent"]  # every chip on; a file that isn't there is dimmed
+    assert got["count"] == "2 matches · ±2 lines"
+    assert len(got["days"]) == 1 and got["days"][0].endswith("· 2026-11-10")
+    assert got["gaps"] == ["4 lines hidden", "2 lines hidden", "2 lines hidden", "1 line hidden"]
+    assert got["tb"] == ["traceback · 3 lines", "traceback · 2 lines"]  # her log's and her container's
+    assert all(x.endswith("KeyError: 'kettle'") for x in got["open"]) and len(got["open"]) == 2  # a match's: open
+    assert got["marks"] == ["kettle", "kettle"]
+    assert got["links"] == got["lines"] == 6
+    assert "dev/lumi" in got["src"] and "dev/server" in got["src"]  # a container line by its service
+    assert got["levels"][:2] == ["ERROR", "INFO"]
+    assert got["follow"] == "following 12 sources — new lines appear here" and got["followHidden"] is False
+    assert got["live"] == "Live" and got["pill"] is True
+    assert "prod-tg-in: not there" in got["notes"]
+    assert got["link"] == "#/server/logs?src=dev-lumi&at=2026-11-10T14:50:00%2B02:00"
+    search = [r for r in got["requests"] if r.startswith("/api/logs?")][0]
+    assert "range=24h" in search and "q=kettle" in search and "regex" not in search
+    assert any(r.startswith("/api/logs/stream?") and "q=kettle" in r and "range" not in r for r in got["requests"])
+    assert got["hashes"] == [] and got["html"] is False
+
+
+def test_v5_3_a_refused_regex_is_shown_under_the_field_and_nothing_follows(tmp_path):
+    got = _node_eval(_logs_script(_logs_answers(tmp_path), """
+(async () => {
+  Object.assign(logv, { src: ["dev-lumi"], range: "24h", q: "(a+)+", re: true });
+  await renderLogs();
+  const refusal = byClass("log-refusal")[0];
+  const field = all().find((n) => n.attrs["aria-label"] === "Search");
+  console.log(JSON.stringify({ refusal: refusal.textContent, hidden: refusal.hidden, field: field.className,
+    lines: byClass("log-entry").length, follow: byClass("log-follow")[0].hidden, pressed: byClass("log-re")[0].attrs["aria-pressed"],
+    streams: requests.filter((r) => r.startsWith("/api/logs/stream")).length, sent: requests.filter((r) => r.includes("regex=true")) }));
+})();
+"""))
+    assert "repeated group" in got["refusal"] and got["hidden"] is False
+    assert "invalid" in got["field"]
+    assert got["lines"] == 0 and got["follow"] is True and got["streams"] == 0
+    assert got["pressed"] == "true" and got["sent"]
+
+
+def test_v5_3_scrolling_up_pauses_the_tail_counts_the_new_lines_and_jump_to_live_shows_them(tmp_path):
+    got = _node_eval(_logs_script(_logs_answers(tmp_path), """
+(async () => {
+  Object.assign(logv, { src: ["dev-lumi", "box-deploy"], range: "24h", q: "" });
+  await renderLogs();
+  const before = logv.data.rows.length;
+  const pane = logv.ui.pane;
+  Object.assign(pane, { scrollHeight: 2000, scrollTop: 0, clientHeight: 400 });  // scrolled up
+  onLogScroll();
+  const chunk = ': following 2 sources\\n\\ndata: {"rows": [{"ts": "2026-11-10T15:00:01+02:00", "src": "dev-lumi", '
+    + '"service": null, "level": "ERROR", "logger": "lumi.brain", "message": "one", "traceback": [], "match": false}, '
+    + '{"ts": "2026-11-10T15:00:02+02:00", "src": "dev-lumi", "service": null, "level": "INFO", "logger": "lumi.x", '
+    + '"message": "two", "traceback": [], "match": false}]}\\n\\n: beat\\n\\ndata: {"rows": [{"ts": "2026-11-10T15:00:03+02:00", '
+    + '"src": "box-deploy", "service": null, "level": "INFO", "logger": null, "message": "three", "traceback": [], "match": false}, '
+    + '{"ts": "2026-11-10T15:00:03+02:00", "src": "dev-lumi", "service": null, "level": null, "logger": null, "message": "", '
+    + '"traceback": ["Traceback (most recent call last):", "ValueError: x"], "cont": true}]}\\n\\ndata: {"rows": [';
+  const cut = chunk.indexOf(": beat") + 3;  // two chunks, the second starting inside a comment
+  const a = sseSplit(chunk.slice(0, cut)), b = sseSplit(a.rest + chunk.slice(cut));
+  onLiveRows(a.rows); const first = texts("log-pill")[0];
+  onLiveRows(b.rows); const second = texts("log-pill")[0];
+  const paused = { pill: byClass("log-pill")[0].hidden, live: texts("log-live")[0], rows: logv.data.rows.length };
+  jumpToLive();
+  const two = logv.data.rows.find((r) => r.message === "two");
+  console.log(JSON.stringify({ before, first, second, paused, rest: b.rest, after: logv.data.rows.length,
+    pill: byClass("log-pill")[0].hidden, live: texts("log-live")[0], held: logv.heldN, twoTb: two.traceback,
+    shown: texts("log-msg").slice(-3), count: texts("log-count")[0], scroll: pane.scrollTop }));
+})();
+"""))
+    assert got["first"].startswith("Paused — 2 new lines") and "Jump to live" in got["first"]
+    assert got["second"].startswith("Paused — 3 new lines")  # a traceback's further lines are not a new line
+    assert got["paused"] == {"pill": False, "live": "Paused", "rows": got["before"]}  # held, not shown
+    assert got["rest"] == 'data: {"rows": ['  # an unfinished event waits for the next chunk
+    assert got["after"] == got["before"] + 3 and got["pill"] is True and got["live"] == "Live" and got["held"] == 0
+    assert got["twoTb"] == ["Traceback (most recent call last):", "ValueError: x"]  # joins its source's last line
+    one, two, three = got["shown"]
+    assert one == "one" and two.startswith("two") and "traceback · 2 lines" in two and three == "three"
+    assert got["count"] == f"{got['after']} lines" and got["scroll"] == 2000
+
+
+def test_v5_3_the_stream_closes_when_the_view_is_left_and_on_sign_out():
+    got = _node_eval("const logv = { stream: null, retry: null };\n" + _func("stopFollow") + """
+let aborted = 0, fired = 0;
+logv.stream = { abort: () => { aborted += 1; } };
+logv.retry = setTimeout(() => { fired += 1; }, 10);
+stopFollow();
+setTimeout(() => console.log(JSON.stringify({ aborted, fired, stream: logv.stream, retry: logv.retry })), 30);
+""")
+    assert got == {"aborted": 1, "fired": 0, "stream": None, "retry": None}
+    assert "stopFollow();" in _whole("logout")
+    view = _whole("renderView")
+    assert 'if (def.id !== "logs") stopFollow();' in view.split("await VIEWS")[0]  # before any view renders
+    assert "signal: ctl.signal" in _whole("followLogs") and "getReader()" in _whole("followLogs")
+    assert "EventSource" not in _js()  # the token stays in a header
+
+
+def test_v5_3_the_filters_ride_the_hash_and_a_lines_link_opens_its_moment():
+    got = _node_eval("const pad2 = (n) => String(n).padStart(2, '0');\n" + _consts("LOG_RANGES", "LOG_LEVELS")
+                     + _func("logQuery") + _func("logFilters") + _func("logParams") + _func("following")
+                     + _func("hashFor") + _func("logLink") + _func("parseHash") + """
+const f = { src: ["prod-lumi", "dev-ctr"], range: "custom", from: "2026-11-19T21:47:08+02:00", to: "2026-11-19T22:04:14+02:00",
+            level: "WARNING", logger: "lumi.tools", q: "time out|429", re: true, at: "" };
+const h = "#/server/logs" + logQuery(f);
+const ids = { server: ["health", "logs"], agent: [] };
+console.log(JSON.stringify({ h, back: logFilters(h), parsed: parseHash(h, ids, []),
+  link: logLink({ src: "prod-lumi", ts: "2026-11-20T08:30:29+02:00" }),
+  opened: logFilters("#/server/logs?src=prod-lumi&at=2026-11-20T08:30:29%2B02:00"),
+  old: [parseHash("#/server/logs?src=prod-lumi&at=1", ids, []), logFilters("#/server/logs?src=prod-lumi&at=1").at],
+  bare: logFilters("#/server/logs"), odd: logFilters("#/server/logs?range=2d&level=warn&re=true"),
+  api: [logParams({ src: ["prod-lumi"], at: "2026-11-20T08:30:29+02:00", range: "1h", level: "DEBUG" }),
+        logParams(f), logParams(f, true)],
+  follow: [following({ src: ["a"], range: "1h", at: "" }), following({ src: ["a"], range: "1h", at: "x" }),
+           following({ src: ["a"], range: "custom", at: "" }), following({ src: [], range: "1h", at: "" })] }));
+""")
+    assert got["h"] == ("#/server/logs?src=prod-lumi,dev-ctr&range=custom&from=2026-11-19T21:47:08%2B02:00"
+                        "&to=2026-11-19T22:04:14%2B02:00&level=WARNING&logger=lumi.tools&q=time%20out%7C429&re=1")
+    assert got["back"] == {
+        "src": ["prod-lumi", "dev-ctr"], "range": "custom", "from": "2026-11-19T21:47:08+02:00",
+        "to": "2026-11-19T22:04:14+02:00", "level": "WARNING", "logger": "lumi.tools", "q": "time out|429", "re": True,
+        "at": ""}  # the round trip
+    assert got["parsed"] == {"view": "logs"}
+    assert got["link"] == "#/server/logs?src=prod-lumi&at=2026-11-20T08:30:29%2B02:00"
+    assert got["opened"]["src"] == ["prod-lumi"] and got["opened"]["at"] == "2026-11-20T08:30:29+02:00"
+    assert got["old"] == [{"view": "logs"}, "1"]  # the v5.1 deep link still parses
+    assert got["bare"]["src"] is None and got["bare"]["range"] == "1h" and got["bare"]["level"] == "DEBUG"
+    assert got["odd"]["range"] == "1h" and got["odd"]["level"] == "WARNING" and got["odd"]["re"] is True
+    at, query, stream = got["api"]
+    assert at == "src=prod-lumi&at=2026-11-20T08%3A30%3A29%2B02%3A00"  # a moment needs no range
+    assert "range=custom&from=" in query and "level=WARNING" in query and "regex=true" in query
+    assert "range" not in stream and "from" not in stream and "q=time+out%7C429" in stream
+    assert got["follow"] == [True, False, False, False]
+
+
+def test_v5_3_logs_around_opens_the_explorer_on_the_incidents_span(tmp_path):
+    answers = _incident_answers(tmp_path)
+    got = _node_eval(_incident_script(answers, _consts("LOG_INSTANCE_SOURCES", "LOG_FIRST_SOURCES")
+                                      + _func("logDefaults") + _func("isoLocal") + _func("incidentLogs") + """
+let opened = null;
+const openLogs = (f) => { opened = f; };
+const panel = incidentPanel(one, Date.parse(one.end) + 60000);
+panel.all().find((n) => n.tag === "button" && n.textContent.includes("Logs around")).on.click();
+const ongoing = incidentLogs({ ...one, end: null, ongoing: true });
+console.log(JSON.stringify({ opened, start: one.start, end: one.end, ongoing: [ongoing.from, ongoing.to] }));
+"""))
+    f = got["opened"]
+    from datetime import datetime, timedelta
+
+    at = datetime.fromisoformat
+    assert f["src"] == ["dev-lumi", "dev-mood", "dev-tg-in", "dev-tg-out", "dev-ctr"]  # its instance's five
+    assert f["range"] == "custom" and f["at"] == "" and f["q"] == ""
+    assert at(f["from"]) == at(got["start"]) - timedelta(minutes=5)  # "±5 min", as the button says
+    assert at(f["to"]) == at(got["end"]) + timedelta(minutes=5)
+    assert got["ongoing"][1] == "" and at(got["ongoing"][0]) == at(got["start"]) - timedelta(minutes=5)  # until now
+
+
+def test_v5_3_an_opened_fold_takes_the_lines_between_its_neighbours():
+    got = _node_eval(_func("spliceGap") + """
+const A = { ts: "t1", src: "s", logger: "l", message: "a" }, B = { ts: "t5", src: "s", logger: "l", message: "b" };
+const gap = { gap: 3 };
+const rows = [A, gap, B];
+const line = (m, ts) => ({ ts, src: "s", logger: "l", message: m, match: false, at: false });
+const whole = spliceGap(rows, gap, A, B, { rows: [line("a0", "t1"), { ...A }, line("x", "t2"), line("y", "t3"), line("z", "t4"), { ...B }],
+                                          more: false });
+const cut = spliceGap(rows, gap, A, B, { rows: [line("y", "t3"), line("z", "t4"), { ...B }], more: true });
+console.log(JSON.stringify({ whole: whole.map((r) => r.message || `gap ${r.gap}`),
+                             cut: cut.map((r) => r.message || `gap ${r.gap}`) }));
+""")
+    assert got["whole"] == ["a", "x", "y", "z", "b"]  # the line at the neighbour's own second before it stays out
+    assert got["cut"] == ["a", "gap 1", "y", "z", "b"]  # a cut answer keeps the rest folded
+
+
+def test_v5_3_the_logs_view_spans_both_instances_and_the_old_controls_are_gone():
+    js = _js()
+    nav = js[js.index("const NAV = {"):js.index("const BODY")]
+    assert '{ id: "logs", label: "nav.views.logs", icon: "scroll", both: true, section: "logs" }' in nav
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert '<section id="logs" class="view" hidden></section>' in html
+    assert "log-lines" not in html and "log-go" not in js and "#log-" not in js
+    assert "logs: renderLogs" in js and "/api/logs?instance=" not in js  # the v2.10 form is the server's, kept for old callers
+    strings = _strings()
+    for r in ("1h", "6h", "24h", "custom"):  # the template keys the scan above can't see
+        assert _has(strings, f"logs.ranges.{r}")
+    assert _has(strings, "logs.from") and _has(strings, "logs.to")
+    assert "innerHTML" not in js

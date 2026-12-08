@@ -49,25 +49,7 @@
           <section id="services" class="view" hidden></section>
           <section id="usage" class="view" hidden></section>
           <section id="tools" class="view" hidden></section>
-          <section id="logs" class="view legacy" hidden>
-            <div class="controls">
-              <select id="log-source">
-                <option value="lumi">lumi.log</option>
-                <option value="telegram-inbound">telegram-inbound.log</option>
-                <option value="telegram-outbound">telegram-outbound.log</option>
-                <option value="container:server">container: server</option>
-                <option value="container:telegram-inbound">container: telegram-inbound</option>
-                <option value="container:telegram-outbound">container: telegram-outbound</option>
-              </select>
-              <select id="log-level"><option value="">all levels</option><option>INFO</option><option>WARNING</option>
-                <option>ERROR</option></select>
-              <input id="log-q" placeholder="filter text">
-              <select id="log-tail"><option>100</option><option selected>200</option><option>500</option>
-                <option>2000</option></select>
-              <button id="log-go" type="button">Show</button>
-            </div>
-            <pre id="log-lines" class="log"></pre>
-          </section>
+          <section id="logs" class="view" hidden></section>
           <section id="settings" class="view cfg-view" hidden></section>
           <section id="secrets" class="view cfg-view" hidden></section>
           <section id="sections" class="view legacy" hidden></section>

@@ -484,9 +484,6 @@ svg.chart { display: block; width: 100%; height: auto; max-height: 220px; }
 .legacy button:disabled { opacity: .45; cursor: default; }
 .legacy button.primary { border-color: var(--color-accent); color: var(--color-accent); }
 .legacy button.danger { border-color: var(--bad); color: var(--bad); }
-.legacy .log { background: var(--color-surface); border-radius: 8px; padding: 10px; overflow: auto; max-height: 70vh;
-  font: 12px/1.5 var(--mono); white-space: pre-wrap; }
-.legacy .log .ERROR, .legacy .log .CRITICAL { color: var(--bad); } .legacy .log .WARNING { color: var(--warn); }
 .legacy .error { color: var(--bad); }
 .legacy svg text { fill: var(--color-neutral-500); font-size: 10px; }
 .legacy svg rect.bar { fill: var(--color-accent); }
@@ -795,3 +792,94 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .ct-facts .v { font-family: var(--mono); color: var(--color-neutral-200); overflow-wrap: anywhere; }
 .load-spark { width: 100%; height: 18px; display: block; }
 .load-spark path { fill: none; stroke: var(--color-neutral-400); stroke-width: 1.2; vector-effect: non-scaling-stroke; }
+
+/* the Logs view (v5.3, design/v5/handoff/prototype/Logs.dc.html): the controls fixed above, the lines scrolled under
+   them; a level's color is its state (WARN amber, ERROR red), a match is the accent, prod's tag red */
+#logs.view { position: absolute; inset: 0; padding: 0; display: flex; flex-direction: column; font-size: 13px; }
+#logs > .state-loading, #logs > .state-error { margin: 20px 24px; }
+.log-controls { flex: none; display: flex; flex-direction: column; gap: 9px; padding: 12px 24px 10px;
+  border-bottom: 1px solid var(--color-divider); }
+.log-sources { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.log-group { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.log-group .inst-tag { margin-right: 2px; }
+.log-chip { height: 24px; padding: 0 8px; border-radius: 4px; border: 1px solid var(--color-divider); background: transparent;
+  color: var(--color-neutral-400); font: 11.5px var(--mono); cursor: pointer; white-space: nowrap; }
+.log-chip:hover { border-color: var(--color-neutral-500); }
+.log-chip[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text);
+  background: color-mix(in srgb, var(--color-accent) 14%, transparent); }
+.log-chip.absent { opacity: .55; }
+.log-row { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.log-seg .seg-opt { padding: 4px 9px; font-size: 12px; }
+.log-seg.lv .seg-opt { font: 11.5px var(--mono); }
+.lv-bar { width: 3px; height: 11px; border-radius: 1px; background: var(--color-neutral-500); }
+.lv-bar.debug { background: var(--color-neutral-700); } .lv-bar.warn { background: var(--warn); }
+.lv-bar.bad { background: var(--bad); }
+.log-custom { display: flex; gap: 8px; }
+.log-when { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--color-neutral-400); }
+.log-when .input { width: auto; min-height: 28px; padding: 3px 8px; font-size: 12px; }
+.log-logger.input { width: 150px; min-height: 28px; padding: 3px 8px; font: 12px var(--mono); }
+.log-find { flex: 1; min-width: 220px; max-width: 420px; display: flex; flex-direction: column; gap: 4px; }
+.log-search { position: relative; }
+.log-search > .icon { position: absolute; left: 9px; top: 7px; color: var(--color-neutral-500); }
+.log-search .input { min-height: 28px; padding: 3px 40px 3px 28px; font: 12px var(--mono); }
+.log-search .input.invalid { border-color: var(--bad); }
+.log-re { position: absolute; right: 4px; top: 4px; height: 20px; padding: 0 6px; border-radius: 3px; cursor: pointer;
+  border: 1px solid var(--color-divider); background: transparent; color: var(--color-neutral-400); font: 11px var(--mono); }
+.log-re[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text);
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent); }
+.log-refusal { margin: 0; font-size: 11.5px; color: var(--bad); }
+.log-count { align-self: center; font: 11.5px var(--mono); color: var(--color-neutral-400); white-space: nowrap; }
+.log-acts { margin-left: auto; display: flex; gap: 8px; }
+.log-acts .btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; font-size: 12px; }
+.log-live .dot { width: 7px; height: 7px; background: var(--color-neutral-500); }
+.log-live { color: var(--color-neutral-400); }
+.log-live.on { color: var(--color-text); border-color: color-mix(in srgb, var(--ok) 50%, transparent); }
+.log-live.on .dot { background: var(--ok); }
+.log-notes { display: flex; flex-wrap: wrap; gap: 4px 14px; font: 11px var(--mono); color: var(--color-neutral-500); }
+.log-notes span { display: flex; align-items: center; gap: 5px; }
+.log-body { flex: 1; min-height: 0; position: relative; }
+.log-pane { position: absolute; inset: 0; overflow: auto; padding: 6px 0 48px; font: 12px/20px var(--mono); }
+.log-pane .state-empty, .log-pane .state-error { margin: 24px; font-family: var(--font-body); }
+.log-loading { display: flex; align-items: center; gap: 8px; padding: 12px 24px; font: 12px var(--font-body);
+  color: var(--color-neutral-400); }
+.log-day { display: flex; align-items: center; gap: 10px; padding: 6px 24px 6px 36px; font: 10.5px var(--font-body);
+  letter-spacing: .08em; text-transform: uppercase; color: var(--color-neutral-500); }
+.log-day .rule { flex: 1; height: 1px; background: linear-gradient(to right, var(--color-divider), transparent); }
+.log-line { display: grid; grid-template-columns: 22px 62px 3px 62px 84px 108px minmax(0, 1fr); gap: 0 8px;
+  align-items: start; padding: 0 24px 0 8px; }
+.log-entry:hover .log-line { background: color-mix(in srgb, var(--color-text) 4%, transparent); }
+.log-entry.err .log-line { background: color-mix(in srgb, var(--bad) 5%, transparent); }
+.log-entry.hit .log-line, .log-entry.at .log-line { background: color-mix(in srgb, var(--color-accent) 7%, transparent); }
+.log-entry.at .log-line { box-shadow: inset 2px 0 0 var(--color-accent); }
+.log-link { height: 20px; padding: 0; border: 0; background: none; color: var(--color-neutral-600); cursor: pointer;
+  display: flex; align-items: center; }
+.log-link:hover { color: var(--color-accent); }
+.log-t { color: var(--color-neutral-500); }
+.log-mark { align-self: stretch; margin: 3px 0; border-radius: 1px; background: var(--color-neutral-500); }
+.log-mark.debug { background: var(--color-neutral-700); } .log-mark.warn { background: var(--warn); }
+.log-mark.bad { background: var(--bad); }
+.log-lvl { color: var(--color-neutral-500); } .log-lvl.warn { color: var(--warn); } .log-lvl.bad { color: var(--bad); }
+.log-src { color: var(--color-neutral-500); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log-lg { color: var(--color-neutral-400); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log-msg { white-space: pre-wrap; word-break: break-word; color: var(--color-text); }
+.log-entry.hit .log-msg { color: var(--color-text); }
+.log-msg mark { background: color-mix(in srgb, var(--color-accent) 38%, transparent); color: inherit; border-radius: 2px; }
+.log-tb-btn { display: inline-flex; align-items: center; gap: 3px; height: 17px; margin-left: 6px; padding: 0 6px;
+  border-radius: 3px; border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); background: none; color: var(--bad);
+  font: 11px var(--mono); cursor: pointer; vertical-align: 1px; }
+.log-tb { margin: 2px 24px 6px 203px; padding: 4px 10px; border-left: 2px solid var(--bad); border-radius: 0 4px 4px 0;
+  background: color-mix(in srgb, var(--bad) 6%, transparent); white-space: pre; overflow-x: auto;
+  color: var(--color-neutral-300); }
+.log-gap { display: flex; align-items: center; gap: 8px; width: 100%; height: 22px; padding: 0 24px 0 106px; border: 0;
+  background: none; color: var(--color-neutral-500); font: 11px var(--mono); cursor: pointer; text-align: left; }
+.log-gap:hover { color: var(--color-text); }
+.log-gap .rule { flex: 1; height: 0; border-top: 1px dashed var(--color-neutral-800); }
+.log-follow { display: flex; align-items: center; gap: 8px; padding: 6px 24px 0 106px; font: 11.5px var(--font-body);
+  color: var(--color-neutral-500); }
+.log-follow .dot { width: 6px; height: 6px; }
+.log-pill { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center;
+  gap: 8px; height: 30px; padding: 0 12px; border-radius: 15px; border: 1px solid var(--color-accent);
+  background: var(--color-surface); color: var(--color-text); box-shadow: var(--shadow-md); font-size: 12.5px; cursor: pointer; }
+.log-pill > .icon, .log-pill .jump { color: var(--color-accent); }
+.log-pill .jump { display: flex; align-items: center; gap: 4px; }
+.copy-field { position: fixed; top: -200px; left: 0; opacity: 0; }

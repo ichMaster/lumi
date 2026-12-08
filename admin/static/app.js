@@ -79,7 +79,7 @@ const NAV = {
       { id: "health", label: "nav.views.health", icon: "heartbeat", both: true, section: "health" },
       { id: "incidents", label: "nav.views.incidents", icon: "warning-diamond", both: true, section: "incidents" },
       { id: "containers", label: "nav.views.containers", icon: "cube", both: true, section: "services" },
-      { id: "logs", label: "nav.views.logs", icon: "scroll", section: "logs" }] },
+      { id: "logs", label: "nav.views.logs", icon: "scroll", both: true, section: "logs" }] },
     { name: "nav.groups.configuration", items: [
       { id: "settings", label: "nav.views.settings", icon: "sliders-horizontal", section: "settings" },
       { id: "secrets", label: "nav.views.secrets", icon: "key", section: "secrets" },
@@ -93,7 +93,7 @@ const NAV = {
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
       { id: "schedule", label: "nav.views.scheduleModels", icon: "calendar-blank", section: "sections" }] }],
 };
-const BODY = { logs: "#log-lines" };  // a section with fixed controls renders into its body
+const BODY = {};  // a section with fixed controls renders into its body (none since the v5.3 Logs view)
 
 function navItems() {
   return [...NAV.top, ...NAV.server.flatMap((g) => g.items), ...NAV.agent.flatMap((g) => g.items)];
@@ -251,7 +251,8 @@ function unreachableState(view, name) {
         t("common.unreachable.retry")),
       el("button", { class: "btn btn-secondary", type: "button", onclick: () => go("containers") }, icon("cube", 14),
         t("common.unreachable.containers")),
-      el("button", { class: "btn btn-secondary", type: "button", onclick: () => go("logs") }, icon("scroll", 14),
+      el("button", { class: "btn btn-secondary", type: "button",
+                     onclick: () => openLogs(logDefaults(name, LOG_INSTANCE_SOURCES)) }, icon("scroll", 14),
         t("common.unreachable.logs"))));
 }
 
@@ -444,7 +445,8 @@ function go(view, { push = true } = {}) {
   state.view = def.id;
   state.picker = false;
   savePrefs();
-  const h = hashFor(def.id, areaOf(def.id), state.agent) + incidentQuery(def.id);
+  const h = hashFor(def.id, areaOf(def.id), state.agent) + incidentQuery(def.id)
+    + (def.id === "logs" ? logQuery(logv) : "");
   if (location.hash !== h) {
     try { push ? history.pushState(null, "", h) : history.replaceState(null, "", h); } catch (e) { location.hash = h; }
   }
@@ -461,6 +463,12 @@ function applyHash() {
     const changed = id !== state.incident;
     state.incident = id;
     if (changed && state.view === "incidents") renderView(false);
+  }
+  if (target && target.view === "logs") {  // v5.3: the explorer's filters, a line's link (src + at)
+    const f = logFilters(location.hash);
+    const changed = logQuery(f) !== logQuery(logv);
+    if (changed) Object.assign(logv, f);
+    if (changed && state.view === "logs") renderView(true);
   }
   if (target && target.view !== state.view) go(target.view, { push: false });
 }
@@ -488,6 +496,7 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
 
 async function renderView(loading) {
   const def = viewDef(state.view);
+  if (def.id !== "logs") stopFollow();  // v5.3: the live tail lives only while its view is shown
   const section = $(`#${def.section}`);
   document.querySelectorAll(".view").forEach((s) => { s.hidden = s !== section; });
   const body = BODY[def.section] ? $(BODY[def.section]) : section;
@@ -663,7 +672,8 @@ function instanceCard(inst, alerts, incidents) {
         t("nav.views.health")),
       el("button", { class: "btn btn-ghost", type: "button", onclick: () => go("containers") }, icon("cube", 13),
         t("nav.views.containers")),
-      el("button", { class: "btn btn-ghost", type: "button", onclick: () => go("logs") }, icon("scroll", 13),
+      el("button", { class: "btn btn-ghost", type: "button",
+                     onclick: () => openLogs(logDefaults(inst.name, LOG_INSTANCE_SOURCES)) }, icon("scroll", 13),
         t("nav.views.logs"))));
 }
 
@@ -1030,7 +1040,8 @@ function incidentPanel(inc, now) {
         el("h2", {}, t("overview.bannerRed", { check: (inc.checks || [])[0] || "?", detail: inc.first_detail || "" })),
         el("div", { class: "meta" }, incidentMeta(inc))),
       el("div", { class: "inc-actions" },
-        el("button", { class: "btn btn-primary", type: "button", onclick: () => toInstance("logs") }, icon("scroll", 14),
+        el("button", { class: "btn btn-primary", type: "button", onclick: () => openLogs(incidentLogs(inc)) },
+          icon("scroll", 14),
           t("incidents.logsAround", { time: time(inc.start).slice(0, 5) })),
         el("button", { class: "btn btn-secondary", type: "button", onclick: () => toInstance("containers") }, icon("cube", 14),
           `lumi-${inc.instance}-${service}`),
@@ -1551,14 +1562,549 @@ async function renderTools() {
   $("#tools").replaceChildren(el("div", { class: "u" }, toolbar, table, detail));
 }
 
+// --- the Logs view (v5.3 LUMI-355, design/v5/handoff/prototype/Logs.dc.html) ----------------------------------------
+// Every log on the box in one list: the sources chosen by chip (each instance's five, the box's two), merged by time
+// and filtered on the server (/api/logs, LUMI-352); the matches with their ±2 lines and the hidden runs folded, each
+// fold opened on a click; the tracebacks folded; each line's link. The live tail (/api/logs/stream) is read with fetch
+// and a stream reader, so the token stays in a header; scrolling up pauses it and counts what waits. The filters live
+// in the hash; the stream is closed when the view is left and on sign-out (stopFollow, the v5.2 rule for timers).
+const LOG_RANGES = ["1h", "6h", "24h", "custom"];
+// A level is a floor: DEBUG shows every line, WARN (WARNING) the warnings and the errors.
+const LOG_LEVELS = ["DEBUG", "INFO", "WARNING", "ERROR"];
+const LOG_TONE = { DEBUG: "debug", INFO: "info", WARNING: "warn", ERROR: "bad", CRITICAL: "bad" };
+// An instance's five sources (admin/logs.py INSTANCE_SOURCES); the rail opens the design's three files.
+const LOG_INSTANCE_SOURCES = ["lumi", "mood", "tg-in", "tg-out", "ctr"];
+const LOG_FIRST_SOURCES = ["lumi", "mood", "tg-in"];
+// The most lines the list keeps while it follows (the API's own cap on one answer).
+const LOG_KEEP = 2000;
+// A row → its node, so a traceback opened or continued redraws one line, and the moment a link opens is scrolled to.
+const LOG_NODE = new WeakMap();
+const logv = {
+  src: null, range: "1h", from: "", to: "", level: "DEBUG", logger: "", q: "", re: false, at: "",
+  sources: null, data: null, refusal: "", seq: 0, ui: null,
+  stream: null, retry: null, streamNote: "", paused: false, manual: false, held: [], heldN: 0,
+};
+
+function logDefaults(instance, names = LOG_FIRST_SOURCES) {  // a fresh explorer on one instance's sources
+  return { src: names.map((n) => `${instance}-${n}`), range: "1h", from: "", to: "", level: "DEBUG", logger: "", q: "",
+           re: false, at: "" };
+}
+
+// The filters → the hash's query ("?src=prod-lumi,dev-lumi&q=timeout&re=1"); a default is left out, so a line's link is
+// "?src=prod-lumi&at=<time>". A comma and a colon stay readable; the "+" of a time's offset is encoded.
+function logQuery(f) {
+  const enc = (v) => encodeURIComponent(v).replace(/%2C/g, ",").replace(/%3A/g, ":");
+  const parts = [];
+  if (f.src && f.src.length) parts.push(`src=${enc(f.src.join(","))}`);
+  if (f.range && f.range !== "1h") parts.push(`range=${f.range}`);
+  if (f.range === "custom" && f.from) parts.push(`from=${enc(f.from)}`);
+  if (f.range === "custom" && f.to) parts.push(`to=${enc(f.to)}`);
+  if (f.level && f.level !== "DEBUG") parts.push(`level=${f.level}`);
+  if (f.logger) parts.push(`logger=${enc(f.logger)}`);
+  if (f.q) parts.push(`q=${enc(f.q)}`);
+  if (f.re) parts.push("re=1");
+  if (f.at) parts.push(`at=${enc(f.at)}`);
+  return parts.length ? `?${parts.join("&")}` : "";
+}
+
+// The hash's query → the filters; a missing or unknown value → its default (src: null = none chosen yet).
+function logFilters(hash) {
+  const p = new URLSearchParams(String(hash || "").split("?").slice(1).join("?"));
+  const src = p.get("src"), from = p.get("from") || "", to = p.get("to") || "";
+  const range = LOG_RANGES.includes(p.get("range")) ? p.get("range") : from || to ? "custom" : "1h";
+  const level = (p.get("level") || "").toUpperCase();
+  return { src: src === null ? null : src.split(",").map((s) => s.trim()).filter(Boolean), range,
+           from: range === "custom" ? from : "", to: range === "custom" ? to : "",
+           level: level === "WARN" ? "WARNING" : LOG_LEVELS.includes(level) ? level : "DEBUG",
+           logger: p.get("logger") || "", q: p.get("q") || "", re: ["1", "true"].includes(p.get("re")),
+           at: p.get("at") || "" };
+}
+
+function logParams(f, stream = false) {  // the filters → the API's query (the stream's: no range, no moment)
+  const p = new URLSearchParams({ src: (f.src || []).join(",") });
+  if (!stream && f.at) p.set("at", f.at);
+  else if (!stream) {
+    p.set("range", f.range);
+    if (f.range === "custom" && f.from) p.set("from", f.from);
+    if (f.range === "custom" && f.to) p.set("to", f.to);
+  }
+  if (f.level && f.level !== "DEBUG") p.set("level", f.level);
+  if (f.logger) p.set("logger", f.logger);
+  if (f.q) p.set("q", f.q);
+  if (f.q && f.re) p.set("regex", "true");
+  return p.toString();
+}
+
+// The live tail runs on the newest lines only: a named range, no moment, a source chosen, no refusal.
+function following(f = logv) { return !f.at && f.range !== "custom" && !!(f.src && f.src.length) && !f.refusal; }
+
+function isoLocal(ms) {  // a moment as an ISO time in the browser's zone with its offset ("2026-11-19T21:47:08+02:00")
+  const d = new Date(ms), off = -d.getTimezoneOffset(), a = Math.abs(off);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${clock(d)}`
+    + `${off < 0 ? "-" : "+"}${pad2(Math.floor(a / 60))}:${pad2(a % 60)}`;
+}
+
+function inputTime(iso) {  // an ISO time → a datetime-local field's value (local, to the minute); none → ""
+  const ms = Date.parse(iso || "");
+  return Number.isNaN(ms) ? "" : isoLocal(ms).slice(0, 16);
+}
+
+// "Logs around" an incident: its instance's five sources from five minutes before its start to five after its end (an
+// ongoing one: until now).
+function incidentLogs(inc) {
+  const pad = 5 * 60000;
+  return { ...logDefaults(inc.instance, LOG_INSTANCE_SOURCES), range: "custom",
+           from: isoLocal(Date.parse(inc.start) - pad), to: inc.end ? isoLocal(Date.parse(inc.end) + pad) : "" };
+}
+
+function openLogs(f) {  // the explorer opened on these filters
+  Object.assign(logv, f);
+  if (state.view === "logs") { setLogsHash(); renderView(true); } else go("logs");
+}
+
+function setLogsHash() {
+  if (state.view !== "logs") return;
+  try { history.replaceState(null, "", hashFor("logs", "server", state.agent) + logQuery(logv)); } catch (e) { /* a convenience */ }
+}
+
+function logLink(r) { return hashFor("logs", "server", "") + logQuery({ src: [r.src], at: r.ts }); }
+
+// One stream's text so far → the rows of its whole events and the unfinished rest. A comment (": following N sources",
+// ": beat") carries no rows; a broken event is skipped.
+function sseSplit(buf) {
+  const parts = buf.split("\n\n");
+  const rest = parts.pop();
+  const rows = [];
+  for (const ev of parts) {
+    const data = ev.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trimStart()).join("\n");
+    if (!data) continue;
+    try { rows.push(...(JSON.parse(data).rows || [])); } catch (e) { /* skipped */ }
+  }
+  return { rows, rest };
+}
+
+function logDay(iso) {  // "Friday · 2026-11-20" — the browser's local day
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso || "");
+  return `${d.toLocaleDateString("en-US", { weekday: "long" })} · ${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+// A message cut into plain and matched pieces (the text, or the regex, case ignored); a pattern JS can't read: unmarked.
+function markParts(text, q, re) {
+  const s = String(text ?? "");
+  if (!q) return [{ t: s, hit: false }];
+  let rx;
+  try { rx = new RegExp(re ? q : q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"); } catch (e) { return [{ t: s, hit: false }]; }
+  const out = [];
+  let last = 0, m;
+  while ((m = rx.exec(s)) && out.length < 200) {
+    if (!m[0]) { rx.lastIndex += 1; continue; }
+    if (m.index > last) out.push({ t: s.slice(last, m.index), hit: false });
+    out.push({ t: m[0], hit: true });
+    last = m.index + m[0].length;
+  }
+  if (last < s.length || !out.length) out.push({ t: s.slice(last), hit: false });
+  return out;
+}
+
+function logSrcLabel(r) {  // "prod/lumi"; a container line by its service ("dev/server"); the box's ("box/deploy")
+  const [group, ...rest] = String(r.src || "").split("-");
+  return `${group}/${r.service || rest.join("-")}`;
+}
+
+function tracebackOpen(r) { return r.open ?? !!(r.match || r.at); }  // a match's and the moment's open by default
+
+function logLine(r, f) {
+  const tb = r.traceback || [];
+  const open = tb.length > 0 && tracebackOpen(r);
+  const tone = LOG_TONE[r.level] || "";
+  const node = el("div", { class: `log-entry${r.match ? " hit" : ""}${r.at ? " at" : ""}${tone === "bad" ? " err" : ""}` },
+    el("div", { class: "log-line" },
+      el("button", { class: "log-link", type: "button", title: t("logs.copyLink"), "aria-label": t("logs.copyLink"),
+                     onclick: () => copyLogLink(r) }, icon("link-simple", 13)),
+      el("span", { class: "log-t", title: r.ts }, clock(new Date(r.ts))),
+      el("span", { class: `log-mark ${tone}`.trim() }),
+      el("span", { class: `log-lvl ${tone}`.trim() }, r.level === "WARNING" ? "WARN" : r.level || ""),
+      el("span", { class: "log-src", title: r.src }, logSrcLabel(r)),
+      el("span", { class: "log-lg", title: r.logger || "" }, r.logger || ""),
+      el("span", { class: "log-msg" },
+        markParts(r.message, r.match ? f.q : "", f.re).map((p) => (p.hit ? el("mark", {}, p.t) : p.t)),
+        tb.length ? el("button", { class: "log-tb-btn", type: "button", "aria-expanded": String(open),
+                                   onclick: () => toggleTraceback(r) },
+          icon(open ? "caret-down" : "caret-right", 11), plural("logs.traceback", tb.length, { n: tb.length })) : "")),
+    open ? el("div", { class: "log-tb" }, tb.join("\n")) : "");
+  LOG_NODE.set(r, node);
+  return node;
+}
+
+function logDaySep(text) { return el("div", { class: "log-day" }, text, el("span", { class: "rule" })); }
+
+function logGap(g) {
+  return el("button", { class: "log-gap", type: "button", title: t("logs.showHidden"), onclick: () => openGap(g) },
+    icon("dots-three", 14), plural("logs.linesHidden", g.gap, { n: g.gap }), el("span", { class: "rule" }));
+}
+
+function logListNodes(rows, f) {  // the rows → the list: a date line where the day turns, the lines, the folds
+  const out = [];
+  let day = null;
+  for (const r of rows) {
+    if ("gap" in r) { out.push(logGap(r)); continue; }
+    const d = logDay(r.ts);
+    if (d !== day) { out.push(logDaySep(d)); day = d; }
+    out.push(logLine(r, f));
+  }
+  return out;
+}
+
+function logCountText(data, f) {  // "12 matches · ±2 lines", "340 lines", "101 lines around 08:30:29"; "· more …" when cut
+  const n = data.rows.filter((r) => !("gap" in r)).length;
+  const base = f.at ? plural("logs.around", n, { n, time: clock(new Date(data.at || f.at)) })
+    : f.q ? plural("logs.matches", data.matches, { n: data.matches }) : plural("logs.lines", n, { n });
+  return data.more ? `${base} · ${t("logs.more")}` : base;
+}
+
+// A fold opened: the answer's lines between the fold's two neighbours take its place (a cut answer keeps the rest
+// folded above them).
+function spliceGap(rows, gap, before, after, answer) {
+  const key = (r) => `${r.ts}|${r.src}|${r.logger}|${r.message}`;
+  const got = (answer.rows || []).filter((r) => !("gap" in r));
+  const lo = before ? got.findIndex((r) => key(r) === key(before)) + 1 : 0;
+  let hi = after ? got.findIndex((r, j) => j >= lo && key(r) === key(after)) : got.length;
+  if (hi < 0) hi = got.length;
+  const lines = got.slice(lo, hi).map((r) => ({ ...r, match: false, at: false }));
+  const rest = gap.gap - lines.length;
+  const i = rows.indexOf(gap);
+  return [...rows.slice(0, i), ...(answer.more && rest > 0 ? [{ gap: rest }] : []), ...lines, ...rows.slice(i + 1)];
+}
+
+function lineNear(rows, i, step) {  // the nearest line before (-1) or after (1) the row at i
+  for (let j = i + step; j >= 0 && j < rows.length; j += step) if (!("gap" in rows[j])) return rows[j];
+  return null;
+}
+
+async function logsGet(path) {  // an answer, or the explorer's refusal (422: a pattern, a source or a time it won't take)
+  const resp = await fetch(path, { headers: { Authorization: `Bearer ${state.token}` } });
+  if (resp.status === 401) { logout(t("signin.refused")); throw new Error("401"); }
+  const body = await resp.json().catch(() => ({}));
+  if (resp.status === 422) return { refusal: typeof body.detail === "string" ? body.detail : t("logs.refused") };
+  if (!resp.ok) throw new Error(body.detail || `HTTP ${resp.status}`);
+  return { data: body };
+}
+
+async function openGap(g) {
+  const data = logv.data;
+  const i = data ? data.rows.indexOf(g) : -1;
+  if (i < 0) return;
+  const before = lineNear(data.rows, i, -1), after = lineNear(data.rows, i, 1);
+  const f = { ...logv, q: "", re: false, at: "", range: "custom", from: before ? before.ts : data.from,
+              to: after ? after.ts : data.to };
+  let got;
+  try { got = await logsGet(`/api/logs?${logParams(f)}`); } catch (e) {
+    if (e.message !== "401") showToast(e.message, "bad");
+    return;
+  }
+  if (got.refusal) { showToast(got.refusal, "bad"); return; }
+  if (logv.data !== data) return;
+  data.rows = spliceGap(data.rows, g, before, after, got.data);
+  drawLogRows();
+}
+
+function toggleTraceback(r) {
+  r.open = !tracebackOpen(r);
+  redrawLine(r);
+}
+
+function redrawLine(r) {
+  const old = LOG_NODE.get(r);
+  if (old) old.replaceWith(logLine(r, logv));
+}
+
+async function copyText(text) {  // the clipboard API wants a secure context; the panel is plain http on the LAN
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+  } catch (e) { /* the selected field below */ }
+  const field = el("textarea", { class: "copy-field", readonly: "" }, text);
+  document.body.append(field);
+  field.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  field.remove();
+  return ok;
+}
+
+async function copyLogLink(r) {
+  const url = `${location.origin}${location.pathname}${logLink(r)}`;
+  if (await copyText(url)) showToast(t("logs.linkCopied"));
+  else showToast(t("logs.linkByHand", { url }), "bad");
+}
+
+async function downloadLogs() {
+  if (!logv.src || !logv.src.length) return;
+  const resp = await fetch(`/api/logs.txt?${logParams(logv)}`, { headers: { Authorization: `Bearer ${state.token}` } })
+    .catch(() => null);
+  if (!resp || !resp.ok) { showToast(t("logs.downloadFailed"), "bad"); return; }
+  const name = (/filename="([^"]+)"/.exec(resp.headers.get("Content-Disposition") || "") || [])[1] || "lumi-logs.txt";
+  const url = URL.createObjectURL(await resp.blob());
+  const a = el("a", { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(t("logs.downloaded", { name }));
+}
+
+// The live tail. The server ends a tail after an hour: it is opened again at once; a refused or broken one is tried
+// again later, its reason on the follow line.
+function stopFollow() {
+  if (logv.stream) { logv.stream.abort(); logv.stream = null; }
+  clearTimeout(logv.retry);
+  logv.retry = null;
+}
+
+async function followLogs() {
+  stopFollow();
+  if (!following() || !logv.data) return;
+  const ctl = new AbortController();
+  logv.stream = ctl;
+  let wait = 1000, note = "";
+  try {
+    const resp = await fetch(`/api/logs/stream?${logParams(logv, true)}`,
+                             { headers: { Authorization: `Bearer ${state.token}` }, signal: ctl.signal });
+    if (resp.status === 401) { logout(t("signin.refused")); return; }
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => ({}));
+      note = typeof body.detail === "string" ? body.detail : `HTTP ${resp.status}`;
+      wait = 30000;
+    } else {
+      setStreamNote("");
+      const reader = resp.body.getReader(), dec = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const got = sseSplit(buf + dec.decode(value, { stream: true }));
+        buf = got.rest;
+        if (got.rows.length) onLiveRows(got.rows);
+      }
+    }
+  } catch (e) {
+    if (ctl.signal.aborted) return;
+    note = e.message || "network error";
+    wait = 10000;
+  }
+  if (logv.stream !== ctl) return;  // closed or replaced meanwhile
+  logv.stream = null;
+  setStreamNote(note ? t("logs.streamOff", { detail: note, s: Math.round(wait / 1000) }) : "");
+  logv.retry = setTimeout(() => {
+    logv.retry = null;
+    if (state.view === "logs" && !$("#app").hidden) followLogs();
+  }, wait);
+}
+
+function setStreamNote(text) { logv.streamNote = text; drawLive(); }
+
+function logAtEnd(pane) { return !pane || pane.scrollHeight - pane.scrollTop - pane.clientHeight < 24; }
+
+function onLiveRows(rows) {  // new lines: shown at the end while following, held and counted while paused
+  if (!logv.data || !rows.length) return;
+  if (!logv.paused && !logAtEnd(logv.ui && logv.ui.pane)) logv.paused = true;  // scrolled up before the event came
+  if (logv.paused) {
+    logv.held.push(...rows);
+    logv.heldN += rows.filter((r) => !r.cont).length;
+    if (logv.held.length > LOG_KEEP) logv.held = logv.held.slice(-LOG_KEEP);
+    drawLive();
+    return;
+  }
+  appendLogRows(rows);
+}
+
+function appendLogRows(rows) {
+  const data = logv.data, ui = logv.ui;
+  let last = lineNear(data.rows, data.rows.length, -1);
+  if (!last) ui.list.replaceChildren();  // the "no lines" state gives way
+  for (const r of rows) {
+    if (r.cont) {  // a traceback's further lines: added to the last line of its source
+      let parent = null;
+      for (let j = data.rows.length - 1; j >= 0 && !parent; j -= 1) {
+        if (!("gap" in data.rows[j]) && data.rows[j].src === r.src) parent = data.rows[j];
+      }
+      if (parent) { parent.traceback = [...(parent.traceback || []), ...(r.traceback || [])]; redrawLine(parent); }
+      continue;
+    }
+    if (!last || logDay(last.ts) !== logDay(r.ts)) ui.list.append(logDaySep(logDay(r.ts)));
+    data.rows.push(r);
+    if (r.match) data.matches += 1;
+    ui.list.append(logLine(r, logv));
+    last = r;
+  }
+  if (data.rows.length > LOG_KEEP + 200) { data.rows = data.rows.slice(-LOG_KEEP); drawLogRows(); } else drawCount();
+  ui.pane.scrollTop = ui.pane.scrollHeight;
+}
+
+function jumpToLive() {
+  const held = logv.held;
+  Object.assign(logv, { paused: false, manual: false, held: [], heldN: 0 });
+  if (held.length) appendLogRows(held);
+  else if (logv.ui) logv.ui.pane.scrollTop = logv.ui.pane.scrollHeight;
+  drawLive();
+}
+
+function onLogScroll() {  // scrolling up pauses the tail; back at the end it follows again (unless paused by the button)
+  const pane = logv.ui && logv.ui.pane;
+  if (!pane || !following() || !logv.data) return;
+  const atEnd = logAtEnd(pane);
+  if (!atEnd && !logv.paused) { logv.paused = true; drawLive(); } else if (atEnd && logv.paused && !logv.manual) jumpToLive();
+}
+
+function toggleLive() {  // Live ⇄ Paused; on a moment or a custom range: back to the newest lines, followed
+  if (!following()) { setLog({ at: "", range: logv.range === "custom" ? "1h" : logv.range }); return; }
+  if (logv.paused) jumpToLive();
+  else { Object.assign(logv, { paused: true, manual: true }); drawLive(); }
+}
+
+function drawLive() {
+  const ui = logv.ui;
+  if (!ui) return;
+  const tail = following() && !!logv.data;  // the follow line and the pill wait for the lines; the button does not
+  const on = following() && !logv.paused;
+  ui.live.className = `btn btn-secondary log-live${on ? " on" : ""}`;
+  ui.live.replaceChildren(el("span", { class: "dot" }), t(on ? "logs.live" : "logs.pausedLabel"));
+  ui.follow.hidden = !tail;
+  const n = (logv.src || []).length;
+  ui.follow.replaceChildren(el("span", { class: `dot ${logv.streamNote ? "warn" : "ok"}` }),
+    logv.streamNote || plural("logs.following", n, { n }));
+  ui.pill.hidden = !(tail && logv.paused);
+  ui.pill.replaceChildren(icon("pause", 14), plural("logs.paused", logv.heldN, { n: logv.heldN }),
+    el("span", { class: "jump" }, t("logs.jumpToLive"), icon("arrow-down", 13)));
+}
+
+function drawCount() {
+  if (logv.ui) logv.ui.count.textContent = logv.data ? logCountText(logv.data, logv) : "";
+}
+
+function drawRefusal() {  // a refusal under the text field (a pattern the server won't run, a time it can't read)
+  const ui = logv.ui;
+  ui.refusal.hidden = !logv.refusal;
+  ui.refusal.textContent = logv.refusal;
+  ui.search.classList.toggle("invalid", !!logv.refusal);
+}
+
+function drawLogRows() {
+  const ui = logv.ui, data = logv.data;
+  ui.list.replaceChildren(...(data.rows.length ? logListNodes(data.rows, logv)
+    : [emptyState("scroll", t("logs.noLines"), t(logv.q ? "logs.noMatchesSub" : "logs.noLinesSub"))]));
+  const notes = Object.entries(data.notes || {});
+  ui.notes.hidden = !notes.length;
+  ui.notes.replaceChildren(...notes.map(([src, note]) => el("span", {}, icon("info", 12), `${src}: ${note}`)));
+  drawCount();
+  drawLive();
+}
+
+function setLog(patch, reload = true) {  // a filter changed: into the hash, then the lines again (a range: the frame too)
+  Object.assign(logv, patch);
+  setLogsHash();
+  if (reload && "range" in patch) renderLogs();
+  else if (reload) loadLogs();
+}
+
+function logsFrame() {
+  const groups = (logv.sources && logv.sources.groups) || [];
+  const order = groups.flatMap((g) => g.sources.map((s) => s.id));
+  const toggle = (id, node) => {
+    const on = logv.src.includes(id);
+    node.setAttribute("aria-pressed", String(!on));
+    setLog({ src: order.filter((x) => (x === id ? !on : logv.src.includes(x))) });
+  };
+  const chip = (s) => el("button", { class: `log-chip${s.present === false ? " absent" : ""}`, type: "button",
+    "aria-pressed": String(logv.src.includes(s.id)), title: s.present === false ? t("logs.absent") : s.id,
+    onclick: (ev) => toggle(s.id, ev.currentTarget) }, s.label);
+  const sources = el("div", { class: "log-sources", role: "group", "aria-label": t("logs.sourcesLabel") },
+    groups.map((g) => el("div", { class: "log-group" },
+      el("span", { class: `inst-tag ${g.prod ? "prod" : g.group === PANEL_GROUP ? "box" : ""}`.trim() }, g.group),
+      g.sources.map(chip))));
+  const radio = (name, value, on, pick, ...label) => el("label", { class: "seg-opt" }, el("input", { type: "radio", name,
+    value, ...(on ? { checked: "" } : {}), onchange: pick }), ...label);
+  const range = el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("logs.rangeLabel") },
+    LOG_RANGES.map((r) => radio("log-range", r, r === logv.range, () => setLog({ range: r, at: "",
+      ...(r === "custom" && !logv.from ? { from: isoLocal(Date.now() - 3600000) } : {}) }), t(`logs.ranges.${r}`))));
+  const when = (key) => el("label", { class: "log-when" }, t(`logs.${key}`), el("input", { class: "input mono",
+    type: "datetime-local", value: inputTime(logv[key]),
+    onchange: (ev) => setLog({ [key]: ev.target.value ? isoLocal(Date.parse(ev.target.value)) : "" }) }));
+  const custom = el("div", { class: "log-custom", ...(logv.range === "custom" ? {} : { hidden: "" }) },
+    when("from"), when("to"));
+  const level = el("div", { class: "seg log-seg lv", role: "radiogroup", "aria-label": t("logs.levelLabel") },
+    LOG_LEVELS.map((v) => radio("log-level", v, v === logv.level, () => setLog({ level: v }),
+      el("span", { class: `lv-bar ${LOG_TONE[v]}` }), v === "WARNING" ? "WARN" : v)));
+  const logger = el("input", { class: "input mono log-logger", value: logv.logger, placeholder: t("logs.logger"),
+    "aria-label": t("logs.loggerLabel"), onchange: (ev) => setLog({ logger: ev.target.value.trim() }) });
+  const search = el("input", { class: "input mono", value: logv.q, placeholder: t("logs.search"),
+    "aria-label": t("logs.searchLabel"), onchange: (ev) => setLog({ q: ev.target.value }) });
+  const re = el("button", { class: "log-re", type: "button", "aria-pressed": String(logv.re), title: t("logs.regex"),
+    onclick: (ev) => { ev.currentTarget.setAttribute("aria-pressed", String(!logv.re)); setLog({ re: !logv.re }, !!logv.q); } },
+    ".*");
+  const refusal = el("p", { class: "log-refusal", role: "alert", hidden: "" });
+  const count = el("span", { class: "log-count" });
+  const live = el("button", { class: "btn btn-secondary log-live", type: "button", onclick: toggleLive });
+  const download = el("button", { class: "btn btn-secondary", type: "button", onclick: downloadLogs },
+    icon("download-simple", 14), t("logs.download"));
+  const notes = el("div", { class: "log-notes", hidden: "" });
+  const list = el("div", { class: "log-list" });
+  const follow = el("div", { class: "log-follow", hidden: "" });
+  const pane = el("div", { class: "log-pane", onscroll: onLogScroll }, list, follow);
+  const pill = el("button", { class: "log-pill", type: "button", hidden: "", onclick: jumpToLive });
+  logv.ui = { list, follow, pane, pill, count, live, refusal, search, notes };
+  $("#logs").replaceChildren(
+    el("div", { class: "log-controls" }, sources,
+      el("div", { class: "log-row" }, range, custom, level, logger,
+        el("div", { class: "log-find" }, el("div", { class: "log-search" }, icon("magnifying-glass", 14), search, re),
+          refusal),
+        count, el("div", { class: "log-acts" }, live, download)),
+      notes),
+    el("div", { class: "log-body" }, pane, pill));
+}
+
+async function loadLogs() {
+  stopFollow();
+  const ui = logv.ui, seq = ++logv.seq;
+  Object.assign(logv, { data: null, refusal: "", paused: false, manual: false, held: [], heldN: 0, streamNote: "" });
+  drawRefusal();
+  drawCount();
+  drawLive();
+  ui.notes.hidden = true;
+  if (!logv.src.length) {
+    ui.list.replaceChildren(emptyState("scroll", t("logs.chooseTitle"), t("logs.chooseSub")));
+    return;
+  }
+  ui.list.replaceChildren(el("div", { class: "log-loading" }, icon("circle-notch", 14, "spin"), t("logs.loading")));
+  let got;
+  try {
+    got = await logsGet(`/api/logs?${logParams(logv)}`);
+  } catch (e) {
+    if (e.message !== "401" && seq === logv.seq) ui.list.replaceChildren(errorState(t("nav.views.logs"), e.message));
+    return;
+  }
+  if (seq !== logv.seq || state.view !== "logs") return;  // a newer query, or another view
+  if (got.refusal) {
+    logv.refusal = got.refusal;
+    drawRefusal();
+    ui.list.replaceChildren();
+    drawLive();
+    return;
+  }
+  logv.data = got.data;
+  drawLogRows();
+  const at = logv.data.rows.find((r) => r.at);
+  const node = at && LOG_NODE.get(at);
+  if (node && node.scrollIntoView) node.scrollIntoView({ block: "center" });
+  else ui.pane.scrollTop = ui.pane.scrollHeight;
+  followLogs();
+}
+
 async function renderLogs() {
-  const q = new URLSearchParams({ instance: state.instance, source: $("#log-source").value, level: $("#log-level").value,
-                                  q: $("#log-q").value, tail: $("#log-tail").value });
-  const data = await api(`/api/logs?${q}`);
-  const pre = $("#log-lines");
-  pre.replaceChildren(...data.lines.map((l) => el("div", { class: l.level || "" },
-    l.time ? `${l.date} ${l.time} ${l.level} ${l.source}: ${l.message}` : l.message)));
-  pre.scrollTop = pre.scrollHeight;
+  stopFollow();
+  if (!logv.sources) logv.sources = await api("/api/logs/sources");
+  if (state.view !== "logs") return;
+  if (logv.src === null) { logv.src = logDefaults(state.instance).src; setLogsHash(); }
+  logsFrame();
+  await loadLogs();
 }
 
 // --- v2.11 configure, restyled in v5.1 as the design draws it (design/v5/handoff/prototype/Configuration.dc.html) --
@@ -2140,6 +2686,7 @@ function logout(reason) {
   state.token = "";
   clearInterval(ticker);
   clearInterval(countdown);
+  stopFollow();  // v5.3: the live tail closes with the timers
   $("#app").hidden = true; $("#login").hidden = false;
   loginMessage(reason || "");
 }
@@ -2170,6 +2717,7 @@ async function enterApp() {
   if (target && target.agent) state.agent = target.agent;
   state.view = viewDef((target && target.view) || prefs.view || "overview").id;
   if (state.view === "incidents") state.incident = hashId(location.hash);
+  if (target && target.view === "logs") Object.assign(logv, logFilters(location.hash));
   try { await refreshData(); } catch (e) { if (e.message === "401") return; }
   clearInterval(ticker);
   ticker = setInterval(tick, REFRESH_MS);
@@ -2202,7 +2750,6 @@ $("#theme").addEventListener("click", () => {
   savePrefs();
   applyTheme();
 });
-$("#log-go").addEventListener("click", refresh);
 
 async function start() {
   try {
