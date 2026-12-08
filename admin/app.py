@@ -43,6 +43,7 @@ from admin import readers as rd
 from admin import rules as rl
 from admin import samples as sm
 from admin import usage as us
+from admin import watchers as wt
 from admin.alerts import Alerts
 from admin.audit import AUDIT_FILE, Audit
 from admin.registry import AdminConfig
@@ -91,8 +92,10 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                background: bool = True, proc: Path = Path("/proc"), audit: Audit | None = None,
                alerts: Alerts | None = None, rollups: us.Rollups | None = None,
                samples: sm.Samples | None = None, log_poll_s: float = 1.0,
-               log_stream_max_s: float = 3600.0) -> FastAPI:
+               log_stream_max_s: float = 3600.0, watchers: wt.Watchers | None = None) -> FastAPI:
     audit = audit or Audit(cfg.home / AUDIT_FILE, clock=clock)
+    # v5.4 (LUMI-358): the four watchers — run after each health run; the panel's own writes teach the outside one
+    watchers = watchers or wt.Watchers(cfg, audit, runner, clock=clock, redact=lambda text: redact_logs(text))
     rollups = rollups or us.Rollups(cfg.home, cfg.instances, clock=clock)  # v5.1: the usage + tool rollups
     samples = samples or sm.Samples(cfg.home, runner, cfg.instances, clock=clock, proc=proc)  # v5.2: the containers
     @contextlib.asynccontextmanager
@@ -107,6 +110,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     app = FastAPI(title="Lumi admin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.samples = samples
     app.state.audit = audit  # v5.4: the stream the watchers and the tests write too
+    app.state.watchers = watchers  # v5.4: `python -m admin` runs them after each health run
 
     def require_token(authorization: str = Header(default="")) -> None:
         scheme, _, given = authorization.partition(" ")
@@ -314,7 +318,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                 plan = build()
                 if not plan.ok:
                     raise ed.EditError("; ".join(plan.public()["problems"]))
-                result = ed.apply(plan, expect if expect is not None else ed.hashes(plan.old))
+                with watchers.panel_write(inst):  # v5.4: an outside change first, then this write as known
+                    result = ed.apply(plan, expect if expect is not None else ed.hashes(plan.old))
                 restarted = restart_running(inst.name, confirm) if result["restart"] else {}
         except (ed.EditError, gd.Busy) as exc:
             record(action, inst.name, target, f"refused: {exc}")

@@ -55,6 +55,7 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real Docker
 
     def after_run(latest: dict) -> None:
         samples.run()  # never raises; first, so a container rule sees this minute's sample
+        app.state.watchers.run()  # v5.4: the audit's four watchers — never raises
         try:
             for event in alerts.observe(latest):  # v5.2: each alert sent or held goes on its incident
                 health.incidents.record_alert(event)

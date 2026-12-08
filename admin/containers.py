@@ -34,6 +34,8 @@ PANEL_PROJECT = "lumi-admin"  # deploy/admin/compose.yaml `name:` — the panel'
 PANEL_SERVICE = "admin"
 PANEL_GROUP = "box"  # the Containers view's group for the panel itself
 STATS_TIMEOUT_S = 5.0
+EVENTS = ("start", "stop", "die", "restart")  # v5.4: the container events the audit's docker watcher reads
+EVENTS_MAX = 5000  # the most events one read keeps
 
 
 class Refused(Exception):
@@ -61,6 +63,7 @@ class ContainerRunner(Protocol):
     # the box group readable
     def groups(self) -> list[str]: ...  # v5.2: the instances, then the box (the panel itself)
     def sample(self, group: str) -> dict[str, dict]: ...  # v5.2: GET only — the reduced inspect + one stats sample
+    def events(self, since: int, until: int) -> list[dict]: ...  # v5.4: GET only — the reduced container events
 
 
 # --- the Docker Engine API over a unix socket -------------------------------------------------------------------
@@ -209,6 +212,38 @@ def reduce_stats(stats: dict) -> dict[str, Any]:
             "blk_read": rd, "blk_write": wr}
 
 
+def _exit(value: Any) -> int | None:
+    text = str(value) if isinstance(value, str | int) and not isinstance(value, bool) else ""
+    return int(text) if text.lstrip("-").isdigit() else None
+
+
+def reduce_events(body: bytes) -> list[dict[str, Any]]:
+    """v5.4 (LUMI-358): Docker's ``/events`` answer (one JSON object per line) → ``{time, action, project, service,
+    exit_code}`` per container event of :data:`EVENTS` that carries both compose labels — no other attribute (no
+    name, no image, no other label) leaves this function."""
+    out: list[dict[str, Any]] = []
+    for raw in body.splitlines():
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or ev.get("Type") != "container" or ev.get("Action") not in EVENTS:
+            continue
+        attrs = (ev.get("Actor") or {}).get("Attributes") or {}
+        project, service = attrs.get("com.docker.compose.project"), attrs.get("com.docker.compose.service")
+        if not isinstance(project, str) or not isinstance(service, str):
+            continue
+        nano = ev.get("timeNano")
+        when = nano / 1e9 if isinstance(nano, int) else ev.get("time")
+        if not isinstance(when, int | float):
+            continue
+        out.append({"time": float(when), "action": ev["Action"], "project": project, "service": service,
+                    "exit_code": _exit(attrs.get("exitCode"))})
+        if len(out) >= EVENTS_MAX:
+            break
+    return out
+
+
 class DockerRunner:
     """The panel's runner: each instance's compose project → its three services, through :class:`DockerAPI`."""
 
@@ -337,6 +372,17 @@ class DockerRunner:
         return demux_logs(body) if status == 200 else []
 
 
+    def events(self, since: int, until: int) -> list[dict]:
+        """v5.4 (LUMI-358): the container events between ``since`` and ``until`` (unix seconds), reduced by
+        :func:`reduce_events` — one GET; with ``until`` given Docker answers and closes instead of streaming. A refusal
+        or an unreachable daemon raises ``OSError`` (the watcher tries again next minute)."""
+        filters = urllib.parse.quote(json.dumps({"type": ["container"], "event": list(EVENTS)}))
+        status, body = self.api.request("GET", f"/events?since={int(since)}&until={int(until)}&filters={filters}")
+        if status != 200:
+            raise OSError(f"docker GET /events → {status}")
+        return reduce_events(body)
+
+
 class FakeRunner:
     """An in-memory runner for tests and local runs: the three services per instance, start / stop / restart; v5.2
     the box group (the panel) and :meth:`sample` (the state, plus whatever a test puts in ``samples``)."""
@@ -348,6 +394,7 @@ class FakeRunner:
         self.calls: list[tuple[str, str, str]] = []
         self.log_lines: dict[tuple[str, str], list[str]] = {}
         self.samples: dict[tuple[str, str], dict] = {}  # (group, service) → fields merged into its sample
+        self.docker_events: list[dict] = []  # v5.4: {time, action, project, service, exit_code}, as Docker's are kept
 
     def groups(self) -> list[str]:
         return [*self.instances, PANEL_GROUP]
@@ -394,6 +441,11 @@ class FakeRunner:
                 continue
             out.append(line if timestamps or when is None else text)
         return out[-tail:]
+
+    def events(self, since: int, until: int) -> list[dict]:
+        """v5.4: the events a test put in ``docker_events`` from ``since`` through the second ``until`` (as Docker
+        does)."""
+        return [dict(e) for e in self.docker_events if since <= e["time"] < until + 1]
 
 
 def _stamp_s(text: str) -> int | None:

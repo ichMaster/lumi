@@ -143,6 +143,29 @@ def conf(tmp_path):
     return TestClient(app), runner, cfg, tmp_path
 
 
+def test_v5_4_a_panel_apply_then_an_outside_edit_are_two_entries_in_order_and_the_chain_holds(conf):
+    """LUMI-358: the panel's apply is its own entry (never outside); an edit by hand after it is one outside entry
+    with its diff; the chain verifies over both."""
+    client, _runner, cfg, tmp_path = conf
+    watchers = client.app.state.watchers
+    watchers.run()  # the first run seeds
+    pv = client.post("/api/settings/dev/preview", headers=AUTH, json={"changes": {"persona.think_show": "open"}}).json()
+    r = client.post("/api/settings/dev/apply", headers=AUTH,
+                    json={"changes": {"persona.think_show": "open"}, "hashes": pv["hashes"]})
+    assert r.status_code == 200, r.text
+    watchers.run()
+    path = tmp_path / "dev" / "settings.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace("think_show: open", "think_show: debug"), encoding="utf-8")
+    watchers.run()
+    watchers.run()
+    got = list(reversed(client.get("/api/audit", headers=AUTH).json()["entries"]))
+    assert [(e["source"], e["action"], e["instance"], e["changes"]) for e in got] == [
+        ("panel", "settings", "dev", {"persona.think_show": [None, "open"]}),
+        ("outside", "settings changed", "dev", {"persona.think_show": ["open", "debug"]})]
+    verify = client.post("/api/audit/verify", headers=AUTH).json()
+    assert verify["ok"] is True and verify["entries"] == 2 and verify["broken"] is None
+
+
 def test_a_dev_setting_is_previewed_applied_with_its_restart_and_rolled_back(conf):
     client, runner, cfg, tmp_path = conf
     view = client.get("/api/settings/dev", headers=AUTH).json()

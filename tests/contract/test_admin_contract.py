@@ -18,6 +18,9 @@
 12. (v5.3, LUMI-354) the back-test and the editor: no planted secret in a back-test answer (a log line carrying one)
     or in the editor's diff (a rule whose text is one); the editor writes ``alerts.yaml`` (and its audit line) and
     nothing else — never a data root — and a back-test writes nothing at all.
+13. (v5.4, LUMI-357/358) the audit: no secret in an entry, its answer or an export; the watchers read Docker with GET
+    only (``/events`` too), and no secret value reaches a watcher's entry or its cursor file (``audit-watch.json``) —
+    a secret changed outside the panel is named, never shown.
 """
 
 from __future__ import annotations
@@ -242,6 +245,9 @@ def _docker_world(tmp_path):
 def test_6_v5_2_the_monitoring_sends_docker_only_get_requests(tmp_path):
     client, docker, health, _cfg = _docker_world(tmp_path)
     health.run_once()  # the checks, then the sample (on_run)
+    client.app.state.watchers.run()  # v5.4: the audit's watchers — the first run seeds, the second reads /events
+    client.app.state.watchers.run()
+    assert any(path.startswith("/events?") for _, path in docker.calls)
     docker.inspects["lumi-dev-server"]["State"].update(Status="exited", ExitCode=137, OOMKilled=True,
                                                          FinishedAt="2026-11-10T12:59:00Z")
     health.run_once()
@@ -358,6 +364,40 @@ def test_9d_v5_4_no_secret_in_an_audit_entry_its_answer_or_an_export(tmp_path):
     [panel] = client.get("/api/audit?source=panel", headers=AUTH).json()["entries"]
     assert panel["client"]["browser"] == "Safari 18 - Mac" and panel["client"]["addr"]
     assert client.post("/api/audit/verify", headers=AUTH).json()["ok"] is True
+
+
+def test_9e_v5_4_no_secret_value_in_a_watchers_entry_or_its_cursor_file(tmp_path):
+    """LUMI-358: a secret rotated outside the panel, a deploy line and a window action that carry one — the entries
+    name the key, the rest is redacted, and the cursor file keeps a secret's hash only."""
+    import json
+
+    from tests._admin_world import SECRETS
+
+    app, cfg, _runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    watchers = app.state.watchers
+    watchers.run()  # seeds
+    dev = cfg.instance("dev")
+    rotated = "sk-ROTATED-OUTSIDE-SECRET-0077"
+    path = dev.root / "secrets.yaml"
+    path.write_text(path.read_text(encoding="utf-8").replace(SECRETS["dev"]["providers.anthropic_api_key"], rotated),
+                    encoding="utf-8")
+    token = SECRETS["dev"]["server.token"]
+    with (cfg.agent_lock.parent / "deploy.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"2026-11-10 14:58:00 dev: deploying {token} as sha-x (was y, containers)\n"
+                 f"2026-11-10 14:59:00 dev: `docker compose pull --quiet {token}` failed: {token}\n")
+    with (dev.data / "actions.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": "2026-11-10T14:59:00+02:00", "action": "upload", "path": f"n/{token}.md"}) + "\n")
+    watchers.run()
+    entries = client.get("/api/audit", headers=AUTH).json()["entries"]
+    assert {e["source"] for e in entries} == {"outside", "agent", "window"}
+    assert next(e for e in entries if e["source"] == "outside")["changes"] == {"providers.anthropic_api_key":
+                                                                               "(secret)"}
+    never = [*all_secret_values(), rotated]
+    texts = [(cfg.home / name).read_text(encoding="utf-8") for name in ("audit.jsonl", "audit-watch.json")]
+    texts += [client.get(p, headers=AUTH).text for p in ("/api/audit", "/api/audit.csv", "/api/audit.jsonl")]
+    for text in texts:
+        assert [s for s in never if s in text] == [], text[:300]
 
 
 def test_9b_v5_3_review_12_a_search_never_matches_inside_a_secret(tmp_path):

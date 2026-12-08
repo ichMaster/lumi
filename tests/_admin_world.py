@@ -182,6 +182,7 @@ class FakeDocker:
         self.down = False
         self.broken: set[str] = set()  # ids whose inspect fails (a 500)
         self.logs: dict[str, bytes] = {}  # v5.3: a container's raw log answer (plain text; no frames)
+        self.events: list[dict] = []  # v5.4: Docker's /events objects (Type, Action, Actor, time, timeNano)
 
     def add(self, cid: str, project: str, service: str, stats: dict | None = None, **kw) -> None:
         self.inspects[cid] = docker_inspect(cid, project, service, **kw)
@@ -199,6 +200,10 @@ class FakeDocker:
             rows = [{"Id": cid, "Labels": ins["Config"]["Labels"]} for cid, ins in self.inspects.items()
                     if ins["Config"]["Labels"]["com.docker.compose.project"] == project]
             return 200, json.dumps(rows).encode()
+        if method == "GET" and url.path == "/events":  # v5.4: one JSON object per line, since ≤ time ≤ until
+            q = urllib.parse.parse_qs(url.query)
+            lo, hi = int(q["since"][0]), int(q["until"][0])
+            return 200, b"".join(json.dumps(e).encode() + b"\n" for e in self.events if lo <= e["time"] <= hi)
         if len(parts) == 3 and parts[1] in self.broken:
             return 500, b"{}"
         if method == "GET" and len(parts) == 3 and parts[0] == "containers" and parts[1] in self.inspects:
