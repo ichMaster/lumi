@@ -142,15 +142,16 @@ def box_results(index: RowIndex, t: datetime) -> list[CheckResult] | None:
 
 
 def container_condition(f: dict, scope: str, t: datetime, events: list[dict],
-                        latest: dict[str, dict]) -> tuple[bool, str]:
-    """A ``container`` rule at ``t``: its events inside ``(t − window, t]``, or each service's newest fresh row."""
+                        latest: dict[str, dict]) -> Result:
+    """A ``container`` rule at ``t``: its events inside ``(t − window, t]``, or each service's newest fresh row — no
+    fresh row of a watched service is no data (``None``, nothing changes — code review #7), never "recovered"."""
     event, services = f["event"], set(f.get("services") or ())
 
     def mine(service: Any) -> bool:
         return not services or service in services
 
     if event in ("memory", "cpu"):
-        parts = []
+        parts, read = [], 0
         for service, row in latest.items():
             if not mine(service):
                 continue
@@ -158,14 +159,18 @@ def container_condition(f: dict, scope: str, t: datetime, events: list[dict],
                 mem, limit = row.get("mem"), row.get("limit")
                 if not isinstance(mem, int | float) or not isinstance(limit, int | float) or limit <= 0:
                     continue
+                read += 1
                 value = mem / limit * 100
                 if value > f["percent"]:
                     parts.append(f"{service} memory {value:.0f} % of the limit")
             else:
                 value = row.get("cpu")
-                if isinstance(value, int | float) and value > f["percent"]:
+                if not isinstance(value, int | float):
+                    continue
+                read += 1
+                if value > f["percent"]:
                     parts.append(f"{service} CPU {value:.0f} %")
-        return bool(parts), ", ".join(parts)
+        return (bool(parts), ", ".join(parts)) if read else None
     floor = t - timedelta(minutes=f["window_min"])
     recent = [e for e in events if e.get("group") == scope and mine(e.get("service"))
               and floor < (when_of(e.get("ts")) or floor) <= t]

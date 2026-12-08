@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from admin import alerts as al
+from admin import evaluators as ev
 from admin import health as hl
 from admin import history as hs
 from admin import readers as rd
@@ -362,9 +363,30 @@ def test_v5_3_the_container_evaluator_memory_and_cpu_for_n_minutes(tmp_path):
     alerts.observe({})
     assert sender.sent == ["⚠ Lumi prod failing: server memory 91 % of the limit — «memory over 85 % of the limit "
                            "for 3 minutes»", "⚠ Lumi box failing: admin CPU 240 % — «CPU over 150 %»"]
-    clock.tick(5)  # no fresh row says nothing about now: they recover
+    clock.tick(5)  # no fresh row says nothing about now: nothing changes (code review #7 — it recovered before)
+    alerts.observe({})
+    assert len(sender.sent) == 2 and {f["rule"] for f in alerts.view()["firing"]} == {"mem", "cpu"}
+    minute(910, 240.0)  # the samples come back, still over: no flap, no second message
+    alerts.observe({})
+    assert len(sender.sent) == 2
+    clock.tick(1)
+    minute(500, 10.0)  # under the limits: they recover
     alerts.observe({})
     assert [m[:16] for m in sender.sent[2:]] == ["✓ Lumi prod reco", "✓ Lumi box recov"]
+
+
+def test_v5_3_review_7_the_back_test_of_a_memory_rule_counts_one_firing_across_a_gap_in_the_samples(tmp_path):
+    rows = []
+    for minute, mem in [(0, 900), (1, 900), (2, 900), (10, 900), (11, 900), (12, 100)]:  # 3..9: the Docker API down
+        ts = (T0 + timedelta(minutes=minute)).isoformat()
+        rows.append({"ts": ts, "group": "prod", "service": "server", "mem": mem, "limit": 1000, "cpu": 1.0})
+    f = {"event": "memory", "services": [], "percent": 85, "for_min": 0}
+    index = ev.RowIndex(rows)
+    assert ev.container_condition(f, "prod", T0 + timedelta(minutes=6), [], index.latest("prod", T0 + timedelta(
+        minutes=6))) is None  # no fresh sample: no data, never "recovered"
+    firings = ev.replay(ev.minutes_between(T0, T0 + timedelta(minutes=12)),
+                        lambda t: ev.container_condition(f, "prod", t, [], index.latest("prod", t)), 0)
+    assert [(x["since"][11:16], x["until"][11:16]) for x in firings] == [("18:00", "18:12")]
 
 
 def test_v5_3_quiet_hours_hold_and_go_as_one_message_once_critical_ignores_them(tmp_path):
