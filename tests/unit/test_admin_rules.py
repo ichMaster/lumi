@@ -162,6 +162,18 @@ def test_the_file_written_reads_back_and_keeps_its_rules(tmp_path):
     assert rl.parse("", KNOWN) == [] and rl.parse("rules: []\n", KNOWN) == []  # no rules: nothing alerts
 
 
+@pytest.mark.parametrize("on", ["on", "'on'", '"on"'])
+def test_v5_3_review_4_a_hand_written_on_reads_as_the_field_quoted_or_not(on):
+    text = f"rules:\n  - id: a\n    kind: check\n    scope: [prod]\n    {on}: false\n"
+    [rule] = rl.parse(text, KNOWN)
+    assert rule.on is False
+
+
+def test_v5_3_review_4_on_written_twice_is_refused_naming_it():
+    with pytest.raises(rl.RuleError, match="on is written twice"):
+        rl.parse("rules:\n  - {id: a, kind: check, scope: [prod], on: false, 'on': true}\n", KNOWN)
+
+
 @pytest.mark.parametrize("window, hhmm, inside", [
     ("01:00-08:00", "00:59", False), ("01:00-08:00", "01:00", True), ("01:00-08:00", "07:59", True),
     ("01:00-08:00", "08:00", False), ("22:00-07:00", "23:30", True), ("22:00-07:00", "03:00", True),

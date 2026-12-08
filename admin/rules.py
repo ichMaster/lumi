@@ -401,6 +401,10 @@ def parse(text: str, known: Known | None = None) -> list[Rule]:
         raise RuleError("rules must be a list of rules")
     out: list[Rule] = []
     for i, item in enumerate(raw):
+        if isinstance(item, dict) and True in item:  # YAML 1.1 reads an unquoted on: as the key True (review #4)
+            if "on" in item:
+                raise RuleError(f"rules[{i}]: on is written twice (on: and 'on':) — keep one")
+            item = {("on" if k is True else k): v for k, v in item.items()}
         rule = validate(item, known, where=f"rules[{i}]")
         if any(r.id == rule.id for r in out):
             raise RuleError(f"rules[{i}]: id = {rule.id!r} is used twice — an id names one rule")
