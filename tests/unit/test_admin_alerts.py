@@ -383,6 +383,46 @@ def test_v5_3_quiet_hours_hold_and_go_as_one_message_once_critical_ignores_them(
     assert [(r["scope"], r["sent"]) for r in batch] == [("prod", True), ("dev", True)]
 
 
+class _TelegramLimit(al.FakeSender):
+    """Refuses what Telegram refuses: a text over 4096 UTF-16 units."""
+
+    def send(self, text: str) -> bool:
+        return len(text.encode("utf-16-le")) // 2 <= al.TELEGRAM_MAX and super().send(text)
+
+
+def test_v5_3_review_2_a_long_overnight_batch_is_cut_to_fit_and_the_held_entries_clear(tmp_path):
+    names = ["server", "state", "mood", "model", "telegram", "scheduler", "disk", "marker", "deploy", "archive",
+             "drift", "room", "voice"]
+    rules = [_rule(id=f"{n}-red", kind="check", scope="[prod, dev]", check=n, severity="warning",
+                   quiet="'01:00-08:00'") for n in names]
+    alerts, clock, _ = _engine(tmp_path, *rules, cfg=AlertsConfig(chat_id=1, instances=("prod", "dev"), token=BOT))
+    alerts.sender = sender = _TelegramLimit()
+    long = "🔥 " + "x" * 300  # each detail is capped at 120 — 26 rows still pass 4096
+    red = {"prod": [CheckResult(n, RED, long) for n in names], "dev": [CheckResult(n, RED, long) for n in names]}
+    clock.now = datetime(2026, 11, 12, 1, 30, tzinfo=TZ)
+    alerts.observe(red)
+    assert sender.sent == [] and len(alerts.held) == 26
+    clock.now = datetime(2026, 11, 12, 8, 0, tzinfo=TZ)
+    alerts.observe(red)
+    assert len(sender.sent) == 1, "the batch was refused as too long"
+    text = sender.sent[0]
+    assert text.startswith("⏸ Lumi — held overnight:\n· prod 01:30: server (🔥 x") and text.endswith(al.CUT_NOTE)
+    assert len(text.encode("utf-16-le")) // 2 <= al.FIT_MAX + len(al.CUT_NOTE)
+    assert "\n" + al.CUT_NOTE.lstrip("\n") in text  # cut at a line break, never inside a row
+    assert alerts.held == []  # sent: nothing stays held, nothing is sent twice
+    clock.tick(1)
+    alerts.observe(red)
+    assert len(sender.sent) == 1
+
+
+@pytest.mark.parametrize("text", ["short", "a\n" * 1000, "😀" * 3000, "x" * 5000])
+def test_v5_3_review_2_fit_keeps_a_message_within_telegrams_limit(text):
+    fitted = al._fit(text)
+    assert len(fitted.encode("utf-16-le")) // 2 <= al.TELEGRAM_MAX
+    assert fitted == text or fitted.endswith(al.CUT_NOTE)
+    assert fitted.encode("utf-16-le", errors="strict")  # never half of a surrogate pair
+
+
 def test_v5_3_a_rules_rate_limit(tmp_path):
     alerts, clock, sender = _engine(tmp_path, _rule(id="server-red", kind="check", scope="[prod]", check="server",
                                                     severity="critical", rate_limit_min=30))

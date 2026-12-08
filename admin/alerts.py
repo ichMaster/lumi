@@ -73,6 +73,9 @@ FRESH = ev.FRESH  # a container's minute row older than this says nothing about 
 MORNING = time(8, 0)
 SNOOZES = ("1h", "morning")
 BATCH_MAX = 30  # the most lines one "held overnight" message lists
+TELEGRAM_MAX = 4096  # Telegram refuses a longer message (counted in UTF-16 units)
+FIT_MAX = 3900  # a longer message is cut here, at a line break, and the cut note added
+CUT_NOTE = "\n… (cut — the rest is in the panel's alert history)"
 _log = logging.getLogger("lumi.admin.alerts")
 
 
@@ -190,6 +193,19 @@ def _duration(delta: timedelta) -> str:
 def _short(text: str) -> str:
     text = " ".join((text or "").split())
     return text if len(text) <= DETAIL_MAX else text[:DETAIL_MAX - 1] + "…"
+
+
+def _units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _fit(text: str) -> str:
+    """A message Telegram takes: past ``FIT_MAX`` UTF-16 units it is cut at the last line break, a note added."""
+    if _units(text) <= FIT_MAX:
+        return text
+    head = text.encode("utf-16-le")[:2 * FIT_MAX].decode("utf-16-le", errors="ignore")
+    cut = head.rfind("\n")
+    return (head[:cut] if cut > FIT_MAX // 2 else head) + CUT_NOTE
 
 
 def _hhmm(ts: str | datetime | None, now: datetime) -> str:
@@ -546,7 +562,7 @@ class Alerts:
             return None
 
     def _send(self, instance: str, text: str, now: datetime) -> bool:
-        text = self._clean(instance, text)
+        text = _fit(self._clean(instance, text))
         ok = self.sender is not None and self.sender.send(text)
         if ok:
             self.last_sent[instance] = _iso(now)
@@ -722,7 +738,7 @@ class Alerts:
         if len(rows) > BATCH_MAX:
             rows = [*rows[:BATCH_MAX], f"… and {len(rows) - BATCH_MAX} more (the panel's alert history)"]
         text = "⏸ Lumi — held overnight:\n" + "\n".join(rows)
-        ok = self.sender is not None and self.sender.send(self._clean("", text))
+        ok = self.sender is not None and self.sender.send(_fit(self._clean("", text)))
         if not ok:
             if not self.batch_noted:
                 self.batch_noted = True
