@@ -463,6 +463,66 @@ def test_v5_3_review_2_fit_keeps_a_message_within_telegrams_limit(text):
     assert fitted.encode("utf-16-le", errors="strict")  # never half of a surrogate pair
 
 
+def test_v5_3_review_8_a_recovery_inside_quiet_hours_waits_for_the_morning_message(tmp_path):
+    alerts, clock, sender = _engine(
+        tmp_path, _rule(id="server-red", kind="check", scope="[prod]", check="server", severity="warning",
+                        quiet="'23:00-08:00'"),
+        _rule(id="state-red", kind="check", scope="[prod]", check="state", severity="critical",
+              quiet="'23:00-08:00'"))
+    clock.now = datetime(2026, 11, 11, 22, 50, tzinfo=TZ)
+    alerts.observe({"prod": _run(server=RED, state=RED)})  # before the quiet hours: sent
+    assert len(sender.sent) == 1
+    clock.now = datetime(2026, 11, 12, 3, 0, tzinfo=TZ)
+    alerts.observe({"prod": _run(server=GREEN, state=GREEN)})  # both recover in the night
+    assert sender.sent[1:] == ["✓ Lumi prod recovered after 4 h 10 min — «state red»"]  # the critical one at once
+    clock.now = datetime(2026, 11, 12, 8, 0, tzinfo=TZ)
+    alerts.observe({"prod": _run(server=GREEN, state=GREEN)})
+    assert sender.sent[2:] == ["⏸ Lumi — held overnight:\n· prod 11-11 22:50: server (down — unreachable) — "
+                               "«server red» — recovered after 4 h 10 min"]
+    held = [r for r in _history(tmp_path) if r["what"] == "recovered" and not r["sent"]]
+    assert [(r["rule"], r["reason"]) for r in held] == [("server-red", "quiet_hours")]
+
+
+def test_v5_3_review_8_a_muted_rule_never_rides_the_batch_and_a_snoozed_one_waits_for_its_end(tmp_path):
+    alerts, clock, sender = _engine(
+        tmp_path, _rule(id="server-red", kind="check", scope="[prod, dev]", check="server", severity="warning",
+                        quiet="'01:00-08:00'"),
+        _rule(id="state-red", kind="check", scope="[prod]", check="state", severity="warning",
+              quiet="'01:00-08:00'"), cfg=AlertsConfig(chat_id=1, instances=("prod", "dev"), token=BOT))
+    clock.now = datetime(2026, 11, 12, 2, 0, tzinfo=TZ)
+    alerts.observe({"prod": _run(server=GREEN, state=RED), "dev": _run(server=RED)})
+    assert sender.sent == [] and len(alerts.held) == 2
+    alerts.mute("state-red")
+    clock.now = datetime(2026, 11, 12, 7, 30, tzinfo=TZ)
+    alerts.snooze("server-red", "1h")  # until 08:30
+    clock.now = datetime(2026, 11, 12, 8, 0, tzinfo=TZ)
+    alerts.observe({"prod": _run(server=GREEN, state=RED), "dev": _run(server=RED)})
+    assert sender.sent == [] and [h["rule"] for h in alerts.held] == ["server-red"]  # muted: dropped; snoozed: waits
+    clock.now = datetime(2026, 11, 12, 8, 31, tzinfo=TZ)
+    alerts.observe({"prod": _run(server=GREEN, state=RED), "dev": _run(server=RED)})
+    assert sender.sent == ["⏸ Lumi — held overnight:\n· dev 02:00: server (down — unreachable) — «server red» — "
+                           "still failing"]
+    alerts.unmute("state-red")  # still red: its failing message goes now, not lost with the dropped entry
+    clock.tick(1)
+    alerts.observe({"prod": _run(server=GREEN, state=RED), "dev": _run(server=RED)})
+    assert sender.sent[1:] == ["⚠ Lumi prod failing: state (down — unreachable) — «state red»"]
+
+
+def test_v5_3_review_8_a_muted_rule_sends_no_recovery_a_snoozed_one_still_does(tmp_path):
+    alerts, clock, sender = _engine(
+        tmp_path, _rule(id="server-red", kind="check", scope="[prod]", check="server", severity="critical"),
+        _rule(id="state-red", kind="check", scope="[prod]", check="state", severity="critical"))
+    alerts.observe({"prod": _run(server=RED, state=RED)})
+    assert len(sender.sent) == 1
+    alerts.mute("server-red")
+    alerts.snooze("state-red", "1h")
+    clock.tick(2)
+    alerts.observe({"prod": _run(server=GREEN, state=GREEN)})
+    assert sender.sent[1:] == ["✓ Lumi prod recovered after 2 min — «state red»"]
+    rec = [(r["rule"], r["sent"], r["reason"]) for r in _history(tmp_path) if r["what"] == "recovered"]
+    assert sorted(rec) == [("server-red", False, "muted"), ("state-red", True, None)]
+
+
 def test_v5_3_a_rules_rate_limit(tmp_path):
     alerts, clock, sender = _engine(tmp_path, _rule(id="server-red", kind="check", scope="[prod]", check="server",
                                                     severity="critical", rate_limit_min=30))

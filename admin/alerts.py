@@ -216,6 +216,10 @@ def _hhmm(ts: str | datetime | None, now: datetime) -> str:
     return when.strftime("%H:%M") if when.date() == now.date() else when.strftime("%m-%d %H:%M")
 
 
+def _held_quiet(rule: rl.Rule) -> str:
+    return f"held — quiet hours {rl.clock_range(rule.quiet)}, sent as one message when they end"
+
+
 def _held_snoozed(until: str, now: datetime) -> str:
     """A snooze lasts at most until the next 08:00, so its time alone names it (the same words all along)."""
     when = _when(until)
@@ -606,8 +610,7 @@ class Alerts:
         if (words := self._grouped(rule, firing)) is not None:
             return "grouped", f"held — grouped with «{words}» — same incident"
         if rule.severity != "critical" and rl.in_window(rule.quiet, now):
-            return "quiet_hours", (f"held — quiet hours {rl.clock_range(rule.quiet)}, sent as one message when "
-                                   "they end")
+            return "quiet_hours", _held_quiet(rule)
         last = _when(self.rate.get(f"{rule.id}|{firing.scope}"))
         if rule.rate_limit_min and last is not None and now - last < timedelta(minutes=rule.rate_limit_min):
             return "rate_limit", held_rate(rule.rate_limit_min)
@@ -704,6 +707,17 @@ class Alerts:
                 entry["ended"] = _iso(now)
         if not firing.sent:
             return  # no recovery without a failing message (v2.11)
+        # code review #8: a muted rule sends no recovery; inside a non-critical rule's quiet hours it goes in the
+        # morning's "held overnight" message (a snoozed rule's recovery still goes: the snooze holds the failing ones)
+        if rule.muted:
+            note(rule, firing, "recovered", False, HELD_MUTED, "muted")
+            return
+        if rule.severity != "critical" and rl.in_window(rule.quiet, now):
+            self.held.append({"firing": firing.id, "key": f"{rule.id}|{firing.scope}", "rule": rule.id,
+                              "words": rule.words, "scope": firing.scope, "since": firing.since,
+                              "detail": firing.detail, "incident": firing.incident, "ended": _iso(now)})
+            note(rule, firing, "recovered", False, _held_quiet(rule), "quiet_hours")
+            return
         took = _duration(now - (_when(firing.since) or now))
         sent = self._send(firing.scope, f"✓ Lumi {firing.scope} recovered after {took} — «{rule.words}»", now)
         note(rule, firing, "recovered", sent, None if sent else NOT_SENT, None if sent else "refused")
@@ -746,10 +760,20 @@ class Alerts:
                                                 "severity": "critical" if critical else rule.severity}
 
     def _deliver_batch(self, now: datetime, stamp: str, lines: list[dict], events: list[dict]) -> None:
-        """The messages held for quiet hours that have ended go as one."""
+        """The messages held for quiet hours that have ended go as one — a muted rule's are dropped (it is never sent),
+        a snoozed rule's wait for the snooze's end (code review #8)."""
         due = []
-        for entry in self.held:
+        for entry in list(self.held):
             rule = self.rule(str(entry.get("rule")))
+            if rule is not None and rule.muted:
+                self.held.remove(entry)
+                firing = self.firings.get(str(entry.get("key")))
+                if firing is not None and firing.id == entry.get("firing"):
+                    firing.queued = False  # unmuted while it still holds: its failing message goes then
+                lines.append(self._batch_line(entry, stamp, False) | {"why": HELD_MUTED, "reason": "muted"})
+                continue
+            if rule is not None and self._snoozed(rule.id, now):
+                continue
             if rule is None or rule.severity == "critical" or not rl.in_window(rule.quiet, now):
                 due.append(entry)
         if not due:
