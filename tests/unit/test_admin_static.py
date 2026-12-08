@@ -1153,6 +1153,23 @@ console.log(JSON.stringify({ whole: whole.map((r) => r.message || `gap ${r.gap}`
     assert got["cut"] == ["a", "gap 1", "y", "z", "b"]  # a cut answer keeps the rest folded
 
 
+def test_v5_3_review_15_a_fold_clicked_twice_opens_once(tmp_path):
+    got = _node_eval(_logs_script(_logs_answers(tmp_path), """
+(async () => {
+  Object.assign(logv, { src: A.every.split(","), range: "24h", q: "kettle" });
+  await renderLogs();
+  const g = logv.data.rows.find((r) => "gap" in r);
+  const before = logv.data.rows.length;
+  const rows0 = logv.data.rows, once = spliceGap(rows0, { gap: 1 }, null, null, { rows: [] });
+  await Promise.all([openGap(g), openGap(g)]);  // a double click: two answers for one fold
+  const keys = logv.data.rows.filter((r) => !("gap" in r)).map((r) => `${r.ts}|${r.src}|${r.message}`);
+  console.log(JSON.stringify({ before, after: logv.data.rows.length, dupes: keys.length - new Set(keys).size,
+                               gone: !logv.data.rows.includes(g), same: once === rows0 }));
+})();
+"""))
+    assert got["gone"] and got["dupes"] == 0 and got["same"]  # opened once; a fold not in the rows changes nothing
+
+
 def test_v5_3_the_logs_view_spans_both_instances_and_the_old_controls_are_gone():
     js = _js()
     nav = js[js.index("const NAV = {"):js.index("const BODY")]

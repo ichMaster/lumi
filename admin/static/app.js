@@ -1816,6 +1816,7 @@ function spliceGap(rows, gap, before, after, answer) {
   const lines = got.slice(lo, hi).map((r) => ({ ...r, match: false, at: false }));
   const rest = gap.gap - lines.length;
   const i = rows.indexOf(gap);
+  if (i < 0) return rows;  // opened already (a second click's answer): nothing to put in (code review #15)
   return [...rows.slice(0, i), ...(answer.more && rest > 0 ? [{ gap: rest }] : []), ...lines, ...rows.slice(i + 1)];
 }
 
@@ -1846,7 +1847,7 @@ async function openGap(g) {
     return;
   }
   if (got.refusal) { showToast(got.refusal, "bad"); return; }
-  if (logv.data !== data) return;
+  if (logv.data !== data || !data.rows.includes(g)) return;  // another view, or this fold opened meanwhile
   data.rows = spliceGap(data.rows, g, before, after, got.data);
   drawLogRows();
 }
