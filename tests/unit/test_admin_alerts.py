@@ -523,6 +523,60 @@ def test_v5_3_review_8_a_muted_rule_sends_no_recovery_a_snoozed_one_still_does(t
     assert sorted(rec) == [("server-red", False, "muted"), ("state-red", True, None)]
 
 
+class _SlowSender(al.FakeSender):
+    """Telegram slow or down: each send waits until the test lets it go."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        import threading
+
+        self.entered, self.go = threading.Event(), threading.Event()
+
+    def send(self, text: str) -> bool:
+        self.entered.set()
+        self.go.wait(10)
+        return super().send(text)
+
+
+def test_v5_3_review_10_a_slow_send_never_holds_the_routes_and_its_result_is_recorded_after(tmp_path):
+    import threading
+    import time
+
+    alerts, clock, _ = _engine(tmp_path, _rule(id="server-red", kind="check", scope="[prod]", check="server",
+                                               severity="critical", repeat_min=30))
+    alerts.sender = sender = _SlowSender()
+    run = threading.Thread(target=alerts.observe, args=({"prod": _run(server=RED)},))
+    run.start()
+    assert sender.entered.wait(5)  # the run is inside its send
+    started = time.monotonic()
+    view = alerts.view()  # the routes' reads and the owner's actions don't wait for Telegram
+    [firing] = view["firing"]
+    alerts.snooze("server-red", "1h")
+    alerts.ack(firing["id"])
+    assert time.monotonic() - started < 1.0
+    assert firing["sent"] is False  # not recorded until the send answers
+    sender.go.set()
+    run.join(5)
+    assert not run.is_alive()
+    after = alerts.view()["firing"][0]
+    assert after["sent"] is True and after["acked"] and sender.sent[0].startswith("⚠ Lumi prod failing")
+    assert [(r["what"], r["sent"]) for r in _history(tmp_path) if r["what"] != "ack"] == [("failing", True)]
+    assert alerts.status()["last_sent"]["prod"] == "2026-11-11T18:00:00+02:00"
+
+
+def test_v5_3_review_10_a_refused_send_is_recorded_as_refused_and_tried_again(tmp_path):
+    alerts, clock, sender = _engine(tmp_path, _rule(id="server-red", kind="check", scope="[prod]", check="server",
+                                                    severity="critical", rate_limit_min=0))
+    sender.fail = True
+    alerts.observe({"prod": _run(server=RED)})
+    assert alerts.view()["firing"][0]["sent"] is False
+    sender.fail = False
+    clock.tick(1)
+    alerts.observe({"prod": _run(server=RED)})
+    assert len(sender.sent) == 1 and alerts.view()["firing"][0]["sent"] is True
+    assert [(r["sent"], r["reason"]) for r in _history(tmp_path)] == [(False, "refused"), (True, None)]
+
+
 def test_v5_3_a_rules_rate_limit(tmp_path):
     alerts, clock, sender = _engine(tmp_path, _rule(id="server-red", kind="check", scope="[prod]", check="server",
                                                     severity="critical", rate_limit_min=30))

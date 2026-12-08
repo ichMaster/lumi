@@ -153,6 +153,15 @@ HELD_MUTED = "held — rule muted"
 
 
 @dataclass
+class _Outgoing:
+    """A message of one run, sent once the engine's lock is let go; ``done(ok)`` records the result under it."""
+
+    instance: str
+    text: str
+    done: Callable[[bool], None]
+
+
+@dataclass
 class Firing:
     """One rule × scope whose condition holds (see the module doc). Times are ISO strings."""
 
@@ -344,6 +353,8 @@ class Alerts:
         self._origin_tails: dict[str, ev.OriginTail] = {}  # instance → its ledger's schedule:<row> calls
         self._past: dict[str, tuple[str, dict[str, float]]] = {}  # usage scope → (today, the month's earlier days)
         self._lock = threading.RLock()
+        self._run_lock = threading.Lock()  # one run at a time: its sends happen outside ``_lock`` (code review #10)
+        self._out: list[_Outgoing] = []
         self.rules: list[rl.Rule] = []
         self.problem: str | None = None
         self.firings: dict[str, Firing] = {}       # "<rule>|<scope>" → its firing
@@ -583,12 +594,21 @@ class Alerts:
         except Exception:  # noqa: BLE001 — as above
             return None
 
-    def _send(self, instance: str, text: str, now: datetime) -> bool:
-        text = _fit(self._clean(instance, text))
-        ok = self.sender is not None and self.sender.send(text)
-        if ok:
-            self.last_sent[instance] = _iso(now)
-        return ok
+    def _queue(self, instance: str, text: str, done: Callable[[bool], None]) -> None:
+        """A message to send after the run lets the lock go — a send may block 10 s, and the routes wait on the lock
+        (code review #10). ``instance`` is "" for the overnight batch."""
+        self._out.append(_Outgoing(instance, _fit(self._clean(instance, text)), done))
+
+    def _deliver(self, out: list[_Outgoing]) -> list[tuple[_Outgoing, bool]]:
+        """Send each message (outside the lock); a sender's surprise is a refusal."""
+        results = []
+        for item in out:
+            try:
+                ok = self.sender is not None and bool(self.sender.send(item.text))
+            except Exception:  # noqa: BLE001 — an alert never breaks the health runner
+                ok = False
+            results.append((item, ok))
+        return results
 
     def _snoozed(self, rule_id: str, now: datetime) -> str | None:
         until = self.snoozes.get(rule_id)
@@ -625,6 +645,10 @@ class Alerts:
         each message sent, and each reason a message was held or refused (once per firing)."""
         if not self.on:
             return []
+        with self._run_lock:
+            return self._observe(latest)
+
+    def _observe(self, latest: dict[str, list[CheckResult]]) -> list[dict]:
         with self._lock:
             self._fresh()
             now = self.clock()
@@ -688,11 +712,19 @@ class Alerts:
                 self.holding.pop(key, None)
             run.forget()
 
+            self._out = []
             self._deliver_batch(now, stamp, lines, events)
             for rule, firing in recovered:
                 self._recover(rule, firing, now, note)
             self._deliver_failing(now, note)
             self._deliver_reminders(now, stamp, note)
+            out, self._out = self._out, []
+        results = self._deliver(out)  # the lock let go: the routes answer while Telegram is slow or down
+        with self._lock:
+            for item, ok in results:
+                if ok and item.instance:
+                    self.last_sent[item.instance] = stamp
+                item.done(ok)
             self._tidy(now)
             self._save()
             self._append_history(lines)
@@ -726,8 +758,11 @@ class Alerts:
             note(rule, firing, "recovered", False, _held_quiet(rule), "quiet_hours")
             return
         took = _duration(now - (_when(firing.since) or now))
-        sent = self._send(firing.scope, f"✓ Lumi {firing.scope} recovered after {took} — «{rule.words}»", now)
-        note(rule, firing, "recovered", sent, None if sent else NOT_SENT, None if sent else "refused")
+
+        def done(ok: bool) -> None:
+            note(rule, firing, "recovered", ok, None if ok else NOT_SENT, None if ok else "refused")
+
+        self._queue(firing.scope, f"✓ Lumi {firing.scope} recovered after {took} — «{rule.words}»", done)
 
     def _deliver_failing(self, now: datetime, note: Callable[..., None]) -> None:
         ready: dict[str, list[tuple[rl.Rule, Firing]]] = {}
@@ -752,7 +787,11 @@ class Alerts:
             incident = next((f.incident for _, f in items if f.incident), None)
             link = self._link(incident)
             text = f"⚠ Lumi {scope} failing: " + "; ".join(parts) + (f"\n{link}" if link else "")
-            ok = self._send(scope, text, now)
+            self._queue(scope, text, self._failing_done(items, incident, now, note))
+
+    def _failing_done(self, items: list[tuple[rl.Rule, Firing]], incident: str | None, now: datetime,
+                      note: Callable[..., None]) -> Callable[[bool], None]:
+        def done(ok: bool) -> None:
             for rule, firing in items:
                 if ok:
                     firing.sent, firing.last_sent = True, _iso(now)
@@ -761,10 +800,12 @@ class Alerts:
                 else:
                     note(rule, firing, "failing", False, NOT_SENT, "refused")
             if ok and incident and incident not in self.incident_sent:
-                rule = items[0][0]
+                lead = items[0][0]
                 critical = any(r.severity == "critical" for r, _ in items)  # what may be grouped behind it
-                self.incident_sent[incident] = {"rule": rule.id, "words": rule.words, "ts": _iso(now),
-                                                "severity": "critical" if critical else rule.severity}
+                self.incident_sent[incident] = {"rule": lead.id, "words": lead.words, "ts": _iso(now),
+                                                "severity": "critical" if critical else lead.severity}
+
+        return done
 
     def _deliver_batch(self, now: datetime, stamp: str, lines: list[dict], events: list[dict]) -> None:
         """The messages held for quiet hours that have ended go as one — a muted rule's are dropped (it is never sent),
@@ -796,7 +837,9 @@ class Alerts:
         if len(rows) > BATCH_MAX:
             rows = [*rows[:BATCH_MAX], f"… and {len(rows) - BATCH_MAX} more (the panel's alert history)"]
         text = "⏸ Lumi — held overnight:\n" + "\n".join(rows)
-        ok = self.sender is not None and self.sender.send(_fit(self._clean("", text)))
+        self._queue("", text, lambda ok: self._batch_done(ok, due, stamp, lines, events))
+
+    def _batch_done(self, ok: bool, due: list[dict], stamp: str, lines: list[dict], events: list[dict]) -> None:
         if not ok:
             if not self.batch_noted:
                 self.batch_noted = True
@@ -805,6 +848,8 @@ class Alerts:
             return
         self.batch_noted = False
         for entry in due:
+            if entry not in self.held:
+                continue
             self.held.remove(entry)
             firing = self.firings.get(str(entry.get("key")))
             live = firing is not None and firing.id == entry.get("firing")
@@ -847,10 +892,16 @@ class Alerts:
             text = (f"🔁 Lumi {firing.scope} still failing since {_hhmm(firing.since, now)} ({took}): "
                     + (f"{firing.detail} — " if firing.detail else "") + f"«{rule.words}»"
                     + (f"\n{link}" if link else ""))
-            ok = self._send(firing.scope, text, now)
+            self._queue(firing.scope, text, self._reminder_done(rule, firing, stamp, note))
+
+    @staticmethod
+    def _reminder_done(rule: rl.Rule, firing: Firing, stamp: str, note: Callable[..., None]) -> Callable[[bool], None]:
+        def done(ok: bool) -> None:
             if ok:
                 firing.last_sent = stamp
             note(rule, firing, "reminder", ok, None if ok else NOT_SENT, None if ok else "refused", event=ok)
+
+        return done
 
     def _tidy(self, now: datetime) -> None:
         self.snoozes = {r: u for r, u in self.snoozes.items() if (_when(u) or now) > now}
