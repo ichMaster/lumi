@@ -97,6 +97,8 @@ def test_a_refusal_names_the_field_and_the_values_it_allows(change, field, allow
 @pytest.mark.parametrize("raw, field, allowed", [
     ({"kind": "log", "scope": ["prod"], "level": "LOUD"}, "level", "DEBUG / INFO / WARNING / ERROR / CRITICAL"),
     ({"kind": "log", "scope": ["prod"], "text": "(a+)+", "regex": True}, "text", "repeated group"),
+    ({"kind": "log", "scope": ["prod"], "text": ".*.*x", "regex": True}, "text", "open repeat"),
+    ({"kind": "log", "scope": ["prod"], "text": r"(.|\s)*x", "regex": True}, "text", "alternation"),
     ({"kind": "log", "scope": ["prod"], "text": "x" * 201}, "text", "at most 200"),
     ({"kind": "log", "scope": ["box"]}, "scope", "prod / dev"),
     ({"kind": "usage", "scope": ["prod"], "over": 5}, "scope", "one agent"),

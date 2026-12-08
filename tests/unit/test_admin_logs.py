@@ -198,21 +198,40 @@ def test_the_window_named_or_from_to():
 @pytest.mark.parametrize("pattern, why", [
     ("(a+)+$", "repeated group"), ("(.*)*", "repeated group"), (r"(\w+\s?)*x", "repeated group"),
     ("(x+)*y", "repeated group"), (r"(a)\1", "backreference"), ("a" * 201, "longer than 200"),
-    ("(unclosed", "not a valid regex"), (".*a.*b.*c.*d", "open repeats"),
+    ("(unclosed", "not a valid regex"), (".*a.*b.*c.*d", "open repeat"),
+    # v5.3 code review #1: shapes the old check let through, each backtracking for minutes on one long line
+    (r"(.|\s)*x", "alternation inside a repeat"), ("(a|aa)*c", "alternation inside a repeat"),
+    ("(?:a|a)+$", "alternation inside a repeat"), (".*.*x", "open repeat"), ("a.*b.*c", "open repeat"),
+    (r"\w+\s\d+", "open repeat"), (r".*\d{1,8}\d{1,8}x", "short repeats"),
+    (r"\d{1,8}\d{1,8}\d{1,8}\d{1,8}\d{1,8}x", "short repeats"),
 ])
 def test_a_pathological_regex_is_refused_naming_why(pattern, why):
     with pytest.raises(lg.Refused, match=why):
         lg.matcher(pattern, True)
 
 
-@pytest.mark.parametrize("pattern", [r"inbox\s+turn", r"(\d{2}:){2}\d{2}", "kettle|teapot", r"ERROR.*kettle",
-                                     r"(ab)+", r"lumi\.(brain|server)"])
+_ORDINARY = [r"inbox\s+turn", r"(\d{2}:){2}\d{2}", "kettle|teapot", r"ERROR.*kettle", r"(ab)+",
+             r"lumi\.(brain|server)", r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}", r"[\s\S]*x", r"time(d)? ?out"]
+
+
+@pytest.mark.parametrize("pattern", _ORDINARY)
 def test_an_ordinary_regex_runs(pattern):
     assert lg.matcher(pattern, True) is not None
 
 
+@pytest.mark.parametrize("pattern", _ORDINARY)
+def test_every_pattern_the_check_lets_through_is_fast_on_its_worst_line(pattern):
+    # v5.3 code review #1: whatever passes runs in bounded time on lines built to make it backtrack (a line is cut
+    # to LINE_MAX first) — Python's re holds the GIL, so a slow one would stop the panel's every thread.
+    test = lg.matcher(pattern, True)
+    for line in ("a" * 5000, " " * 5000, "1." * 2500, "ab" * 2500, "ERROR " * 900, "x1:" * 1700):
+        started = time.monotonic()
+        test(line)
+        assert time.monotonic() - started < 0.25, (pattern, line[:6])
+
+
 def test_a_one_megabyte_line_is_matched_in_bounded_time():
-    test = lg.matcher(r"a.*b.*c", True)
+    test = lg.matcher(r"a.*c", True)
     line = "a" * 1_000_000
     started = time.monotonic()
     assert test(line) is False

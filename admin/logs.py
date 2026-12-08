@@ -57,7 +57,10 @@ LINES_MAX = 2_000          # the most lines one answer without a pattern carries
 DOWNLOAD_MAX = 20_000      # the most lines a download carries
 AT_SPAN = 50               # the lines before and after the moment a deep link opens
 CONTEXT = 2                # the lines of the same source shown before and after a match
-REPEATS_MAX = 3            # the most repeats of varying length one regex may hold
+OPEN_MAX = 1               # the most open repeats (unbounded, or longer than SHORT_MAX) one regex may hold
+SHORT_MAX = 8              # a repeat of varying length up to this many rounds is short (\d{1,3})
+SHORT_WAYS_MAX = 4096      # the most ways the short repeats may split a match (\d{1,3} four times: 81)
+SHORT_WAYS_OPEN_MAX = 16   # … beside an open repeat, which multiplies them by the line's length again
 RANGES = {"1h": timedelta(hours=1), "6h": timedelta(hours=6), "24h": timedelta(hours=24)}
 RANGE_MAX = timedelta(days=10)  # a custom range reaches back at most as far as the instances keep their logs
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -333,10 +336,14 @@ def _unbounded_inside(items) -> bool:
 
 
 def check_regex(pattern: str) -> re.Pattern[str]:
-    """Compile a regex the explorer may run, or raise :class:`Refused` saying why: longer than
-    :data:`PATTERN_MAX`, not a valid regex, a backreference, a nested quantifier (a repeated group that holds a
-    repeat of varying length — ``(a+)+``, ``(.*)*``, ``(\\w+\\s?)*`` — the shape that backtracks without end), or more
-    than :data:`REPEATS_MAX` repeats of varying length (each one more multiplies the work on a long line)."""
+    """Compile a regex the explorer (and a ``log`` alert rule) may run, or raise :class:`Refused` saying why: longer
+    than :data:`PATTERN_MAX`, not a valid regex, a backreference, a nested quantifier (a repeated group that holds a
+    repeat of varying length — ``(a+)+``, ``(.*)*``, ``(\\w+\\s?)*``), an alternation inside a repeat (``(.|\\s)*``,
+    ``(a|aa)*``), more than :data:`OPEN_MAX` open repeat (``.*``, ``\\w+``, ``x{1,99}``) or more than
+    short ones (``\\d{1,3}``) splitting a match too many ways (:data:`SHORT_WAYS_MAX`, beside an open repeat
+    :data:`SHORT_WAYS_OPEN_MAX`). Each of those shapes backtracks without end on some line — and Python's
+    ``re`` holds the GIL while it runs, so one such search stopped the whole panel (v5.3 code review #1: ``.*.*x`` on
+    a 2000-character line ran for minutes). One open repeat costs at most ~20 ms on a line cut to :data:`LINE_MAX`."""
     if len(pattern) > PATTERN_MAX:
         raise Refused(f"the pattern is longer than {PATTERN_MAX} characters")
     try:
@@ -344,16 +351,27 @@ def check_regex(pattern: str) -> re.Pattern[str]:
         compiled = re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
         raise Refused(f"not a valid regex — {exc}") from None
-    repeats = 0
+    opened, ways = 0, 1
     for op, arg in _walk(parsed):
         if op in (_op("GROUPREF"), _op("GROUPREF_EXISTS")):
             raise Refused("a backreference can make a search run without end — not allowed here")
         if str(op) in _REPEATS and arg[1] > 1 and _unbounded_inside(arg[2]):
             raise Refused("a repeated group that holds a repeat (like (a+)+) can make a search run without end — "
                           "not allowed here")
-        repeats += _variable(op, arg)
-    if repeats > REPEATS_MAX:
-        raise Refused(f"more than {REPEATS_MAX} open repeats (like .* or \\w+) in one pattern — too slow to run here")
+        if str(op) in _REPEATS and arg[1] > 1 and any(o is _op("BRANCH") for o, _ in _walk(arg[2])):
+            raise Refused("an alternation inside a repeat (like (.|\\s)* or (a|aa)*) can make a search run without "
+                          "end — write a class instead, like [\\s\\S]*")
+        if _variable(op, arg):
+            if arg[1] > SHORT_MAX:
+                opened += 1
+            else:
+                ways *= arg[1] - arg[0] + 1
+    if opened > OPEN_MAX:
+        raise Refused(f"more than {OPEN_MAX} open repeat (like .* or \\w+) in one pattern — too slow to run here; "
+                      "search the text or keep one")
+    if ways > (SHORT_WAYS_OPEN_MAX if opened else SHORT_WAYS_MAX):
+        raise Refused("too many short repeats (like \\d{1,3}) in one pattern" + (" beside an open one" if opened else "")
+                      + " — too slow to run here")
     return compiled
 
 
