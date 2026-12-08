@@ -533,6 +533,39 @@ def test_v5_3_two_alerts_of_one_incident_make_one_message(tmp_path):
     assert len(sender.sent) == 1
 
 
+def test_v5_3_review_3_a_grouped_hold_ends_with_its_incident_and_a_critical_is_never_held_behind_a_warning(tmp_path):
+    open_now = {"dev": "dev-1"}
+    rules = (_rule(id="server-red", kind="check", scope="[dev]", check="server", severity="warning"),
+             _rule(id="state-red", kind="check", scope="[dev]", check="state", severity="warning"),
+             _rule(id="mood-red", kind="check", scope="[dev]", check="mood", severity="critical"))
+    alerts, clock, sender = _engine(tmp_path, *rules, incident_of=lambda name: open_now.get(name))
+    alerts.observe({"dev": _run(server=RED, state=GREEN, mood=GREEN)})
+    assert sender.sent == ["⚠ Lumi dev failing: server (down — unreachable) — «server red»\nincident dev-1"]
+    clock.tick(1)
+    events = alerts.observe({"dev": _run(server=RED, state=RED, mood=RED)})
+    assert [(e["rule"], e["sent"], e["why"]) for e in events] == [
+        ("state-red", False, "held — grouped with «server red» — same incident"),  # a warning behind a warning
+        ("mood-red", True, None)]  # a critical is never held behind a warning
+    assert sender.sent[1] == "⚠ Lumi dev failing: mood (down — unreachable) — «mood red»\nincident dev-1"
+    clock.tick(1)
+    open_now["dev"] = None  # the incident closes; the held warning is told now, not two days later
+    alerts.observe({"dev": _run(server=GREEN, state=RED, mood=RED)})
+    assert sender.sent[2:] == ["✓ Lumi dev recovered after 2 min — «server red»",
+                               "⚠ Lumi dev failing: state (down — unreachable) — «state red»\nincident dev-1"]
+
+
+def test_v5_3_review_3_a_warning_stays_grouped_behind_a_critical_while_the_incident_is_open(tmp_path):
+    rules = (_rule(id="state-red", kind="check", scope="[dev]", check="state", severity="critical"),
+             _rule(id="server-red", kind="check", scope="[dev]", check="server", severity="warning"))
+    alerts, clock, sender = _engine(tmp_path, *rules, incident_of=lambda name: "dev-1")
+    alerts.observe({"dev": _run(state=RED, server=GREEN)})
+    clock.tick(1)
+    alerts.observe({"dev": _run(state=RED, server=RED)})
+    clock.tick(1)
+    alerts.observe({"dev": _run(state=RED, server=RED)})
+    assert len(sender.sent) == 1
+
+
 def test_v5_3_the_same_rule_flapping_inside_one_incident_is_not_grouped(tmp_path):
     alerts, clock, sender = _engine(tmp_path, incident_of=lambda name: "prod-1")  # v2.11's flap, one incident
     for _ in range(3):

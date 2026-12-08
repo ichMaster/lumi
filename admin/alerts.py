@@ -572,15 +572,25 @@ class Alerts:
         until = self.snoozes.get(rule_id)
         return until if until and (_when(until) or now) > now else None
 
+    def _grouped(self, rule: rl.Rule, firing: Firing) -> str | None:
+        """The words of the alert this firing's incident was already told by — only while that incident is still the
+        instance's open one, and never a critical rule behind a non-critical one (code review #3)."""
+        first = self.incident_sent.get(firing.incident or "")
+        if not first or first.get("rule") == rule.id or self._incident(firing.scope) != firing.incident:
+            return None
+        lead = first.get("severity") or getattr(self.rule(str(first.get("rule"))), "severity", None)
+        if rule.severity == "critical" and lead != "critical":
+            return None
+        return str(first.get("words"))
+
     def _hold(self, rule: rl.Rule, firing: Firing, now: datetime) -> tuple[str, str] | None:
         """Why this firing's failing message can't go now (the reason, its words), or ``None``."""
         if rule.muted:
             return "muted", HELD_MUTED
         if until := self._snoozed(rule.id, now):
             return "snoozed", _held_snoozed(until, now)
-        first = self.incident_sent.get(firing.incident or "")
-        if first and first.get("rule") != rule.id:
-            return "grouped", f"held — grouped with «{first.get('words')}» — same incident"
+        if (words := self._grouped(rule, firing)) is not None:
+            return "grouped", f"held — grouped with «{words}» — same incident"
         if rule.severity != "critical" and rl.in_window(rule.quiet, now):
             return "quiet_hours", (f"held — quiet hours {rl.clock_range(rule.quiet)}, sent as one message when "
                                    "they end")
@@ -716,7 +726,9 @@ class Alerts:
                     note(rule, firing, "failing", False, NOT_SENT, "refused")
             if ok and incident and incident not in self.incident_sent:
                 rule = items[0][0]
-                self.incident_sent[incident] = {"rule": rule.id, "words": rule.words, "ts": _iso(now)}
+                critical = any(r.severity == "critical" for r, _ in items)  # what may be grouped behind it
+                self.incident_sent[incident] = {"rule": rule.id, "words": rule.words, "ts": _iso(now),
+                                                "severity": "critical" if critical else rule.severity}
 
     def _deliver_batch(self, now: datetime, stamp: str, lines: list[dict], events: list[dict]) -> None:
         """The messages held for quiet hours that have ended go as one."""
