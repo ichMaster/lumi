@@ -12,7 +12,16 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.2.0 — The health monitor** (version 5; version 4 complete, last 4.8.1).
+**5.3.0 — Logs and alerts** (version 5; version 4 complete, last 4.8.1).
+- **Logs:** every log on the box in one view — both instances' logs, their containers, the panel and the deploy
+  agent — merged by time, filtered by range, level, logger and a text or a regex, each match with its context; a live
+  tail, a link to any line and a download. Every secret is hidden before a line leaves the panel.
+- **Alerts:** rules in `~/lumi/admin/alerts.yaml` — a check, a log line, the cost, a container restart or OOM kill, a
+  scheduled row that hasn't fired — each with its severity, quiet hours, rate limit and reminders; a back-test shows how
+  often a rule would have fired in the last 7 days. One Telegram message per instance through the admin bot, held
+  overnight and sent as one in the morning; acknowledge, snooze and mute from the panel.
+
+**5.2.0 — The health monitor** (version 5).
 - **Health:** thirteen checks per instance, each with its threshold, its last 24 hours, 7 or 30 days as a strip of 48
   cells and its uptime; the panel keeps the minutes for 48 hours and an hourly rollup for 90 days. New checks: the
   deploy agent, prod's data archive, a release waiting for `confirm`, the Agora room, her voice keys, failed Telegram
