@@ -2271,7 +2271,7 @@ integration — the health API over the fake runner with stats.
 
 ### v5.3 — Logs and alerts: the log explorer and the alert rules
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-352…356).
 
 **Goal:** the owner finds a log line across both instances in seconds, and chooses what sends a Telegram alert.
 
