@@ -2331,7 +2331,7 @@ fake sender.
 
 ### v5.4 — The audit: every change to an instance, wherever it came from
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-357…360).
 
 **Goal:** one record of everything that changed either instance — from the panel or not — searchable, with the diff,
 and checkable for tampering.
