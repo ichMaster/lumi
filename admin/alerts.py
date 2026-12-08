@@ -22,6 +22,13 @@ minutes, stays while it holds and clears when it stops (the recovery).
 - one **recovery** ("recovered after N min"), only after its failing message went out;
 - a **reminder** every ``repeat_min`` while a sent firing holds and nobody acknowledged it.
 
+**v5.4 (LUMI-359) — the ``change`` rules** have no firing: each run reads the audit entries written since the rule's
+position (kept in the state; a new rule — or one switched on again — starts at the stream's end), keeps those that
+change one of its instances (:func:`admin.evaluators.is_change`) and sends an instance's changes of the run as **one**
+message (:func:`admin.evaluators.change_message`). Muted → dropped; snoozed → kept until the snooze ends; a non-critical
+rule's quiet hours → into the morning's "held overnight" message; the rate limit → kept, sent as one when the window
+ends; a refused send → tried again next run. No recovery, no reminder.
+
 **The owner's actions:** :meth:`ack` (stops the reminders; the firing stays listed until it clears), :meth:`snooze`
 (one rule, an hour or until 08:00), :meth:`mute` / :meth:`unmute` (the rule's ``muted`` in ``alerts.yaml``),
 :meth:`switch` (its ``on``); **the editor** (LUMI-354): :meth:`preview` (a rule saved — added or replaced by its id —
@@ -76,6 +83,7 @@ BATCH_MAX = 30  # the most lines one "held overnight" message lists
 TELEGRAM_MAX = 4096  # Telegram refuses a longer message (counted in UTF-16 units)
 FIT_MAX = 3900  # a longer message is cut here, at a line break, and the cut note added
 CUT_NOTE = "\n… (cut — the rest is in the panel's alert history)"
+CHANGES_KEEP = 200  # v5.4: the most changes kept waiting per change rule and instance (then counted)
 _log = logging.getLogger("lumi.admin.alerts")
 
 
@@ -336,7 +344,7 @@ class Alerts:
                  known: rl.Known | None = None, incident_of: Callable[[str], str | None] | None = None,
                  samples: Any = None, model_failures: Callable[[str], int | None] | None = None,
                  panel_url: str | None = None, instances: Iterable[rd.Instance] = (),
-                 rollups: us.Rollups | None = None) -> None:
+                 rollups: us.Rollups | None = None, audit: Any = None) -> None:
         self.cfg = cfg
         self.sender = sender
         self.clock = clock
@@ -349,6 +357,7 @@ class Alerts:
         self.panel_url = (panel_url or "").strip().rstrip("/") or None
         self.instances = {i.name: i for i in instances}  # v5.3 (LUMI-354): the log / usage / schedule rules' data
         self.rollups = rollups
+        self.audit = audit  # v5.4: admin.audit.Audit — the change rules' stream (create_app hands the panel's in)
         self._log_tails: dict[str, ev.LogTail] = {}        # instance → its log rules' lines, followed by offset
         self._origin_tails: dict[str, ev.OriginTail] = {}  # instance → its ledger's schedule:<row> calls
         self._past: dict[str, tuple[str, dict[str, float]]] = {}  # usage scope → (today, the month's earlier days)
@@ -365,6 +374,8 @@ class Alerts:
         self.incident_sent: dict[str, dict] = {}   # incident → the rule whose message went out for it
         self.last_fired: dict[str, dict] = {}      # rule → {ts, scope}
         self.last_sent: dict[str, str] = {}        # instance → its last message
+        self.change_at: dict[str, str] = {}        # v5.4: change rule → the hash of the last audit entry it read
+        self.changes: dict[str, dict] = {}         # v5.4: "<rule>|<scope>" → {since, texts, extra, noted} not yet sent
         self.batch_noted = False
         self._saved = ""
         self._pruned: str | None = None
@@ -406,7 +417,8 @@ class Alerts:
     def _state(self) -> dict:
         return {"firings": {k: asdict(f) for k, f in self.firings.items()}, "holding": self.holding,
                 "rate": self.rate, "snoozes": self.snoozes, "held": self.held, "incident_sent": self.incident_sent,
-                "last_fired": self.last_fired, "last_sent": self.last_sent, "batch_noted": self.batch_noted}
+                "last_fired": self.last_fired, "last_sent": self.last_sent, "batch_noted": self.batch_noted,
+                "change_at": self.change_at, "changes": self.changes}
 
     def _load_state(self) -> None:
         if self.home is None:
@@ -420,7 +432,7 @@ class Alerts:
             _log.warning("%s is unreadable — the alerts start from nothing", STATE_FILE)
             return
         self.firings = firings
-        for name in ("holding", "rate", "snoozes", "incident_sent", "last_fired", "last_sent"):
+        for name in ("holding", "rate", "snoozes", "incident_sent", "last_fired", "last_sent", "change_at", "changes"):
             value = data.get(name)
             if isinstance(value, dict):
                 setattr(self, name, value)
@@ -673,8 +685,8 @@ class Alerts:
             recovered: list[tuple[rl.Rule, Firing]] = []
             seen: set[str] = set()
             for rule in self.rules:
-                if not rule.on or not rule.evaluated:
-                    continue
+                if not rule.on or not rule.evaluated or rule.kind == "change":
+                    continue  # a change rule has no firing: _read_changes below
                 for scope in rl.scopes(rule, self.known):
                     key = f"{rule.id}|{scope}"
                     if rule.kind == "schedule" and run.scheduler_off(scope):
@@ -711,6 +723,7 @@ class Alerts:
             for key in [k for k in self.holding if k not in seen]:
                 self.holding.pop(key, None)
             run.forget()
+            self._read_changes(stamp)
 
             self._out = []
             self._deliver_batch(now, stamp, lines, events)
@@ -718,6 +731,7 @@ class Alerts:
                 self._recover(rule, firing, now, note)
             self._deliver_failing(now, note)
             self._deliver_reminders(now, stamp, note)
+            self._deliver_changes(now, stamp, lines)
             out, self._out = self._out, []
         results = self._deliver(out)  # the lock let go: the routes answer while Telegram is slow or down
         with self._lock:
@@ -739,6 +753,95 @@ class Alerts:
             return self.samples.events(since=now - timedelta(minutes=span))
         except Exception:  # noqa: BLE001 — a reader's surprise never stops the alerts
             return []
+
+    # --- v5.4 (LUMI-359): the change rules ------------------------------------------------------------------------
+
+    def _read_changes(self, stamp: str) -> None:
+        """Each change rule reads the audit from its position: the matching entries wait in ``changes`` per instance."""
+        rules = [r for r in self.rules if r.kind == "change"]
+        ids = {r.id for r in rules if r.on}
+        for rule_id in [k for k in self.change_at if k not in ids]:  # gone or off: starts at the end when back
+            self.change_at.pop(rule_id)
+        for key in [k for k in self.changes if k.split("|", 1)[0] not in ids]:
+            self.changes.pop(key)
+        if self.audit is None:
+            return
+        for rule in rules:
+            if not rule.on:
+                continue
+            at = self.change_at.get(rule.id)
+            try:
+                newer, head, found = self.audit.after(at)
+            except Exception:  # noqa: BLE001 — a reader's surprise never stops the alerts
+                _log.warning("the audit could not be read for the change rule %s", rule.id, exc_info=True)
+                continue
+            if head is not None:
+                self.change_at[rule.id] = head
+            if at is not None and not found:
+                _log.warning("the change rule %s lost its place in the audit — it reads on from the end", rule.id)
+            for entry in newer:
+                scope = entry.get("instance")
+                if scope not in rule.scope or not ev.is_change(entry, rule.fields["sources"]):
+                    continue
+                pending = self.changes.setdefault(f"{rule.id}|{scope}",
+                                                  {"since": entry.get("ts"), "texts": [], "extra": 0, "noted": []})
+                if len(pending["texts"]) < CHANGES_KEEP:
+                    pending["texts"].append(ev.change_text(entry))
+                else:
+                    pending["extra"] += 1
+                self.last_fired[rule.id] = {"ts": stamp, "scope": scope}
+
+    def _deliver_changes(self, now: datetime, stamp: str, lines: list[dict]) -> None:
+        """Each instance's waiting changes as one message — or held, as any rule's message is (see the module doc)."""
+        for key, pending in list(self.changes.items()):
+            rule_id, scope = key.split("|", 1)
+            rule = self.rule(rule_id)
+            texts = [*pending.get("texts", []),
+                     *([f"… and {pending['extra']} more (the panel's audit)"] if pending.get("extra") else [])]
+            if rule is None or not texts:
+                self.changes.pop(key, None)
+                continue
+
+            def note(sent: bool, why: str | None, reason: str | None, *, rule: rl.Rule = rule, scope: str = scope,
+                     pending: dict = pending, texts: list[str] = texts) -> None:
+                if not sent and reason in pending["noted"]:
+                    return
+                if not sent and reason:
+                    pending["noted"].append(reason)
+                lines.append({"ts": stamp, "firing": None, "rule": rule.id, "words": rule.words,
+                              "severity": rule.severity, "scope": scope, "incident": None, "what": "change",
+                              "sent": sent, "why": why, "reason": reason,
+                              "detail": _short(self._clean(scope, "; ".join(texts)))})
+
+            if rule.muted:
+                note(False, HELD_MUTED, "muted")
+                self.changes.pop(key, None)  # a muted rule's change is dropped, never sent later
+                continue
+            if until := self._snoozed(rule.id, now):
+                note(False, _held_snoozed(until, now), "snoozed")
+                continue
+            if rule.severity != "critical" and rl.in_window(rule.quiet, now):
+                self.held.append({"change": True, "firing": None, "key": key, "rule": rule.id, "words": rule.words,
+                                  "scope": scope, "since": pending.get("since"), "incident": None, "ended": None,
+                                  "detail": "; ".join(texts)})
+                note(False, _held_quiet(rule), "quiet_hours")
+                self.changes.pop(key, None)
+                continue
+            last = _when(self.rate.get(key))
+            if rule.rate_limit_min and last is not None and now - last < timedelta(minutes=rule.rate_limit_min):
+                note(False, f"held — rate limit: one change message per rule and instance per "
+                            f"{rule.rate_limit_min} minutes, the rest sent as one when it ends", "rate_limit")
+                continue
+
+            def done(ok: bool, *, key: str = key, note: Callable[..., None] = note) -> None:
+                if ok:
+                    self.rate[key] = stamp
+                    self.changes.pop(key, None)
+                    note(True, None, None)
+                else:
+                    note(False, NOT_SENT, "refused")
+
+            self._queue(scope, ev.change_message(scope, texts), done)
 
     def _recover(self, rule: rl.Rule, firing: Firing, now: datetime, note: Callable[..., None]) -> None:
         for entry in self.held:  # waiting for the morning: it says "recovered" there instead
@@ -828,6 +931,9 @@ class Alerts:
             return
         rows = []
         for entry in due:
+            if entry.get("change"):  # v5.4: a change held for the quiet hours — what changed, no state
+                rows.append(f"· {entry.get('scope')} {_hhmm(entry.get('since'), now)}: 🔧 {entry.get('detail')}")
+                continue
             state = (f"recovered after {_duration((_when(entry['ended']) or now) - (_when(entry.get('since')) or now))}"
                      if entry.get("ended") else "still failing")
             link = self._link(entry.get("incident"))
@@ -1042,7 +1148,7 @@ class Alerts:
         nothing written); each detail from the data redacted (``note``, else the engine's redaction), then capped."""
         clean = note or (lambda text: self._clean("", text))
         stores = ev.Stores(instances=list(self.instances.values()), known=self.known, health=health,
-                           samples=self.samples, rollups=self.rollups)
+                           samples=self.samples, rollups=self.rollups, audit=self.audit)
         return ev.backtest(rule, stores, self.clock(), lambda text: _short(clean(text)))
 
     # --- the views ---------------------------------------------------------------------------------------------------

@@ -20,13 +20,19 @@ engine would have done over the same data:
 - ``schedule`` — :func:`schedule_condition` over a row's firings (``schedule.state`` by the row's directive, and the
   ``schedule:<row>`` origins of the model-call ledger by its name or directive; ``any``: every row's): the last firing
   older than H hours inside the rule's window holds, a firing within H hours recovers it, outside the window nothing
-  changes. An instance whose scheduler is off has no schedule data.
+  changes. An instance whose scheduler is off has no schedule data;
+- ``change`` (v5.4, LUMI-359) — no condition but an event: :func:`is_change` picks the audit entries that change an
+  instance (a panel write that succeeded, every outside change, a deploy / confirm / rollback, a container started,
+  stopped or restarted outside the panel — not a restart after a crash — and the window's actions when the rule lists
+  them), :func:`change_text` puts one in words (a secret named, never shown) and :func:`change_message` makes an
+  instance's changes of one run one message.
 
 **The back-test** (:func:`backtest`) sends nothing and writes nothing. It reads the health minute rows (48 hours) and
 beyond them the hourly rollup (an hour counts when its red, or amber and red, minutes reach the rule's ``for_min`` —
 marked approximate); the logs' newest 8 MB per file (the instances keep 10 days); the ledgers and the daily rollups;
-the container events and minute rows; the ``schedule:<row>`` origins. The answer counts the firings, gives each one's
-start, end and detail (redacted), and names the window each part covered.
+the container events and minute rows; the ``schedule:<row>`` origins; (v5.4) the audit, whose matching entries of one
+minute and one instance are one message. The answer counts the firings, gives each one's start, end and detail
+(redacted), and names the window each part covered.
 """
 
 from __future__ import annotations
@@ -538,6 +544,7 @@ class Stores:
     samples: Any = None  # admin.samples.Samples — .minutes, .hours, .events()
     rollups: us.Rollups | None = None
     log_limit: int = lg.FILE_READ_MAX
+    audit: Any = None    # admin.audit.Audit — v5.4: the change rules' stream
 
 
 def minutes_between(start: datetime, end: datetime) -> list[datetime]:
@@ -736,6 +743,127 @@ def _bt_usage(rule: rl.Rule, scope: str, st: Stores, start: datetime, now: datet
     return firings, covered, []
 
 
+# --- v5.4 (LUMI-359): the change rules — the audit's entries that change an instance ----------------------------------
+
+PANEL_WRITES = ("settings", "secret set", "secret clear", "section", "rollback", "promote")  # admin/app.py write()
+AGENT_STEPS = ("deploy", "confirm", "rollback")
+DOCKER_ACTIONS = ("start", "stop", "restart")
+CHANGES_MAX = 20  # the most changes one message lists (then "… and N more")
+
+
+def _word(result: Any) -> str:
+    text = str(result or "")
+    return text.split(":", 1)[0].split(";", 1)[0].strip()
+
+
+def is_change(entry: dict, sources: Iterable[str]) -> bool:
+    """An audit entry a change rule with these ``sources`` tells: a panel write of an instance's files that was done,
+    every outside change, a deploy / confirm / rollback of the deploy agent, a container started / stopped / restarted
+    outside the panel (not Docker's restart after a crash — the container rules' business), a window action."""
+    source = entry.get("source") or "panel"
+    if source not in sources:
+        return False
+    action, changes = entry.get("action"), entry.get("changes") or {}
+    if source == "panel":
+        return action in PANEL_WRITES and _word(entry.get("result")) == "done"
+    if source == "agent":
+        return action in AGENT_STEPS
+    if source == "docker":
+        return action in DOCKER_ACTIONS and "after_exit" not in changes
+    return source in ("outside", "window")
+
+
+def _value(value: Any) -> str:
+    if value is None:
+        return "default"
+    if isinstance(value, list | tuple):
+        return ", ".join(str(v) for v in value) or "[]"
+    return str(value)
+
+
+def diff_words(changes: dict) -> str:
+    """``{key: [old, new]}`` → ``key old → new``; a secret ``key changed``; a section ``key (section edited)``."""
+    parts = []
+    for key, value in (changes or {}).items():
+        if isinstance(value, list) and len(value) == 2:
+            parts.append(f"{key} {_value(value[0])} → {_value(value[1])}")
+        elif value == "(secret)":
+            parts.append(f"{key} changed")
+        else:
+            parts.append(f"{key} {value}")
+    return ", ".join(parts)
+
+
+def _outcome(entry: dict) -> str:
+    result = str(entry.get("result") or "")
+    return "the smoke is green" if _word(result) == "done" else result
+
+
+def change_text(entry: dict) -> str:
+    """One change in words — the message's line. A secret is named by its key; its value is never in an entry."""
+    source = entry.get("source") or "panel"
+    action, target = str(entry.get("action") or ""), str(entry.get("target") or "")
+    changes = entry.get("changes") or {}
+    if source == "outside":
+        if _word(entry.get("result")) == "failed":
+            return f"{target} changed outside the panel and can't be read"
+        if target == "secrets.yaml":
+            return f"secrets.yaml: {', '.join(changes) or 'its text'} changed outside the panel"
+        return f"settings changed outside the panel: {diff_words(changes) or 'a comment or the layout only'}"
+    if source == "panel":
+        if action in ("secret set", "secret clear"):
+            return f"secrets.yaml: {target} {'set' if action == 'secret set' else 'cleared'} in the panel"
+        what = {"settings": "settings changed", "section": f"the {target} section changed",
+                "rollback": "settings rolled back", "promote": "settings promoted from dev"}.get(action, action)
+        diff = diff_words(changes)
+        return f"{what} in the panel" + (f": {diff}" if diff else "")
+    if source == "agent":
+        if action == "confirm":
+            return f"{target} confirmed for prod"
+        if action == "deploy":
+            archive = changes.get("archive")
+            kept = f" (archive {Path(str(archive)).name})" if archive else ""
+            return f"deploy {changes.get('tag') or target}{kept}, {_outcome(entry)}"
+        return f"rolled back {changes.get('from')} → {changes.get('to') or target}, {_outcome(entry)}"
+    if source == "docker":
+        verb = {"start": "started", "stop": "stopped", "restart": "restarted"}.get(action, action)
+        code = changes.get("exit_code")
+        return f"{target} {verb} outside the panel" + (f" (exit code {code})" if code is not None else "")
+    return f"{action} {target} in the window"
+
+
+def change_message(scope: str, texts: list[str]) -> str:
+    """An instance's changes of one run as one message."""
+    if len(texts) == 1:
+        return f"🔧 Lumi {scope} — {texts[0]}"
+    shown = texts[:CHANGES_MAX]
+    more = [f"· … and {len(texts) - CHANGES_MAX} more (the panel's audit)"] if len(texts) > CHANGES_MAX else []
+    return f"🔧 Lumi {scope} — {len(texts)} changes:\n" + "\n".join([*(f"· {x}" for x in shown), *more])
+
+
+def _bt_change(rule: rl.Rule, scope: str, st: Stores, start: datetime, now: datetime, note: Note
+               ) -> tuple[list[dict], list[dict], list[str]]:
+    """The audit's entries of the last days on this instance that the rule tells, one message per minute — the
+    engine reads the stream once a minute."""
+    if st.audit is None:
+        return [], [], ["the audit can't be read"]
+    entries, more = st.audit.entries(instance=scope, start=start, end=now, limit=20_000)
+    by_minute: dict[str, list[str]] = {}
+    for entry in reversed(entries):
+        if not is_change(entry, rule.fields["sources"]):
+            continue
+        when = when_of(entry.get("ts"), now.tzinfo)
+        if when is None:
+            continue
+        by_minute.setdefault(iso(when.replace(second=0, microsecond=0)), []).append(change_text(entry))
+    firings = [{"since": minute, "until": None, "detail": note(change_message(scope, texts)), "approximate": False}
+               for minute, texts in sorted(by_minute.items())]
+    first = when_of(entries[-1].get("ts"), now.tzinfo) if entries else None
+    covered = [_part("the audit", scope, max(start, first) if first else None, now if first else None)]
+    return firings, covered, (["the audit holds more than 20,000 entries for these days — the newest were read"]
+                              if more else [])
+
+
 def _bt_schedule(rule: rl.Rule, scope: str, st: Stores, start: datetime, now: datetime
                  ) -> tuple[list[dict], list[dict], list[str]]:
     f = rule.fields
@@ -772,6 +900,8 @@ def backtest(rule: rl.Rule, st: Stores, now: datetime, note: Note, days: int = B
             got = _bt_log(rule, scope, st, start, now, note)
         elif rule.kind == "usage":
             got = _bt_usage(rule, scope, st, start, now)
+        elif rule.kind == "change":
+            got = _bt_change(rule, scope, st, start, now, note)
         else:
             got = _bt_schedule(rule, scope, st, start, now)
         firings += [x | {"scope": scope} for x in got[0]]  # each condition redacts and caps its own data

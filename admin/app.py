@@ -110,6 +110,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     app = FastAPI(title="Lumi admin", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.samples = samples
     app.state.audit = audit  # v5.4: the stream the watchers and the tests write too
+    if alerts is not None and alerts.audit is None:
+        alerts.audit = audit  # v5.4 (LUMI-359): the change rules read the panel's audit
     app.state.watchers = watchers  # v5.4: `python -m admin` runs them after each health run
 
     def require_token(authorization: str = Header(default="")) -> None:

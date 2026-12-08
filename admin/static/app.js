@@ -2194,8 +2194,9 @@ async function renderLogs() {
 // What is firing (acknowledge, snooze, mute), the rules (on / off; the editor with the back-test, saved through a
 // preview of alerts.yaml's diff and its hash) and the history of every message sent or held, and why. alerts.yaml is
 // the panel's own file: nothing here writes an instance.
-const ALERT_KINDS = ["check", "log", "usage", "container", "schedule"];
-const ALERT_KIND_ICON = { check: "heartbeat", log: "scroll", usage: "coins", container: "cube", schedule: "calendar-blank" };
+const ALERT_KINDS = ["check", "log", "usage", "container", "schedule", "change"];
+const ALERT_KIND_ICON = { check: "heartbeat", log: "scroll", usage: "coins", container: "cube", schedule: "calendar-blank",
+                          change: "wrench" };
 const ALERT_SEVERITIES = ["info", "warning", "critical"];
 const SEV_TONE = { critical: "bad", warning: "warn", info: "info" };
 // the server's own lists (admin/health.py CHECKS, admin/logs.py LEVELS, admin/containers.py SERVICES, admin/rules.py)
@@ -2206,18 +2207,21 @@ const ALERT_TURNS = ["red", "amber or red"];
 const ALERT_MEASURES = ["cost_today", "forecast_month", "provider_cost_today", "turns_hour"];
 const ALERT_EVENTS = ["restart_or_oom", "oom", "exit_nonzero", "restarts", "memory", "cpu"];
 const ALERT_SERVICES = ["server", "telegram-inbound", "telegram-outbound"];
+const ALERT_SOURCES = ["panel", "outside", "agent", "docker", "window"];  // v5.4: a change rule's audit sources
 const ALERT_FIELDS = {  // each kind's fields and their defaults (admin/rules.py FIELDS)
   check: { check: "any", turns: "red", for_min: 0, failures: null },
   log: { logger: "", level: "ERROR", text: "", regex: false, count: 1, window_min: 10 },
   usage: { measure: "cost_today", over: null, provider: null },
   container: { event: "restart_or_oom", services: [], window_min: 10 },
   schedule: { row: "any", hours: null, between: null },
+  change: { sources: ["panel", "outside", "agent", "docker"] },
 };
 const ALERT_EVENT_FIELDS = {  // the fields a container event keeps besides event and services (admin/rules.py)
   restart_or_oom: { window_min: 10 }, oom: { window_min: 10 }, exit_nonzero: { window_min: 10 },
   restarts: { count: 3, window_min: 10 }, memory: { percent: null, for_min: 0 }, cpu: { percent: null, for_min: 0 } };
 const ALERT_VIEW_ONLY = ["words", "evaluated", "snoozed_until", "last_fired"];  // the answer's, never sent back
 const ALERT_WHAT = { recovered: "recovered", reminder: "reminder", "quiet-hours batch": "batch" };
+function defaultSeverity(kind) { return kind === "change" ? "info" : "warning"; }  // admin/rules.py validate()
 const HISTORY_STEPS = [30, 90, 400];  // "more on request": 30 days, then 90, then all the panel keeps
 const BACKTEST_WAIT_MS = 400;
 const alv = { data: null, history: null, days: 30, snooze: null, open: null, ed: null, node: null, timer: null, seq: 0 };
@@ -2333,7 +2337,8 @@ function historyResult(h) { return h.sent ? "sent" : h.reason === "refused" ? "n
 
 function historyRow(h) {
   const res = historyResult(h);
-  const what = ALERT_WHAT[h.what] ? ` — ${t(`alerts.what.${ALERT_WHAT[h.what]}`)}` : "";
+  const what = h.what === "change" ? (h.detail ? ` — ${h.detail}` : "")  // v5.4: what changed, in words
+    : ALERT_WHAT[h.what] ? ` — ${t(`alerts.what.${ALERT_WHAT[h.what]}`)}` : "";
   return el("div", { class: "al-hist" },
     el("span", { class: "mono when" }, localStamp(h.ts)),
     scopeTag(h.scope),
@@ -2449,8 +2454,9 @@ function ruleFor(kind, base, rules) {  // a rule of this kind keeping the common
   const scope = isAgentKind(kind) && !isAgentKind(prev.kind) ? [agent] : scopeFrom(kind, agent, picked);
   const fields = JSON.parse(JSON.stringify(ALERT_FIELDS[kind]));
   return { id: prev.id || newRuleId(kind, rules), kind, on: prev.on ?? true, scope,
-           severity: prev.severity || "warning", quiet: prev.quiet ?? null, rate_limit_min: prev.rate_limit_min ?? 10,
-           repeat_min: prev.repeat_min ?? 0, muted: prev.muted ?? false, ...fields };
+           severity: prev.severity || defaultSeverity(kind), quiet: prev.quiet ?? null,
+           rate_limit_min: prev.rate_limit_min ?? 10, repeat_min: kind === "change" ? 0 : prev.repeat_min ?? 0,
+           muted: prev.muted ?? false, ...fields };
 }
 
 function ruleCopy(r) {  // a rule of the answer as alerts.yaml keeps it (the view's own keys dropped)
@@ -2559,6 +2565,14 @@ function kindFields(r) {  // each kind's fields, as the design draws them
                 : ALERT_SERVICES.filter((x) => x === s || picked.includes(x))); drawEditor(); } }, s))),
               picked.length ? "" : t("alerts.allContainers"))];
   }
+  if (r.kind === "change") {  // v5.4: which of the audit's sources it tells; at least one (the server names a wrong one)
+    const picked = r.sources || [];
+    return [edField(t("alerts.fields.sources"), el("div", { class: "ed-tags" }, ALERT_SOURCES.map((s) => el("button", {
+      class: "ed-chip", type: "button", "aria-pressed": picked.includes(s) ? "true" : "false", title: t(`alerts.sources.${s}`),
+      onclick: () => { setRuleField("sources", picked.includes(s) ? picked.filter((x) => x !== s)
+        : ALERT_SOURCES.filter((x) => x === s || picked.includes(x))); drawEditor(); } }, s)))),
+            el("div", { class: "ed-note" }, t("alerts.changeNote"))];
+  }
   return [edGrid(edField(t("alerts.fields.row"), edInput("row", { placeholder: "any" })),
                  edField(t("alerts.fields.hours"), edInput("hours", { num: true, placeholder: "12" }))),
           edGrid(edTime("between", 0, t("alerts.fields.between")), edTime("between", 1, t("alerts.fields.and")))];
@@ -2585,8 +2599,10 @@ function backtestText(bt) {  // "In the last 7 days this would have fired 2 time
   const list = (bt.firings || []).slice(0, 3).map((f) => t("alerts.backtest.at", { time: shortTime(f.since, now),
                                                                                     scope: agentLabel(f.scope) }));
   const more = bt.fired > list.length ? ` ${t("alerts.backtest.more", { n: bt.fired - list.length })}` : "";
-  const text = bt.fired ? plural("alerts.backtest.fired", bt.fired, { days: bt.days, n: bt.fired, list: list.join(", ") }) + more
-    : t("alerts.backtest.none", { days: bt.days });
+  const sent = bt.rule && bt.rule.kind === "change";  // v5.4: a change rule sends messages, it never fires
+  const text = bt.fired ? plural(sent ? "alerts.backtest.sent" : "alerts.backtest.fired", bt.fired,
+                                 { days: bt.days, n: bt.fired, list: list.join(", ") }) + more
+    : t(sent ? "alerts.backtest.noneSent" : "alerts.backtest.none", { days: bt.days });
   return [text, bt.approximate ? t("alerts.backtest.approximate") : "", ...(bt.notes || [])].filter(Boolean).join(" · ");
 }
 
@@ -2641,7 +2657,10 @@ function pickKind(kind) {  // a new rule's own id follows its kind ("log-1" → 
   const ed = alv.ed;
   const rules = (alv.data && alv.data.rules) || [];
   const auto = !ed.id && ed.rule.id === newRuleId(ed.rule.kind, rules);
+  const was = ed.rule.kind;
+  const keepSev = ed.id || ed.rule.severity !== defaultSeverity(was);  // a new rule's untouched severity follows the kind
   ed.rule = ruleFor(kind, auto ? { ...ed.rule, id: null } : ed.rule, rules);
+  if (!keepSev) ed.rule.severity = defaultSeverity(kind);
   queueBacktest();
   drawEditor();
 }
@@ -2675,7 +2694,8 @@ function drawEditor() {
       edField(t("alerts.fields.severity"), sevs),
       edGrid(edTime("quiet", 0, t("alerts.fields.quietFrom")), edTime("quiet", 1, t("alerts.fields.quietUntil"))),
       el("div", { class: "ed-note" }, r.quiet ? t("alerts.quietNote", { time: qb || qa }) : t("alerts.quietNone")),
-      edGrid(edField(t("alerts.fields.repeat"), edInput("repeat_min", { num: true, placeholder: "0" }), t("alerts.repeatNote")),
+      edGrid(r.kind === "change" ? el("div", { class: "ed-note" }, t("alerts.noRepeat"))  // a change has no reminder
+        : edField(t("alerts.fields.repeat"), edInput("repeat_min", { num: true, placeholder: "0" }), t("alerts.repeatNote")),
              edField(t("alerts.fields.rate"), edInput("rate_limit_min", { num: true, placeholder: "10" }))),
       el("div", { class: "ed-backtest" }, icon("clock-counter-clockwise", 15), ed.btNode),
       ed.error ? el("p", { class: "ed-error", role: "alert" }, ed.error) : ""),

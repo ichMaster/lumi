@@ -2,7 +2,7 @@
 
 A **rule** is ``{id, kind, on, scope, severity, quiet, rate_limit_min, repeat_min, muted, …the kind's fields}``:
 
-- ``kind`` — ``check`` · ``log`` · ``usage`` · ``container`` · ``schedule``;
+- ``kind`` — ``check`` · ``log`` · ``usage`` · ``container`` · ``schedule`` · (v5.4) ``change``;
 - ``scope`` — the instances (``prod``, ``dev``) and/or ``box`` for ``check`` (the box: its disk) / ``container``
   (the box: the panel's own container) (``log``: instances); for ``usage`` and ``schedule`` one agent (``lili``: its
   instances from the registry — a usage rule summing them, a schedule rule watching each), optionally narrowed to one
@@ -22,7 +22,10 @@ A **rule** is ``{id, kind, on, scope, severity, quiet, rate_limit_min, repeat_mi
   - ``container``: ``event`` (``restart_or_oom`` · ``oom`` · ``exit_nonzero`` — each held ``window_min`` after the
     last one · ``restarts`` — ``count`` in ``window_min`` · ``memory`` — over ``percent`` % of the limit · ``cpu`` —
     over ``percent`` %, both for ``for_min``) of ``services`` (none listed: all);
-  - ``schedule``: ``row`` (a row or ``any``), no firing in ``hours`` hours, ``between`` ``HH:MM-HH:MM``.
+  - ``schedule``: ``row`` (a row or ``any``), no firing in ``hours`` hours, ``between`` ``HH:MM-HH:MM``;
+  - ``change`` (v5.4, LUMI-359): ``sources`` — any of ``panel`` · ``outside`` · ``agent`` · ``docker`` · ``window``
+    (default the first four): the audit's entries that change an instance, one message per instance and run, never a
+    firing that stays — so no ``repeat_min`` (refused) and no recovery; ``severity`` ``info`` by default.
 
 :func:`validate` refuses naming the field and the values it allows; :func:`describe` gives the condition in words.
 
@@ -47,8 +50,8 @@ from admin import logs as lg
 from admin.registry import DEFAULT_AGENT, INSTANCES, AdminConfig, AlertsConfig
 
 FILE = "alerts.yaml"
-KINDS = ("check", "log", "usage", "container", "schedule")
-EVALUATED = KINDS  # the kinds the engine evaluates (v5.3: all five since LUMI-354)
+KINDS = ("check", "log", "usage", "container", "schedule", "change")
+EVALUATED = KINDS  # the kinds the engine evaluates (v5.3: all five since LUMI-354; v5.4: change, by the audit)
 SEVERITIES = ("critical", "warning", "info")
 BOX = "box"
 ANY = "any"
@@ -56,6 +59,10 @@ TURNS = ("red", "amber or red")
 CONTAINER_EVENTS = ("restart_or_oom", "oom", "exit_nonzero", "restarts", "memory", "cpu")
 ONE_EVENT = ("restart_or_oom", "oom", "exit_nonzero")
 USAGE_MEASURES = ("cost_today", "forecast_month", "provider_cost_today", "turns_hour")
+SOURCES = ("panel", "outside", "agent", "docker", "window")  # v5.4: a change rule's audit sources (admin/audit.py)
+DEFAULT_SOURCES = ("panel", "outside", "agent", "docker")
+SOURCE_WORDS = {"panel": "settings", "outside": "settings", "agent": "deploys", "docker": "containers",
+                "window": "the window's actions"}
 DEFAULT_ID = "any-check-red"
 DEFAULT_RATE_MIN = 10
 MINUTES_MAX = 1440
@@ -72,6 +79,7 @@ FIELDS: dict[str, dict[str, Any]] = {
     "container": {"event": "restart_or_oom", "services": [], "count": 3, "window_min": 10, "percent": None,
                   "for_min": 0},
     "schedule": {"row": ANY, "hours": None, "between": None},
+    "change": {"sources": list(DEFAULT_SOURCES)},
 }
 EVENT_FIELDS = {  # the container fields each event keeps (the others are refused)
     **{e: ("event", "services", "window_min") for e in ONE_EVENT},
@@ -202,6 +210,9 @@ def describe(rule: Rule) -> str:
         if f.get("services"):
             text += f" — {', '.join(f['services'])}"
         return text
+    if rule.kind == "change":
+        words = list(dict.fromkeys(SOURCE_WORDS[s] for s in f["sources"]))
+        return "change — " + " or ".join(words)
     text = "no firing" + (f" of {f['row']}" if f["row"] != ANY else "") + f" in {f['hours']:g} h"
     if f.get("between"):
         a, b = f["between"].split("-")
@@ -350,6 +361,15 @@ def _kind_fields(raw: dict, kind: str, scope: tuple[str, ...], where: str) -> di
             out["percent"] = _number(raw, "percent", where, hi=100 if event == "memory" else 10_000)
             out["for_min"] = _int(raw, "for_min", 0, 0, MINUTES_MAX, where)
         return {k: out[k] for k in keep}
+    if kind == "change":
+        sources = raw.get("sources", list(DEFAULT_SOURCES))
+        if not isinstance(sources, list) or not sources or not all(isinstance(x, str) for x in sources) \
+                or len(set(sources)) != len(sources):
+            raise _bad(where, "sources", sources, "a list of " + " / ".join(SOURCES) + ", at least one, no repeats")
+        wrong = [x for x in sources if x not in SOURCES]
+        if wrong:
+            raise _bad(where, "sources", wrong[0], " / ".join(SOURCES))
+        return {"sources": [x for x in SOURCES if x in sources]}
     row = raw.get("row", ANY)
     if not isinstance(row, str) or not NAME.match(row):
         raise _bad(where, "row", row, "a schedule row's name, or any")
@@ -371,8 +391,11 @@ def validate(raw: Any, known: Known | None = None, where: str = "rule") -> Rule:
         raise RuleError(f"{where}: {unknown[0]} is not a field of a {kind} rule — allowed: "
                         + ", ".join((*COMMON, *FIELDS[kind])))
     scope = _scope(raw, kind, known, where)
+    if kind == "change" and raw.get("repeat_min") not in (None, 0):
+        raise RuleError(f"{where}: repeat_min is not a field of a change rule — a change has no reminder (0 or none)")
+    severity = _choice(raw, "severity", "info" if kind == "change" else "warning", SEVERITIES, where)
     return Rule(id=rule_id, kind=kind, on=_bool(raw, "on", True, where), scope=scope,
-                severity=_choice(raw, "severity", "warning", SEVERITIES, where), quiet=_window(raw, "quiet", where),
+                severity=severity, quiet=_window(raw, "quiet", where),
                 rate_limit_min=_int(raw, "rate_limit_min", DEFAULT_RATE_MIN, 0, MINUTES_MAX, where),
                 repeat_min=_int(raw, "repeat_min", 0, 0, MINUTES_MAX, where),
                 muted=_bool(raw, "muted", False, where), fields=_kind_fields(raw, kind, scope, where))

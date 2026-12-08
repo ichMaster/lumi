@@ -49,6 +49,7 @@ SOURCES = ("panel", "agent", "outside", "window", "docker")
 RESULTS = ("done", "refused", "failed")
 READ_MAX = 1000  # the most entries one read answers
 EXPORT_MAX = 20_000  # the most entries one export holds
+AFTER_MAX = 5_000  # v5.4: the most entries a change rule reads behind its position in one run
 CSV_COLUMNS = ("ts", "source", "instance", "agent", "action", "target", "result", "changes", "client", "hash")
 
 
@@ -235,6 +236,34 @@ class Audit:
                 return out, True
             out.append(entry | {"hash": digest, "generation": gen, "line": num})
         return out, False
+
+    def after(self, digest: str | None, limit: int = AFTER_MAX) -> tuple[list[dict[str, Any]], str | None, bool]:
+        """v5.4 (LUMI-359): the entries written after the one whose hash is ``digest``, oldest first (each with its
+        ``hash``), the newest entry's hash — the next position — and whether the position was found. ``None``: no
+        position yet — nothing read, the stream's end returned (``""`` when the stream is empty, which reads from its
+        start next time). ``""``: every kept entry. A position no longer among the kept lines (or more than ``limit``
+        entries behind) → nothing, the stream's end, ``False``."""
+        newer: list[dict[str, Any]] = []
+        newest: str | None = None
+        for _gen, _num, line in self._newest_first():
+            h = line_hash(line)
+            newest = newest or h
+            if digest is None:
+                return [], newest, True
+            if h == digest:
+                return newer[::-1], newest, True
+            if len(newer) >= limit:
+                return [], newest, False
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entry.setdefault("source", "panel")
+                newer.append(entry | {"hash": h})
+        if digest == "":
+            return newer[::-1], newest or "", True
+        return [], newest or "", digest is None
 
     def read(self, limit: int = 200, instance: str | None = None) -> list[dict[str, Any]]:
         """The v2.11 read: the newest lines first, optionally one instance's."""

@@ -491,7 +491,8 @@
       "log": "log",
       "usage": "usage",
       "container": "container",
-      "schedule": "schedule"
+      "schedule": "schedule",
+      "change": "change"
     },
     "severity": {
       "info": "info",
@@ -566,7 +567,8 @@
       "quietFrom": "Quiet from",
       "quietUntil": "Quiet until",
       "repeat": "Remind every (min)",
-      "rate": "At most one message in (min)"
+      "rate": "At most one message in (min)",
+      "sources": "Sources"
     },
     "measures": {
       "cost_today": "today’s cost",
@@ -593,7 +595,10 @@
       "fired": "In the last {days} days this would have fired {n} times: {list}",
       "firedOne": "In the last {days} days this would have fired once: {list}",
       "none": "In the last {days} days this would not have fired.",
-      "approximate": "approximate — part of it from the hourly rows"
+      "approximate": "approximate — part of it from the hourly rows",
+      "sent": "In the last {days} days this would have sent {n} messages: {list}",
+      "sentOne": "In the last {days} days this would have sent one message: {list}",
+      "noneSent": "In the last {days} days this would not have sent a message."
     },
     "delete": "Delete",
     "save": "Save rule",
@@ -613,7 +618,16 @@
       "off": "Rule off — {words}",
       "saved": "Rule {id} saved — it applies from the next check",
       "deleted": "Rule {id} deleted"
-    }
+    },
+    "sources": {
+      "panel": "the panel's settings writes",
+      "outside": "settings files changed outside the panel",
+      "agent": "the deploy agent's deploys, confirms and rollbacks",
+      "docker": "containers started, stopped or restarted outside the panel",
+      "window": "the owner's actions in Lili's window"
+    },
+    "changeNote": "One message per instance and run naming what changed — a key, a tag, a service. No recovery, no reminder.",
+    "noRepeat": "A change has no reminder."
   },
   "settings": {
     "needsRestart": "needs a restart",

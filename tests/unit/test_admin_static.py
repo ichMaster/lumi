@@ -1391,7 +1391,8 @@ def test_v5_3_the_rule_drawer_draws_each_kinds_fields_and_back_tests_the_rule(tm
     out.kinds[k] = { labels: labels(), rule: JSON.parse(JSON.stringify(alv.ed.rule)),
                      chips: byClass(inDrawer(), "ed-chip").map((c) => [c.textContent.trim(), c.attrs["aria-pressed"]]) };
   }
-  // usage: a click on prod leaves dev alone → the rule narrows to dev
+  // usage: a click on prod leaves dev alone → the rule narrows to dev (v5.4: back from the change kind first)
+  inDrawer().find((n) => n.tag === "input" && n.attrs.name === "rule-kind" && n.attrs.value === "usage").on.change();
   button(inDrawer(), "prod").on.click();
   out.narrowed = alv.ed.rule.scope;
   // an invalid count: the line says why, naming the field
@@ -1413,9 +1414,18 @@ def test_v5_3_the_rule_drawer_draws_each_kinds_fields_and_back_tests_the_rule(tm
     assert k["usage"]["labels"][2:5] == ["Measure", "Over", "Agent"]
     assert k["container"]["labels"][2:5] == ["Event", "Held for (min)", "Containers · none chosen: all of them"]
     assert k["schedule"]["labels"][2:6] == ["Row", "No firing in (h)", "Between", "and"]
-    for kind in k.values():
+    for name, kind in k.items():
         assert kind["labels"][-6:] == ["Instances", "Severity", "Quiet from", "Quiet until", "Remind every (min) · 0 = once",
-                                       "At most one message in (min)"]
+                                       "At most one message in (min)"] or name == "change"
+    # v5.4 (LUMI-359): the change kind — its sources, no reminder field, info by default
+    assert k["change"]["labels"][2:] == ["Sources", "Instances", "Severity", "Quiet from", "Quiet until",
+                                         "At most one message in (min)"]
+    assert k["change"]["rule"] | {"id": "x"} == {
+        "id": "x", "kind": "change", "on": True, "scope": ["prod", "dev"], "severity": "info", "quiet": None,
+        "rate_limit_min": 10, "repeat_min": 0, "muted": False, "sources": ["panel", "outside", "agent", "docker"]}
+    assert k["change"]["chips"] == [["panel", "true"], ["outside", "true"], ["agent", "true"], ["docker", "true"],
+                                    ["window", "false"], ["prod", "true"], ["dev", "true"]]
+    assert k["schedule"]["rule"]["severity"] == "warning"
     assert k["check"]["chips"] == [["prod", "false"], ["dev", "true"], ["box", "false"]]  # a new rule starts on dev
     assert k["usage"]["chips"] == [["prod", "true"], ["dev", "true"]] and k["usage"]["rule"]["scope"] == ["lili"]
     assert k["usage"]["rule"]["id"] == "usage-1" and k["usage"]["rule"]["over"] is None  # a fresh id per kind
@@ -1426,6 +1436,35 @@ def test_v5_3_the_rule_drawer_draws_each_kinds_fields_and_back_tests_the_rule(tm
     assert got["narrowed"] == ["lili", "dev"]
     assert got["refused"].startswith("Not checked — ") and "count" in got["refused"]
     assert got["backtests"] >= 2 and got["closed"] == 0
+
+
+def test_v5_4_the_drawer_edits_a_change_rule_and_its_backtest_counts_messages(tmp_path):
+    """LUMI-359: the change form — the source chips (window added, one taken off), no reminder field, the rule's own
+    severity kept once chosen; the back-test line counts messages; the preview and the apply carry the sources."""
+    got = _node_eval(_alerts_script(_alerts_answers(tmp_path), """
+(async () => {
+  await renderAlerts();
+  openRule(null);
+  await new Promise((r) => setTimeout(r, 0));
+  inDrawer().find((n) => n.tag === "input" && n.attrs.name === "rule-kind" && n.attrs.value === "change").on.change();
+  button(inDrawer(), "window").on.click();
+  button(inDrawer(), "docker").on.click();
+  inDrawer().find((n) => n.tag === "input" && n.attrs.name === "rule-sev" && n.attrs.value === "critical").on.change();
+  A.backtest = { ...A.backtest, rule: { kind: "change" }, fired: 2, approximate: 0, notes: [],
+                 firings: [{ since: "2026-11-09T10:00:00+02:00", scope: "dev" }, { since: "2026-11-10T09:00:00+02:00", scope: "prod" }] };
+  await runBacktest();
+  const bt = texts(inDrawer(), "ed-backtest")[0];
+  const notes = texts(inDrawer(), "ed-note");
+  const repeat = inDrawer().some((n) => n.tag === "input" && n.attrs.name === "repeat_min");
+  await saveRule(false);
+  console.log(JSON.stringify({ bt, notes, repeat, sent: calls.filter((c) => c.path === "/api/alerts/rules/preview")[0].body.rule }));
+})();
+"""))
+    assert got["bt"].startswith("In the last 7 days this would have sent 2 messages: ")
+    assert "A change has no reminder." in got["notes"] and got["repeat"] is False
+    assert any(n.startswith("One message per instance and run naming what changed") for n in got["notes"])
+    assert got["sent"]["kind"] == "change" and got["sent"]["sources"] == ["panel", "outside", "agent", "window"]
+    assert got["sent"]["severity"] == "critical" and got["sent"]["repeat_min"] == 0
 
 
 def test_v5_3_saving_a_rule_previews_the_diff_then_applies_with_its_hash(tmp_path):
