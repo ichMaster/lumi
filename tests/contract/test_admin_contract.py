@@ -338,6 +338,24 @@ def test_9b_v5_3_review_12_a_search_never_matches_inside_a_secret(tmp_path):
     assert r.json()["matches"] == 1
 
 
+def test_10b_v5_3_review_14_an_old_range_and_logs_around_read_their_own_container_lines(tmp_path):
+    """Docker takes the tail first: without the range's end an old window got the newest 2,000 lines, all after it."""
+    from admin import containers as ct
+
+    app, cfg, runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    old = ["2026-11-08T08:30:00Z kettle from two days ago"]
+    new = [f"2026-11-10T12:{m:02d}:{s:02d}Z today {m} {s}" for m in range(50) for s in range(0, 60, 1)][:ct.LOG_TAIL_MAX
+                                                                                                         + 500]
+    runner.log_lines[("dev", "server")] = old + new
+    r = client.get("/api/logs", params={"src": "dev-ctr", "range": "custom", "from": "2026-11-08T10:00",
+                                        "to": "2026-11-08T11:00"},
+                   headers=AUTH)
+    assert r.status_code == 200 and "kettle from two days ago" in r.text and "today" not in r.text
+    r = client.get("/api/logs", params={"src": "dev-ctr", "at": "2026-11-08T10:31:00"}, headers=AUTH)
+    assert r.status_code == 200 and "kettle from two days ago" in r.text
+
+
 def test_10_v5_3_the_explorer_sends_docker_only_get_requests(tmp_path):
     client, docker, _health, _cfg = _docker_world(tmp_path)
     docker.logs["lumi-dev-server"] = b"2026-11-10T12:59:00Z serving\n"

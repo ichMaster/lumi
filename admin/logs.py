@@ -279,9 +279,10 @@ def container_services(source: Source) -> list[tuple[str, str]]:
     return [(source.group, s) for s in ct.SERVICES]
 
 
-def read_source(source: Source, runner: ct.ContainerRunner, *, since: datetime, tz,
+def read_source(source: Source, runner: ct.ContainerRunner, *, since: datetime, tz, until: datetime | None = None,
                 file_limit: int = FILE_READ_MAX) -> tuple[list[Entry], str | None]:
-    """One source's entries, and a note when it was cut (or couldn't be read)."""
+    """One source's entries, and a note when it was cut (or couldn't be read). A container is read from ``since`` to
+    ``until`` (its newest lines inside them — code review #14: without the end an old range got today's lines)."""
     if source.path is not None:
         text, size = read_file(source.path, file_limit)
         if size is None:
@@ -293,7 +294,8 @@ def read_source(source: Source, runner: ct.ContainerRunner, *, since: datetime, 
     entries: list[Entry] = []
     cut = []
     for group, service in container_services(source):
-        lines = runner.logs(group, service, ct.LOG_TAIL_MAX, since=int(since.timestamp()), timestamps=True)
+        lines = runner.logs(group, service, ct.LOG_TAIL_MAX, since=int(since.timestamp()), timestamps=True,
+                            until=int(until.timestamp()) + 1 if until is not None else None)
         if len(lines) >= ct.LOG_TAIL_MAX:
             cut.append(service)
         entries += parse_docker(lines, source.id, tz, service=service)

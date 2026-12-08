@@ -323,3 +323,5 @@ def test_the_docker_runner_asks_for_stamps_and_since_with_a_get(tmp_path):
     log_calls = [path for method, path in docker.calls if "/logs?" in path]
     assert log_calls == ["/containers/lumi-admin-admin/logs?stdout=1&stderr=1&tail=50&timestamps=1&since=1700000000"]
     assert {m for m, _ in docker.calls} == {"GET"}
+    runner.logs(ct.PANEL_GROUP, ct.PANEL_SERVICE, 50, since=1700000000, until=1700003600, timestamps=True)
+    assert [p for m, p in docker.calls if "/logs?" in p][-1].endswith("&since=1700000000&until=1700003600")  # review #14

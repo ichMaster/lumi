@@ -604,9 +604,10 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         except lg.Refused as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
         since = (at_when - lg.RANGES["1h"]) if at_when else lo
+        until = (at_when + lg.RANGES["1h"]) if at_when else hi  # a container's read ends here (code review #14)
         found, notes = [], {}
         for s in chosen:
-            entries, note = lg.read_source(s, runner, since=since, tz=now.tzinfo)
+            entries, note = lg.read_source(s, runner, since=since, until=until, tz=now.tzinfo)
             found.append(entries)
             if note:
                 notes[s.id] = note

@@ -57,7 +57,8 @@ class ContainerRunner(Protocol):
     def list(self, instance: str) -> dict[str, dict]: ...
     def act(self, instance: str, service: str, action: str, confirm: str | None = None) -> dict: ...
     def logs(self, instance: str, service: str, tail: int = 200, *, since: int | None = None,
-             timestamps: bool = False) -> list[str]: ...  # v5.3: since + timestamps; the box group readable
+             until: int | None = None, timestamps: bool = False) -> list[str]: ...  # v5.3: since / until + timestamps;
+    # the box group readable
     def groups(self) -> list[str]: ...  # v5.2: the instances, then the box (the panel itself)
     def sample(self, group: str) -> dict[str, dict]: ...  # v5.2: GET only — the reduced inspect + one stats sample
 
@@ -315,9 +316,10 @@ class DockerRunner:
                 "result": "done" if status == 204 else "already so"}
 
     def logs(self, instance: str, service: str, tail: int = 200, *, since: int | None = None,
-             timestamps: bool = False) -> list[str]:
+             until: int | None = None, timestamps: bool = False) -> list[str]:
         """A container's last ``tail`` log lines (GET only). v5.3 (LUMI-352): ``since`` (unix seconds) and Docker's own
-        ``timestamps`` for the log explorer, and the ``box`` group — the panel's own container — readable too."""
+        ``timestamps`` for the log explorer, and the ``box`` group — the panel's own container — readable too; ``until``
+        ends the read, so an old range gets its own newest lines, not today's (code review #14)."""
         spec = self._group(instance)
         if spec is None or service not in spec[1]:
             return []
@@ -327,7 +329,8 @@ class DockerRunner:
                 return []
             n = max(1, min(int(tail), LOG_TAIL_MAX))
             query = f"stdout=1&stderr=1&tail={n}" + ("&timestamps=1" if timestamps else "") + (
-                f"&since={int(since)}" if since is not None else "")
+                f"&since={int(since)}" if since is not None else "") + (f"&until={int(until)}" if until is not None
+                                                                       else "")
             status, body = self.api.request("GET", f"/containers/{c['Id']}/logs?{query}")
         except (OSError, ValueError, http.client.HTTPException):
             return []
@@ -376,15 +379,18 @@ class FakeRunner:
         return {"instance": instance, "service": service, "action": action, "result": "done"}
 
     def logs(self, instance: str, service: str, tail: int = 200, *, since: int | None = None,
-             timestamps: bool = False) -> list[str]:
+             until: int | None = None, timestamps: bool = False) -> list[str]:
         """The lines a test put in ``log_lines``: a line may start with Docker's stamp (``2026-…Z text``); without
-        ``timestamps`` the stamp is taken off, and ``since`` keeps the stamped lines at or after it (as Docker does)."""
+        ``timestamps`` the stamp is taken off, ``since`` keeps the stamped lines at or after it and ``until`` those
+        before it (as Docker does), then the newest ``tail``."""
         lines = self.log_lines.get((instance, service), [])
         out = []
         for line in lines:
             stamp, _, text = line.partition(" ")
             when = _stamp_s(stamp)
             if since is not None and when is not None and when < since:
+                continue
+            if until is not None and when is not None and when >= until:
                 continue
             out.append(line if timestamps or when is None else text)
         return out[-tail:]
