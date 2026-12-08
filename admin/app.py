@@ -586,7 +586,10 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def log_scope(src: str, level: str, logger: str, q: str, regex: bool) -> tuple[list[lg.Source], lg.Filters]:
         try:
             chosen = lg.resolve(log_sources, src)
-            return chosen, lg.Filters(level=level.upper(), logger=logger.strip(), test=lg.matcher(q, regex))
+            test = lg.matcher(q, regex)
+            if test is not None:  # matched on the text as shown: a count never tells a secret (code review #12)
+                test = (lambda raw: lambda line: raw(redact_logs(line)))(test)
+            return chosen, lg.Filters(level=level.upper(), logger=logger.strip(), test=test)
         except lg.Refused as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
 

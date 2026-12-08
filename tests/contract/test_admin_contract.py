@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -318,6 +319,23 @@ def test_9_v5_3_no_secret_in_a_log_view_a_live_tail_or_a_download(tmp_path):
     threading.Thread(target=write_later).start()
     r = client.get("/api/logs/stream?src=dev-lumi", headers=AUTH)
     assert "fresh" in r.text and [s for s in secrets if s in r.text] == []
+
+
+def test_9b_v5_3_review_12_a_search_never_matches_inside_a_secret(tmp_path):
+    """The search runs on the text as shown, so its count can't answer "does a line hold sk-…" a character at a time;
+    the redacted mark itself is searchable."""
+    app, cfg, runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    secret = max(all_secret_values(), key=len)
+    with (cfg.instance("dev").data / "lumi.log").open("a", encoding="utf-8") as fh:
+        fh.write(f"2026-11-10 14:40:00 ERROR lumi.x: kettle {secret}\n")
+    for q in (secret, secret[:6], secret[-6:]):
+        for regex in (False, True):
+            r = client.get("/api/logs", params={"src": "dev-lumi", "range": "24h",
+                                                "q": re.escape(q) if regex else q, "regex": regex}, headers=AUTH)
+            assert r.status_code == 200 and r.json()["matches"] == 0, (q, regex)
+    r = client.get("/api/logs", params={"src": "dev-lumi", "range": "24h", "q": "kettle •••"}, headers=AUTH)
+    assert r.json()["matches"] == 1
 
 
 def test_10_v5_3_the_explorer_sends_docker_only_get_requests(tmp_path):
