@@ -29,6 +29,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Reques
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from admin import alerts as al
 from admin import containers as ct
 from admin import edit as ed
 from admin import guard as gd
@@ -37,6 +38,7 @@ from admin import history as hs
 from admin import incidents as ic
 from admin import logs as lg
 from admin import readers as rd
+from admin import rules as rl
 from admin import samples as sm
 from admin import usage as us
 from admin.alerts import Alerts
@@ -451,9 +453,69 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
             instance_or_404(instance)
         return {"entries": audit.read(limit, instance)}
 
+    # --- v5.3: the alert rules (LUMI-353) — the rules, the firing alerts, the history, the owner's actions -----------
+
     @app.get("/api/alerts", dependencies=guarded)
     def alerts_view() -> dict:
-        return alerts_status() | {"deploy_busy": gd.agent_busy(cfg.agent_lock)}
+        view = alerts.view() if alerts is not None else alerts_status() | {"rules": [], "firing": [], "problem": None,
+                                                                          "file": rl.FILE}
+        return view | {"deploy_busy": gd.agent_busy(cfg.agent_lock)}
+
+    @app.get("/api/alerts/history", dependencies=guarded)
+    def alerts_history(days: int = Query(default=30, ge=1, le=al.HISTORY_DAYS_MAX)) -> dict:
+        return {"days": days, "entries": alerts.history(days) if alerts is not None else []}
+
+    def alerts_or_409() -> Alerts:
+        if alerts is None:
+            raise HTTPException(status_code=409, detail="the alert engine isn't running in this panel")
+        return alerts
+
+    def rule_target(view: dict) -> str:
+        return f"{view.get('id') or view.get('rule')} — {view.get('words')}"
+
+    @app.post("/api/alerts/firing/{firing_id}/ack", dependencies=guarded)
+    def alert_ack(firing_id: str) -> dict:
+        try:
+            out = alerts_or_409().ack(firing_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no firing alert {firing_id!r}") from None
+        scope = out.get("scope")
+        record("alert ack", scope if cfg.instance(str(scope)) else None, f"{out['rule']} — {out['words']}", "done",
+               {"firing": out["id"]})
+        return out
+
+    @app.post("/api/alerts/rules/{rule_id}/snooze", dependencies=guarded)
+    def alert_snooze(rule_id: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        until = _str(payload, "until")
+        if until not in al.SNOOZES:
+            raise HTTPException(status_code=422, detail=f"until must be one of {', '.join(al.SNOOZES)}")
+        try:
+            out = alerts_or_409().snooze(rule_id, until)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no alert rule {rule_id!r}") from None
+        record("alert snooze", None, rule_target(out), "done", {"until": out["snoozed_until"]})
+        return out
+
+    def alert_mute(rule_id: str, muted: bool) -> dict:
+        action = "alert mute" if muted else "alert unmute"
+        try:
+            out = alerts_or_409().mute(rule_id, muted)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"no alert rule {rule_id!r}") from None
+        except (al.Refused, OSError) as exc:
+            found = alerts.rule(rule_id) if alerts is not None else None
+            record(action, None, rule_target(found.view()) if found else rule_id, f"refused: {exc}")
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        record(action, None, rule_target(out), "done")
+        return out
+
+    @app.post("/api/alerts/rules/{rule_id}/mute", dependencies=guarded)
+    def alert_mute_on(rule_id: str) -> dict:
+        return alert_mute(rule_id, True)
+
+    @app.post("/api/alerts/rules/{rule_id}/unmute", dependencies=guarded)
+    def alert_mute_off(rule_id: str) -> dict:
+        return alert_mute(rule_id, False)
 
     @app.get("/api/usage", dependencies=guarded)
     def usage(instance: str, days: int = Query(default=7, ge=1, le=31)) -> dict:

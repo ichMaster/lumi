@@ -112,7 +112,8 @@ def test_the_alert_events_sent_and_held_once_per_episode():
     def run(status: str) -> list[dict]:
         return alerts.observe({"prod": [CheckResult("server", status, "down" if status == RED else "")]})
 
-    assert run(RED)[0] | {"ts": ""} == {"ts": "", "instance": "prod", "what": "failing", "sent": True, "why": None}
+    assert run(RED)[0] | {"ts": ""} == {"ts": "", "instance": "prod", "what": "failing", "sent": True, "why": None,
+                                        "rule": "any-check-red"}  # v5.3: the rule
     now[0] += timedelta(minutes=1)
     assert run(RED) == []  # inside the episode nothing more
     now[0] += timedelta(minutes=1)

@@ -72,6 +72,14 @@ def test_it_runs_as_the_box_user_with_the_docker_group_and_its_own_healthcheck()
     assert SVC["logging"]["options"]["max-file"] == "3"
 
 
+def test_v5_3_the_panel_is_told_its_own_url_for_the_alert_links_and_nothing_secret():
+    env = SVC["environment"]
+    assert env["LUMI_ADMIN_URL"] == "http://${LUMI_PUBLISH_HOST}:8767"  # built from admin.env: nothing new to set
+    assert set(env) == {"LUMI_ADMIN_HOME", "LUMI_ADMIN_HOST", "LUMI_ADMIN_PORT", "LUMI_AGENT_LOCK", "LUMI_ADMIN_URL",
+                        "TZ"}  # no token, no key — those live in the panel's secrets.yaml
+    assert not any(_SECRET.search(f"{k}: {v}") for k, v in env.items())
+
+
 @pytest.mark.parametrize("name", ["compose.yaml", "admin.env", "admin.example.yaml"])
 def test_no_secret_in_the_admin_files(name):
     for line in (ADMIN / name).read_text(encoding="utf-8").splitlines():

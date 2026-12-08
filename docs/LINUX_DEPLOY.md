@@ -450,7 +450,8 @@ shows it to you). The page keeps it for the browser tab only (`sessionStorage`).
 **Update** to a new release: the same `up -d` with the new `LUMI_IMAGE_TAG` (re-stage `deploy/admin/` first if the
 release changed it — v2.11 did: the mounts and the agent lock; v5.2 does: the deploy agent's whole folder
 `~/lumi/deploy` is mounted read-only at `/deploy` instead of its lock file alone, so re-stage, then `up -d` — compose
-recreates the container with the new mount). The deploy agent doesn't manage the panel.
+recreates the container with the new mount; v5.3 does: the compose passes `LUMI_ADMIN_URL`, the panel's own
+address for an alert's incident link, built from `admin.env` — re-stage, then `up -d`). The deploy agent doesn't manage the panel.
 **Stop:** `docker compose -p lumi-admin down`.
 
 **The health checks (v5.2).** Thirteen per instance, each with its threshold beside it: the eight of v2.10 plus
@@ -511,6 +512,32 @@ message per instance per 10 minutes. It speaks through a **dedicated admin bot**
 4. Open the new bot in Telegram and press **Start** (a bot can't write to you first), then `up -d` the panel again.
 
 The Health tab says whether alerts are on, and why not.
+
+**The rules (v5.3).** Since v5.3 the alerts come from rules in `~/lumi/admin/alerts.yaml` (the panel's own file —
+no typed `prod`, no deploy lock: it changes no instance). **With no file the panel behaves exactly as v2.11:** one
+default rule — any check turns red on `alerts.instances`, critical, no quiet hours, at most one failing message per
+10 minutes, no reminders — and nothing is written until the first edit. A rule names its kind (`check`, `log`,
+`usage`, `container`, `schedule`), its scope, its severity (`critical` ignores quiet hours), its quiet hours
+(`01:00-08:00`), its rate limit and reminders in minutes; for example:
+
+```yaml
+rules:
+  - {id: any-check-red, kind: check, scope: [prod], severity: critical}
+  - {id: model, kind: check, scope: [prod, dev], check: model, failures: 3, severity: warning, quiet: "01:00-08:00"}
+  - {id: restart, kind: container, scope: [prod, dev], event: restart_or_oom, severity: critical, repeat_min: 30}
+```
+
+(`log`, `usage` and `schedule` rules are kept and listed but evaluate from LUMI-354.) A broken file never stops the
+panel: the default rule runs and the Alerts view shows the problem. A failing message names the instance, the red
+detail, the rule's words and a link to its incident (`http://192.168.1.197:8767/#/server/incidents?id=…`, from
+`LUMI_ADMIN_URL` in the compose; without it, the incident's id). Several alerts of one instance in one run come as one
+message; a second rule firing inside an incident that already sent its message is held as "grouped". Inside a
+warning or info rule's quiet hours the messages wait and come as **one** "held overnight" message when the hours end.
+In the Alerts view: **Acknowledge** stops a firing's reminders, **Snooze** holds a rule for an hour or until 08:00,
+**Mute** keeps a rule evaluated and recorded but silent (written into `alerts.yaml`) — each an audit line. Every
+message sent or held, and why, is in `~/lumi/admin/alerts-history.jsonl` (400 days, `GET /api/alerts/history`); the
+engine's state (the firings, acknowledgements, snoozes, rate windows, the held queue) is
+`~/lumi/admin/alerts-state.json`, so a panel restart continues where it was.
 
 | You see | Meaning | Fix |
 |---|---|---|

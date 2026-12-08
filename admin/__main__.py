@@ -6,12 +6,16 @@ outside LAN / Tailscale / loopback (inside the image the wildcard is allowed; co
 
 from __future__ import annotations
 
+import os
 import sys
 
 
 def main() -> None:  # pragma: no cover - process glue (uvicorn, the real Docker socket); the app is tested directly
+    from datetime import datetime
+
     from admin import health as hl
     from admin import readers as rd
+    from admin import rules as rl
     from admin.alerts import Alerts, TelegramSender
     from admin.app import create_app
     from admin.containers import DockerRunner
@@ -32,16 +36,27 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real Docker
             text = rd.redactor(inst)(text)
         return text
 
-    alerts = Alerts(cfg.alerts, sender, redact=redact)
     rollups = Rollups(cfg.home, cfg.instances)  # v5.1: closes each finished day's usage after a health run
     samples = Samples(cfg.home, runner, cfg.instances)  # v5.2: the containers and the box, GET only
 
+    def incident_of(name: str) -> str | None:  # v5.3: the instance's open incident, for the message's link
+        inc = health.incidents.open.get(name)
+        return inc.id if inc is not None else None
+
+    def model_failures(name: str) -> int | None:  # v5.3: a model rule's "or N failures in 1 h"
+        inst = cfg.instance(name)
+        return rd.errors(inst, now=datetime.now().astimezone())["model_failures_1h"] if inst is not None else None
+
+    # v5.3 (LUMI-353): the rules of ~/lumi/admin/alerts.yaml (absent: the v2.11 behaviour), the state and history
+    alerts = Alerts(cfg.alerts, sender, redact=redact, home=cfg.home, known=rl.Known.of(cfg), incident_of=incident_of,
+                    samples=samples, model_failures=model_failures, panel_url=os.environ.get("LUMI_ADMIN_URL"))
+
     def after_run(latest: dict) -> None:
+        samples.run()  # never raises; first, so a container rule sees this minute's sample
         try:
             for event in alerts.observe(latest):  # v5.2: each alert sent or held goes on its incident
                 health.incidents.record_alert(event)
         finally:
-            samples.run()  # never raises
             rollups.run()  # never raises
 
     health = hl.HealthRunner(list(cfg.instances), cfg.home / "health.jsonl",

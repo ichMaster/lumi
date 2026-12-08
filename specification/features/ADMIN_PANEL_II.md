@@ -388,9 +388,12 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
 ## Open questions (decide before the phase's `/generate-issues`)
 
 1. **A monthly budget per agent** (v5.3): a `usage` rule with a monthly sum, a warning at 80 % and a message at 100 %.
-   Proposed; it needs one new value per agent in `alerts.yaml`.
+   Proposed; it needs one new value per agent in `alerts.yaml`. **Decided (the owner, 2026-12-08): no monthly
+   budget in v5.3** — the `usage` rules (today's cost, the month's forecast, one provider's cost today, turns in an
+   hour) cover it; a budget may come later.
 2. **A daily digest** (v5.3): one morning message with yesterday's cost, incidents and errors. Proposed as a rule
-   kind; off by default.
+   kind; off by default. **Decided (the owner, 2026-12-08): no daily digest in v5.3** — the only grouped message
+   is the one that ends the quiet hours ("held overnight").
 3. **"Run now" for a schedule row** (v5.5): fires the row's directive once through `POST /v1/directive`. A paid call;
    the button would say so, and prod would need the typed confirmation.
 4. **"Show this to her" from the panel** (v5.10): not included, because it starts a turn. Add it only if the owner

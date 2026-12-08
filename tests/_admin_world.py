@@ -303,3 +303,53 @@ def containers_world(tmp_path: Path):
     clock_now = t[0] + timedelta(minutes=1)
     return TestClient(create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: clock_now,
                                  background=False, samples=samples, proc=proc))
+
+
+# --- v5.3 (LUMI-353): the alert engine wired as `python -m admin` wires it ------------------------------------------
+
+PANEL_URL = "http://192.168.1.197:8767"
+
+
+def alerts_world(tmp_path: Path, rules_yaml: str | None = None):
+    """The world with the rule engine over every health run and sample (the sample first, then the rules, then each
+    event on its incident), the fake sender and the panel's URL; ``rules_yaml`` → ``alerts.yaml`` (none: the
+    defaults). The clock is ``t[0]``; ``run()`` is one health run and a minute. Returns the client, the engine, the
+    sender, the world, ``t`` and ``run``."""
+    from fastapi.testclient import TestClient
+
+    from admin import alerts as al
+    from admin import rules as rl
+    from admin.registry import AlertsConfig
+
+    app, cfg, runner, servers, health = build_world(tmp_path)
+    samples = app.state.samples
+    t = [NOW]
+    health.clock = samples.clock = lambda: t[0]
+    if rules_yaml is not None:
+        cfg.home.mkdir(parents=True, exist_ok=True)
+        (cfg.home / rl.FILE).write_text(rules_yaml, encoding="utf-8")
+    sender = al.FakeSender()
+
+    def incident_of(name: str) -> str | None:
+        inc = health.incidents.open.get(name)
+        return inc.id if inc is not None else None
+
+    alerts = al.Alerts(AlertsConfig(chat_id=1, instances=("prod", "dev"), token="t"), sender, clock=lambda: t[0],
+                       redact=lambda _name, text: redact_all(cfg, text), home=cfg.home, known=rl.Known.of(cfg),
+                       incident_of=incident_of, samples=samples, panel_url=PANEL_URL)
+
+    def after_run(latest: dict) -> None:
+        samples.run()
+        for event in alerts.observe(latest):
+            health.incidents.record_alert(event)
+
+    health.on_run = after_run
+    client = TestClient(create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: t[0],
+                                   background=False, samples=samples, alerts=alerts))
+
+    def run(n: int = 1) -> None:
+        for _ in range(n):
+            health.run_once()
+            t[0] += timedelta(minutes=1)
+
+    return client, alerts, sender, (cfg, runner, servers, health), t, run

@@ -13,6 +13,8 @@
    reaches ``/api/containers*``, ``/api/box``, ``/api/overview`` or the panel's container files;
 8. (v5.2) no paid call but the button: a whole health run, the sampler and every GET route never call ``/v1/probe``
    and never send a POST to a server.
+11. (v5.3) no secret in an alert: a secret in a red detail reaches no Telegram message, no line of the alert history,
+    not the alert state, not ``/api/alerts`` or its history, and the owner's actions audit no secret.
 """
 
 from __future__ import annotations
@@ -73,6 +75,11 @@ CALLS = [
     ("GET", "/api/logs?src=dev-lumi&at=2026-11-10T14:10:00", None),
     ("GET", "/api/logs.txt?src=prod-lumi,dev-ctr&range=24h", None),
     ("GET", "/api/logs/stream?src=dev-lumi,dev-ctr", None),
+    # v5.3 (LUMI-353) — the alert rules: the history and the owner's actions
+    ("GET", "/api/alerts/history", None), ("GET", "/api/alerts/history?days=400", None),
+    ("POST", "/api/alerts/firing/any-check-red.dev.20261110T1500/ack", None),
+    ("POST", "/api/alerts/rules/any-check-red/snooze", {"until": "1h"}),
+    ("POST", "/api/alerts/rules/any-check-red/mute", None), ("POST", "/api/alerts/rules/any-check-red/unmute", None),
 ]
 
 
@@ -117,7 +124,11 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/{instance}/tools": "/api/agents/lili/dev/tools",
                  "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000",
                  "/api/containers/{group}/{service}": "/api/containers/dev/server",
-                 "/api/health/{instance}/probe": "/api/health/dev/probe"}
+                 "/api/health/{instance}/probe": "/api/health/dev/probe",
+                 "/api/alerts/firing/{firing_id}/ack": "/api/alerts/firing/any-check-red.dev.20261110T1500/ack",
+                 "/api/alerts/rules/{rule_id}/snooze": "/api/alerts/rules/any-check-red/snooze",
+                 "/api/alerts/rules/{rule_id}/mute": "/api/alerts/rules/any-check-red/mute",
+                 "/api/alerts/rules/{rule_id}/unmute": "/api/alerts/rules/any-check-red/unmute"}
     assert {templates.get(r, r) for r in api_routes} <= called  # a new route must join CALLS (and this contract)
     for method, path, body in CALLS:
         for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic x"},
@@ -306,3 +317,36 @@ def test_10_v5_3_the_explorer_sends_docker_only_get_requests(tmp_path):
         assert client.get(path, headers=AUTH).status_code == 200, path
     assert any("/logs?" in path for _, path in docker.calls)
     assert {method for method, _ in docker.calls} == {"GET"}
+
+
+def test_11_v5_3_no_secret_in_an_alert_message_the_history_the_state_or_the_views(tmp_path, monkeypatch):
+    """Every instance's secret in a red check's detail, placed where the cap would cut it: redacted before the cap,
+    so no message, history line, state file, view or audit line carries one."""
+    from admin import alerts as al
+    from admin import health as hl
+    from tests._admin_world import SECRETS, alerts_world
+
+    client, _alerts, sender, (cfg, *_), _t, run = alerts_world(tmp_path)
+    planted = [v for s in SECRETS.values() for v in s.values()]
+    real = hl.evaluate
+
+    def leaky(facts):
+        out = real(facts)
+        detail = "down — " + "x" * 90 + " " + " ".join(planted)
+        return [hl.CheckResult("server", hl.RED, detail) if r.name == "server" else r for r in out]
+
+    monkeypatch.setattr(hl, "evaluate", leaky)
+    run(2)
+    assert len(sender.sent) == 2 and all("«any check red»" in m for m in sender.sent)  # prod and dev
+    texts = ["\n".join(sender.sent), (cfg.home / al.HISTORY_FILE).read_text(encoding="utf-8"),
+             (cfg.home / al.STATE_FILE).read_text(encoding="utf-8")]
+    view = client.get("/api/alerts", headers=AUTH)
+    firing = view.json()["firing"]
+    assert len(firing) == 2 and all(f["detail"].startswith("server (down — xx") for f in firing)
+    texts += [view.text, client.get("/api/alerts/history", headers=AUTH).text]
+    texts += [client.post(f"/api/alerts/firing/{f['id']}/ack", headers=AUTH).text for f in firing]
+    texts.append(client.post("/api/alerts/rules/any-check-red/snooze", headers=AUTH, json={"until": "morning"}).text)
+    texts.append(client.post("/api/alerts/rules/any-check-red/mute", headers=AUTH).text)
+    texts.append((cfg.home / "audit.jsonl").read_text(encoding="utf-8"))
+    for text in texts:
+        assert [s for s in all_secret_values() if s in text] == [], text[:300]

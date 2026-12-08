@@ -17,6 +17,7 @@ services:
       LUMI_ADMIN_HOST: 0.0.0.0                     # the image's own interfaces; the publish rule decides exposure
       LUMI_ADMIN_PORT: "8767"
       LUMI_AGENT_LOCK: /deploy/agent.lock          # v2.11: no panel action while a deploy step runs
+      LUMI_ADMIN_URL: http://${LUMI_PUBLISH_HOST}:8767   # v5.3: the panel's own URL, for an alert's incident link
       TZ: ${LUMI_TZ:-Europe/Kyiv}                  # "today" for the usage and the mood check
     ports:
       - "${LUMI_PUBLISH_HOST:?pass --env-file deploy/admin/admin.env}:8767:8767"   # the LAN address only
