@@ -462,7 +462,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
     @app.get("/api/alerts/history", dependencies=guarded)
     def alerts_history(days: int = Query(default=30, ge=1, le=al.HISTORY_DAYS_MAX)) -> dict:
-        return {"days": days, "entries": alerts.history(days) if alerts is not None else []}
+        entries = alerts.history(days) if alerts is not None else []
+        return scrub({"days": days, "entries": entries})  # a rule's words never carry a secret (code review #19)
 
     def alerts_or_409() -> Alerts:
         if alerts is None:

@@ -411,4 +411,17 @@ def test_12_v5_3_the_backtest_and_the_editor_carry_no_secret_and_write_only_aler
 
     changed = {k for k in set(home) | set(_fingerprint(cfg.home)) if home.get(k) != _fingerprint(cfg.home).get(k)}
     assert changed == {"alerts.yaml", "audit.jsonl"}  # the editor's one file and its audit lines
+
+    import json
+
+    from admin import alerts as al
+    from tests._admin_world import NOW
+
+    with (cfg.home / al.HISTORY_FILE).open("a", encoding="utf-8") as fh:  # the rule's words, as a firing records them
+        fh.write(json.dumps({"ts": NOW.isoformat(), "firing": "planted.dev.1", "rule": "planted",
+                             "words": f"INFO containing «{dev_token}»", "scope": "dev", "what": "failing",
+                             "sent": True, "why": None}) + "\n")
+    r = client.get("/api/alerts/history?days=30", headers=AUTH)  # code review #19
+    assert r.status_code == 200 and "planted.dev.1" in r.text
+    assert [s for s in all_secret_values() if s in r.text] == []
     assert {i.name: _fingerprint(i.root) for i in cfg.instances} == data  # never an instance's folder
