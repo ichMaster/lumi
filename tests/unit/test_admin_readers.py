@@ -116,6 +116,21 @@ def test_a_log_tail_filters_and_redacts_every_secret(inst):
     assert rd.log_tail(inst, "../../etc/passwd") == []  # only the known sources
 
 
+def test_v5_3_review_11_secrets_yaml_is_parsed_once_per_version_and_a_change_is_seen(inst, monkeypatch):
+    parsed = []
+    real = rd._secret_values
+    monkeypatch.setattr(rd, "_secret_values", lambda root: parsed.append(root) or real(root))
+    for _ in range(2000):  # a log download, redacted line by line
+        assert rd.redactor(inst)(f"x {TOKEN} y") == f"x {rd.REDACTED} y"
+    assert len(parsed) <= 1
+    new = "a-brand-new-secret-value"
+    path = inst.root / "secrets.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + f"telegram:\n  token: {new}\n", encoding="utf-8")
+    assert rd.redactor(inst)(f"{new} {TOKEN}") == f"{rd.REDACTED} {rd.REDACTED}"  # the new version is read
+    path.unlink()
+    assert rd.redactor(inst)(f"{new}") == new  # no file: nothing to redact
+
+
 def test_mood_scheduler_bus_marker_size(inst):
     assert rd.mood_today(inst, today="2026-11-10") == {"present": True, "complete": True, "theme": "quiet-collapse"}
     assert rd.mood_today(inst, today="2026-11-11")["present"] is False

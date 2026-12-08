@@ -116,9 +116,40 @@ def server_token(inst: Instance) -> str:
     return _secret_values(inst.root).get("server.token", "")
 
 
+_SECRETS_READ: dict[Path, tuple[tuple[int, int, int], bytes, bool, tuple[str, ...]]] = {}
+# secrets.yaml → (its stat, its bytes, whether that stat can be trusted, the values to redact)
+
+
+def _redacted_values(root: Path) -> tuple[str, ...]:
+    """The instance's secret values, the longest first — ``secrets.yaml`` parsed once per version of the file (code
+    review #11: a log download redacted line by line parsed it for every line). An unchanged stat is trusted only
+    when the file was older than 2 s as it was read (a write in the same clock tick keeps the stat); otherwise its
+    bytes are compared, so a change is always seen."""
+    path = root / "secrets.yaml"
+    try:
+        st = path.stat()
+    except OSError:
+        return ()
+    version = (st.st_mtime_ns, st.st_size, st.st_ino)
+    found = _SECRETS_READ.get(path)
+    if found is not None and found[0] == version and found[2]:
+        return found[3]
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ()
+    trusted = time.time_ns() - st.st_mtime_ns > 2_000_000_000
+    if found is not None and found[1] == raw:
+        _SECRETS_READ[path] = (version, raw, trusted, found[3])
+        return found[3]
+    values = tuple(sorted({v for v in _secret_values(root).values() if len(v) >= 4}, key=len, reverse=True))
+    _SECRETS_READ[path] = (version, raw, trusted, values)
+    return values
+
+
 def redactor(inst: Instance) -> Callable[[str], str]:
     """A function that replaces every secret value of the instance with ``•••`` (the longest first)."""
-    values = sorted({v for v in _secret_values(inst.root).values() if len(v) >= 4}, key=len, reverse=True)
+    values = _redacted_values(inst.root)
 
     def redact(text: str) -> str:
         for value in values:
