@@ -311,6 +311,124 @@ def test_tool_less_reply_still_references_the_cache():
     assert cache.creates == 1 and "cachedContent" in gen.bodies[-1]
 
 
+# --- v5.3: the cache's TTL runs out on Google's side (prod 2026-10-20 … 2026-12-08: every thought after it 403'd) ----
+class _Wall:
+    def __init__(self) -> None:
+        self.t = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _forbidden() -> Exception:
+    import urllib.error
+
+    return urllib.error.HTTPError("https://generativelanguage.googleapis.com/x", 403, "Forbidden", {}, None)
+
+
+class _DropsCache:
+    """generateContent that answers HTTP 403 for a request naming one of ``gone`` (Google dropped that cache)."""
+
+    def __init__(self, resp: dict, gone: set[str]) -> None:
+        self.resp, self.gone, self.bodies = resp, gone, []
+
+    def __call__(self, url, headers, body):
+        self.bodies.append(body)
+        if body.get("cachedContent") in self.gone:
+            raise _forbidden()
+        return self.resp
+
+
+def test_the_cache_is_made_again_before_its_ttl_runs_out():
+    # A long-running server with an unchanged prefix used to name the same cache forever; Google drops it after
+    # the TTL (5h on prod), so the handle now expires 5 minutes early and the next call makes a new cache.
+    gen, cache, wall = _Transport(_resp("думка")), _CacheTransport(), _Wall()
+    c = GeminiClient("k", explicit_cache=True, cache_ttl="1h", cache_ttl_s=18000, _transport=gen,
+                     _cache_transport=cache, _wall_clock=wall)
+    c.reply(PREFIX + "tail", [{"role": "user", "content": "%think"}], "gemini-2.5-flash", cache_prefix=PREFIX)
+    wall.t += 4 * 3600 + 54 * 60  # 4h54m: still inside the TTL less the margin → reused
+    c.reply(PREFIX + "tail", [{"role": "user", "content": "%think"}], "gemini-2.5-flash", cache_prefix=PREFIX)
+    assert cache.creates == 1 and gen.bodies[-1]["cachedContent"] == "cachedContents/c1"
+    wall.t += 2 * 60  # 4h56m: past 5h − 5 min → a new cache, the old one deleted
+    c.reply(PREFIX + "tail", [{"role": "user", "content": "%think"}], "gemini-2.5-flash", cache_prefix=PREFIX)
+    assert cache.creates == 2 and cache.deletes == 1
+    assert gen.bodies[-1]["cachedContent"] == "cachedContents/c2"
+    assert c.last_cache_event == "recreated:expired"
+
+
+def test_a_short_ttl_expires_a_tenth_early():
+    gen, cache, wall = _Transport(_resp("думка")), _CacheTransport(), _Wall()
+    c = GeminiClient("k", explicit_cache=True, cache_ttl="5m", _transport=gen, _cache_transport=cache,
+                     _wall_clock=wall)
+    c.reply(PREFIX + "t", [{"role": "user", "content": "hi"}], "m", cache_prefix=PREFIX)
+    wall.t += 269  # 300 s − 30 s margin = 270 s
+    c.reply(PREFIX + "t", [{"role": "user", "content": "hi"}], "m", cache_prefix=PREFIX)
+    assert cache.creates == 1
+    wall.t += 2
+    c.reply(PREFIX + "t", [{"role": "user", "content": "hi"}], "m", cache_prefix=PREFIX)
+    assert cache.creates == 2
+
+
+def test_a_dropped_cache_403_makes_a_new_one_and_the_thought_is_not_lost(caplog):
+    # Google drops the cache early (or the clock stood still while a Mac slept): the call naming it gets 403. The
+    # thought used to fail ("%think failed — nothing recorded"); now the cache is made again and asked once more.
+    gen = _DropsCache(_resp("думка вголос"), gone={"cachedContents/c1"})
+    cache = _CacheTransport()
+    c = GeminiClient("k", explicit_cache=True, cache_ttl_s=18000, retries=0, _transport=gen, _cache_transport=cache)
+    with caplog.at_level("WARNING"):
+        text = c.reply(PREFIX + "tail", [{"role": "user", "content": "%think"}], "gemini-2.5-flash",
+                       cache_prefix=PREFIX)
+    assert text == "думка вголос"
+    assert [b.get("cachedContent") for b in gen.bodies] == ["cachedContents/c1", "cachedContents/c2"]
+    assert cache.creates == 2 and c.last_cache_event == "recreated:expired"
+    assert "cachedContents/c1 is gone (HTTP 403)" in caplog.text
+    # the next call reuses the new cache — no more 403s, no more creates
+    c.reply(PREFIX + "tail", [{"role": "user", "content": "%think"}], "gemini-2.5-flash", cache_prefix=PREFIX)
+    assert gen.bodies[-1]["cachedContent"] == "cachedContents/c2" and cache.creates == 2
+
+
+def test_a_dropped_cache_in_the_tool_loops_final_round_is_made_again():
+    # The think path's tool-loop: the tool round is implicit (tools can't ride a cached request); the forced final
+    # round names the cache — a 403 there makes a new one and asks once more instead of failing the thought.
+    class _Loop(_DropsCache):
+        def __call__(self, url, headers, body):
+            if body.get("tools"):
+                self.bodies.append(body)
+                return {"candidates": [{"content": {"parts": [{"functionCall": {"name": "list_files", "args": {}}}]}}]}
+            return super().__call__(url, headers, body)
+
+    gen, cache = _Loop(_resp("подивилась у свої нотатки"), gone={"cachedContents/c1"}), _CacheTransport()
+    c = GeminiClient("k", explicit_cache=True, cache_ttl_s=18000, retries=0, _transport=gen, _cache_transport=cache)
+    text = c.reply(PREFIX + "tail", [{"role": "user", "content": "%review"}], "gemini-2.5-flash",
+                   cache_prefix=PREFIX, tools=[{"name": "list_files", "description": "", "input_schema": {}}],
+                   tool_executor=lambda name, args: "notes/2026-12-08.md", max_steps=1)
+    assert text == "подивилась у свої нотатки"
+    assert [b.get("cachedContent") for b in gen.bodies] == [None, "cachedContents/c1", "cachedContents/c2"]
+
+
+def test_a_403_that_is_not_the_cache_still_fails_and_is_asked_at_most_once_more():
+    # A 403 without a cache (a bad key) is raised as before — never retried by this path.
+    class _Always:
+        def __init__(self):
+            self.bodies = []
+
+        def __call__(self, url, headers, body):
+            self.bodies.append(body)
+            raise _forbidden()
+
+    plain = _Always()
+    c = GeminiClient("k", retries=0, _transport=plain)
+    with pytest.raises(LLMError, match="403"):
+        c.reply("SYS", [{"role": "user", "content": "hi"}], "m")
+    assert len(plain.bodies) == 1
+    # with the cache: the 403 makes ONE new cache and one more ask; a second 403 is raised, never a loop
+    cached, cache = _Always(), _CacheTransport()
+    c = GeminiClient("k", explicit_cache=True, retries=0, _transport=cached, _cache_transport=cache)
+    with pytest.raises(LLMError, match="403"):
+        c.reply(PREFIX + "t", [{"role": "user", "content": "hi"}], "m", cache_prefix=PREFIX)
+    assert len(cached.bodies) == 2 and cache.creates == 2
+
+
 # --- LUMI_REASONING=off: explicit thinkingBudget=0 (2.5-flash/lite think by default) ---------------
 def test_reasoning_off_sends_thinking_budget_zero():
     t = _Transport(_resp(_VALID))

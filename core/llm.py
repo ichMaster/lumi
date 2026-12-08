@@ -2061,6 +2061,7 @@ class GeminiClient:
         _stream_transport: Callable[[str, dict, dict], object] | None = None,
         turn_deadline_s: float = TURN_DEADLINE_S,
         _clock: Callable[[], float] | None = None,
+        _wall_clock: Callable[[], float] | None = None,
     ) -> None:
         if not api_key and _transport is None and _stream_transport is None:
             raise LLMError("LUMI_PROVIDER=gemini needs GEMINI_API_KEY (providers.gemini_api_key in secrets.yaml).")
@@ -2094,7 +2095,10 @@ class GeminiClient:
         # v1.3: an explicit seconds override (Gemini takes any duration, e.g. 5h); None → the 5m/1h from cache_ttl.
         self._cache_ttl_s = cache_ttl_s
         self._cache_transport = _cache_transport
-        self._cache_handle: dict | None = None  # {name, model, fingerprint}
+        # v5.3: the wall clock a cache's expiry is kept by — Google drops a cachedContent when its TTL runs out, and
+        # a sleeping Mac stops the monotonic clock, so the TTL is counted in real time (injectable for tests).
+        self._wall = _wall_clock or time.time
+        self._cache_handle: dict | None = None  # {name, model, fingerprint, expires}
         self._cache_fallback_logged = False      # log "→ implicit" once per session, not per turn
         self.last_cache_event: str | None = None  # "created"/"recreated:<cause>"/"fallback:<cause>" (LUMI-187)
 
@@ -2219,14 +2223,17 @@ class GeminiClient:
             raw = resp.read()
             return json.loads(raw) if raw else {}
 
+    def _cache_ttl_seconds(self) -> int:
+        """The TTL a new cachedContent gets: the seconds override, else 1h / 5m from ``cache_ttl``."""
+        return self._cache_ttl_s if self._cache_ttl_s else (3600 if self._cache_ttl == "1h" else 300)
+
     def _cache_create(self, model: str, cache_prefix: str) -> str:
         """Create a cachedContent carrying the stable prefix as its ``systemInstruction`` + TTL from
         config. Returns the resource name (``cachedContents/…``)."""
-        ttl_s = self._cache_ttl_s if self._cache_ttl_s else (3600 if self._cache_ttl == "1h" else 300)
         body = {
             "model": model if model.startswith("models/") else f"models/{model}",
             "systemInstruction": {"parts": [{"text": cache_prefix}]},
-            "ttl": f"{ttl_s}s",
+            "ttl": f"{self._cache_ttl_seconds()}s",
         }
         resp = self._cache_api("POST", f"{self._CACHE_ENDPOINT}?key={self._key}", body)
         name = resp.get("name")
@@ -2247,14 +2254,20 @@ class GeminiClient:
         off, there is no prefix, or any cache-API call fails (→ the caller runs the implicit path).
         Sets ``last_cache_event`` for the observability layer (LUMI-187) — sticky across the tool-loop
         rounds (reset per turn at the ``reply``/``reply_structured`` entry, only *set* on a real event
-        so a create on round 1 survives the reuse rounds after it)."""
+        so a create on round 1 survives the reuse rounds after it).
+
+        v5.3: a handle is reused only until its cache's TTL is nearly over (``expires``, a margin early): Google
+        drops the cachedContent then, and a call still naming it gets HTTP 403. Before, a long-running server
+        kept naming the dropped cache until the prefix changed — every thought on it failed (prod, from
+        2026-10-20). Past ``expires`` the cache is made again (``recreated:expired``)."""
         if not self._explicit_cache or not cache_prefix:
             return None
         fp = hashlib.sha256(cache_prefix.encode("utf-8")).hexdigest()[:16]
         h = self._cache_handle
-        if h and h["model"] == model and h["fingerprint"] == fp:
+        now = self._wall()
+        if h and h["model"] == model and h["fingerprint"] == fp and now < h["expires"]:
             return h["name"]  # warm — reuse
-        cause = "model" if (h and h["model"] != model) else "prefix"
+        cause = "model" if (h and h["model"] != model) else "prefix" if (h and h["fingerprint"] != fp) else "expired"
         try:
             name = self._cache_create(model, cache_prefix)
         except Exception:  # noqa: BLE001 — any failure degrades to implicit, never a failed turn
@@ -2266,10 +2279,28 @@ class GeminiClient:
             return None
         if h:
             self._cache_delete(h["name"])  # best-effort delete of the stale object
-        self._cache_handle = {"name": name, "model": model, "fingerprint": fp}
+        ttl_s = self._cache_ttl_seconds()
+        self._cache_handle = {"name": name, "model": model, "fingerprint": fp,
+                              "expires": now + ttl_s - min(300, ttl_s // 10)}  # a margin early: 5 min, or a tenth
         self.last_cache_event = f"recreated:{cause}" if h else "created"
         self._cache_fallback_logged = False  # a healthy create re-arms the one-shot fallback log
         return name
+
+    def _cache_gone(self, exc: Exception, body: dict) -> bool:
+        """``True`` when a request that named the explicit cache failed because Google no longer has that cache —
+        HTTP 403 / 404 ("CachedContent not found (or permission denied)": dropped early, or its TTL ran out on a
+        clock that stood still). The handle is marked expired, so the caller's one retry makes a new cache (or
+        runs implicit when that can't be made) instead of losing the call. Anything else → ``False``."""
+        name = body.get("cachedContent")
+        if not name or isinstance(exc, TurnDeadlineExceeded):
+            return False
+        code = getattr(exc.__cause__, "code", None)
+        if code not in (403, 404):
+            return False
+        _log.warning("Gemini explicit cache %s is gone (HTTP %s) — making a new one, asking once more", name, code)
+        if self._cache_handle and self._cache_handle["name"] == name:
+            self._cache_handle["expires"] = float("-inf")
+        return True
 
     def _cache_wrap(self, body: dict, sys_text: str, cache_prefix: str | None,
                     model: str | None) -> dict:
@@ -2298,7 +2329,14 @@ class GeminiClient:
         body = self._body(system, messages, structured=structured, model=model, cache_prefix=cache_prefix,
                           no_thinking=no_thinking)
         started = time.monotonic()
-        resp = self._run(lambda: self._post(model, body))
+        try:
+            resp = self._run_create(model, body)
+        except LLMError as exc:
+            if not self._cache_gone(exc, body):
+                raise
+            body = self._body(system, messages, structured=structured, model=model, cache_prefix=cache_prefix,
+                              no_thinking=no_thinking)  # a new cache (or the implicit path), once
+            resp = self._run_create(model, body)
         self._capture(resp, model, int((time.monotonic() - started) * 1000))
         return resp
 
@@ -2694,9 +2732,14 @@ class GeminiClient:
                 body["tools"] = gtools
             # v1.3 LUMI-186: reference the explicit cache (tail → leading contents) when it applies;
             # the running `contents` list stays clean (the wrap builds a fresh list). Off → unchanged.
-            body = self._cache_wrap(body, sys_text, cache_prefix, model)
+            wrapped = self._cache_wrap(body, sys_text, cache_prefix, model)
             started = time.monotonic()
-            resp = self._run_create(model, body)
+            try:
+                resp = self._run_create(model, wrapped)
+            except LLMError as exc:
+                if not self._cache_gone(exc, wrapped):
+                    raise
+                resp = self._run_create(model, self._cache_wrap(body, sys_text, cache_prefix, model))  # once
             latency = int((time.monotonic() - started) * 1000)
             self._accumulate(resp, acc, latency)
             rstats = self._round_stats(resp, model, latency)

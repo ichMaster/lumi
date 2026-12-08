@@ -977,6 +977,14 @@ How Лілі is *reached* and how the exchange *flows* — the interaction layer
 
 > **Probe verdict (LUMI-184, ran 2026-07-15):** `cachedContents` is **supported** on `gemini-3.1-pro-preview` (create + hit confirmed, ~16 K tok). The constraint is broader than assumed — a cached-content request may not set `system_instruction`, **`tools`, or `tool_config`** (HTTP 400). So explicit caching applies to **tool-less replies only**; the tool-loop's rounds (which carry tools) stay implicit. Full tool-path caching (tools baked into the cachedContent) is a follow-up.
 
+> **Fix (2026-12-08, shipped in `5.3.0`):** the handle was reused while the model and the prefix stayed the same,
+> however long — but Google drops a `cachedContent` when its TTL runs out, and a call still naming it gets **HTTP
+> 403**. On the always-on box (from 2026-10-20) the thought client's prefix often stayed the same for more than the
+> 5 h TTL, so every `%think` / `%wonder` after it failed until the prefix changed (about 2,950 lost thoughts). Now
+> the handle expires a margin before the TTL (5 min, or a tenth of a short TTL, on the wall clock) and the next call
+> makes a new cache (`recreated:expired`); and a 403 / 404 on a request naming the cache makes a new one and asks
+> **once** more (the blocking call and the tool-loop; a failed stream already falls back to the blocking call).
+
 **Goal:** on the Gemini engine the prompt cache stops being best-effort — the stable prefix (the
 v0.15 cacheable head, ~12 K tok measured) is held in an **explicit server-side `cachedContent`**
 with a **chosen TTL (1 h)**, so the first reply **after a pause** starts from a warm prefill instead
