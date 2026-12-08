@@ -984,6 +984,12 @@ How Лілі is *reached* and how the exchange *flows* — the interaction layer
 > the handle expires a margin before the TTL (5 min, or a tenth of a short TTL, on the wall clock) and the next call
 > makes a new cache (`recreated:expired`); and a 403 / 404 on a request naming the cache makes a new one and asks
 > **once** more (the blocking call and the tool-loop; a failed stream already falls back to the blocking call).
+>
+> **Fix (v5.3 code review #17, shipped in `5.3.1`):** replies (`gemini-3.1-pro-preview`) and thoughts / housekeeping
+> (`gemini-2.5-flash`) share one client, and its one handle made each switch a new (paid) cache and deleted the other
+> model's. Now each model keeps its own handle, made under that model's lock (two threads past `expires` make one
+> cache; the second reuses it), and an expired cache is not deleted — Google drops it at its TTL, and a call on
+> another thread may still name it inside the margin; only a cache whose prefix changed is deleted.
 
 **Goal:** on the Gemini engine the prompt cache stops being best-effort — the stable prefix (the
 v0.15 cacheable head, ~12 K tok measured) is held in an **explicit server-side `cachedContent`**

@@ -273,13 +273,52 @@ def test_prefix_change_recreates_once_and_deletes_the_stale():
     assert c.last_cache_event == "recreated:prefix"
 
 
-def test_model_switch_recreates():
+def test_review_17_each_model_keeps_its_own_cache():
+    # Replies (pro) and thoughts (flash) share one client: one handle made every switch a new (paid) cache and
+    # deleted the other model's. Now each model keeps its handle — two creates, then reuse, nothing deleted.
     c, gen, cache = _cache_client()
-    c.reply_structured(PREFIX + "t", [{"role": "user", "content": "hi"}], "gemini-3.1-pro-preview",
-                       cache_prefix=PREFIX)
-    c.reply_structured(PREFIX + "t", [{"role": "user", "content": "hi"}], "gemini-2.5-flash",
-                       cache_prefix=PREFIX)
-    assert cache.creates == 2 and c.last_cache_event == "recreated:model"
+    events = []
+    for model in ("gemini-3.1-pro-preview", "gemini-2.5-flash", "gemini-3.1-pro-preview", "gemini-2.5-flash"):
+        c.reply_structured(PREFIX + "t", [{"role": "user", "content": "hi"}], model, cache_prefix=PREFIX)
+        events.append(c.last_cache_event)
+    assert cache.creates == 2 and cache.deletes == 0 and events == ["created", "created", None, None]
+    assert [b["cachedContent"] for b in gen.bodies] == ["cachedContents/c1", "cachedContents/c2",
+                                                        "cachedContents/c1", "cachedContents/c2"]
+
+
+def test_review_17_two_threads_past_expiry_make_one_cache():
+    # Two threads that both found the handle expired each made a cache (one orphaned until its TTL). Now the second
+    # waits for the first's create and reuses it.
+    import threading
+
+    entered, release, second_posted = threading.Event(), threading.Event(), threading.Event()
+
+    class _Slow(_CacheTransport):
+        def __call__(self, method, url, headers, body):
+            if method == "POST" and not entered.is_set():
+                entered.set()
+                release.wait(5)
+            elif method == "POST":
+                second_posted.set()
+            return super().__call__(method, url, headers, body)
+
+    gen, cache = _Transport(_resp(_VALID)), _Slow()
+    c = GeminiClient("k", explicit_cache=True, cache_ttl="1h", _transport=gen, _cache_transport=cache)
+
+    def ask():
+        c.reply_structured(PREFIX + "t", [{"role": "user", "content": "hi"}], "gemini-2.5-flash", cache_prefix=PREFIX)
+
+    a = threading.Thread(target=ask)
+    a.start()
+    assert entered.wait(5)
+    b = threading.Thread(target=ask)
+    b.start()
+    raced = second_posted.wait(0.3)  # the second thread's create, if it makes one while the first is still waiting
+    release.set()
+    a.join(5)
+    b.join(5)
+    assert not raced and cache.creates == 1
+    assert [x["cachedContent"] for x in gen.bodies] == ["cachedContents/c1", "cachedContents/c1"]
 
 
 def test_cache_api_failure_degrades_to_implicit_and_the_turn_succeeds():
@@ -381,9 +420,10 @@ def test_the_cache_is_made_again_before_its_ttl_runs_out():
     wall.t += 4 * 3600 + 54 * 60  # 4h54m: still inside the TTL less the margin → reused
     c.reply(PREFIX + "tail", [{"role": "user", "content": "%think"}], "gemini-2.5-flash", cache_prefix=PREFIX)
     assert cache.creates == 1 and gen.bodies[-1]["cachedContent"] == "cachedContents/c1"
-    wall.t += 2 * 60  # 4h56m: past 5h − 5 min → a new cache, the old one deleted
+    wall.t += 2 * 60  # 4h56m: past 5h − 5 min → a new cache; the old one is left to its TTL (review #17: a call on
+    # another thread may still name it inside the margin)
     c.reply(PREFIX + "tail", [{"role": "user", "content": "%think"}], "gemini-2.5-flash", cache_prefix=PREFIX)
-    assert cache.creates == 2 and cache.deletes == 1
+    assert cache.creates == 2 and cache.deletes == 0
     assert gen.bodies[-1]["cachedContent"] == "cachedContents/c2"
     assert c.last_cache_event == "recreated:expired"
 

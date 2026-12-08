@@ -2097,8 +2097,10 @@ class GeminiClient:
         self.last_thinking: str | None = None
         self.last_stats: ResponseStats | None = None
         self.last_round_log: list[tuple[str, ResponseStats]] = []
-        # v1.3 LUMI-186: explicit cachedContents lifecycle. One handle per (model, prefix-fingerprint);
-        # recreated on change, best-effort delete of the stale object, degrade to implicit on any failure.
+        # v1.3 LUMI-186: explicit cachedContents lifecycle. One handle per model (v5.3 review #17: replies and
+        # thoughts use two models on one client — one shared handle made each switch a paid create); recreated when
+        # its prefix changes (the stale object deleted, best effort) or its TTL is nearly over; degrade to implicit
+        # on any failure.
         self._explicit_cache = explicit_cache
         self._cache_ttl = cache_ttl
         # v1.3: an explicit seconds override (Gemini takes any duration, e.g. 5h); None → the 5m/1h from cache_ttl.
@@ -2107,7 +2109,10 @@ class GeminiClient:
         # v5.3: the wall clock a cache's expiry is kept by — Google drops a cachedContent when its TTL runs out, and
         # a sleeping Mac stops the monotonic clock, so the TTL is counted in real time (injectable for tests).
         self._wall = _wall_clock or time.time
-        self._cache_handle: dict | None = None  # {name, model, fingerprint, expires}
+        self._cache_handles: dict[str | None, dict] = {}  # model → {name, fingerprint, expires}
+        # one create at a time per model: two threads that both find its handle expired make one cache, not two
+        self._cache_locks: dict[str | None, threading.Lock] = {}
+        self._cache_guard = threading.Lock()  # guards the two maps
         self._cache_fallback_logged = False      # log "→ implicit" once per session, not per turn
         self.last_cache_event: str | None = None  # "created"/"recreated:<cause>"/"fallback:<cause>" (LUMI-187)
 
@@ -2268,31 +2273,41 @@ class GeminiClient:
         v5.3: a handle is reused only until its cache's TTL is nearly over (``expires``, a margin early): Google
         drops the cachedContent then, and a call still naming it gets HTTP 403. Before, a long-running server
         kept naming the dropped cache until the prefix changed — every thought on it failed (prod, from
-        2026-10-20). Past ``expires`` the cache is made again (``recreated:expired``)."""
+        2026-10-20). Past ``expires`` the cache is made again (``recreated:expired``).
+
+        v5.3 review #17: each model keeps its own handle (a reply's model and a thought's no longer recreate each
+        other's cache), made under that model's lock (two threads past ``expires`` make one cache, the second
+        reuses it); an expired cache is not deleted — Google drops it at its TTL, and a call on another thread may
+        still name it inside the margin — only one whose prefix changed is."""
         if not self._explicit_cache or not cache_prefix:
             return None
         fp = hashlib.sha256(cache_prefix.encode("utf-8")).hexdigest()[:16]
-        h = self._cache_handle
-        now = self._wall()
-        if h and h["model"] == model and h["fingerprint"] == fp and now < h["expires"]:
-            return h["name"]  # warm — reuse
-        cause = "model" if (h and h["model"] != model) else "prefix" if (h and h["fingerprint"] != fp) else "expired"
-        try:
-            name = self._cache_create(model, cache_prefix)
-        except Exception:  # noqa: BLE001 — any failure degrades to implicit, never a failed turn
-            self._cache_handle = None
-            self.last_cache_event = "fallback:create-error"
-            if not self._cache_fallback_logged:
-                _log.warning("Gemini explicit cache unavailable → implicit prompt caching")
-                self._cache_fallback_logged = True
-            return None
-        if h:
+        with self._cache_guard:
+            lock = self._cache_locks.setdefault(model, threading.Lock())
+        with lock:
+            h = self._cache_handles.get(model)
+            now = self._wall()
+            if h and h["fingerprint"] == fp and now < h["expires"]:
+                return h["name"]  # warm — reuse
+            cause = "prefix" if (h and h["fingerprint"] != fp) else "expired"
+            try:
+                name = self._cache_create(model, cache_prefix)
+            except Exception:  # noqa: BLE001 — any failure degrades to implicit, never a failed turn
+                with self._cache_guard:
+                    self._cache_handles.pop(model, None)
+                self.last_cache_event = "fallback:create-error"
+                if not self._cache_fallback_logged:
+                    _log.warning("Gemini explicit cache unavailable → implicit prompt caching")
+                    self._cache_fallback_logged = True
+                return None
+            ttl_s = self._cache_ttl_seconds()
+            with self._cache_guard:  # a margin early: 5 min, or a tenth
+                self._cache_handles[model] = {"name": name, "fingerprint": fp,
+                                              "expires": now + ttl_s - min(300, ttl_s // 10)}
+            self.last_cache_event = f"recreated:{cause}" if h else "created"
+            self._cache_fallback_logged = False  # a healthy create re-arms the one-shot fallback log
+        if h and cause == "prefix":
             self._cache_delete(h["name"])  # best-effort delete of the stale object
-        ttl_s = self._cache_ttl_seconds()
-        self._cache_handle = {"name": name, "model": model, "fingerprint": fp,
-                              "expires": now + ttl_s - min(300, ttl_s // 10)}  # a margin early: 5 min, or a tenth
-        self.last_cache_event = f"recreated:{cause}" if h else "created"
-        self._cache_fallback_logged = False  # a healthy create re-arms the one-shot fallback log
         return name
 
     def _cache_gone(self, exc: Exception, body: dict) -> bool:
@@ -2307,8 +2322,10 @@ class GeminiClient:
         if code not in (403, 404):
             return False
         _log.warning("Gemini explicit cache %s is gone (HTTP %s) — making a new one, asking once more", name, code)
-        if self._cache_handle and self._cache_handle["name"] == name:
-            self._cache_handle["expires"] = float("-inf")
+        with self._cache_guard:
+            for h in self._cache_handles.values():
+                if h["name"] == name:
+                    h["expires"] = float("-inf")
         return True
 
     def _cache_wrap(self, body: dict, sys_text: str, cache_prefix: str | None,
