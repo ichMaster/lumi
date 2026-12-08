@@ -67,6 +67,7 @@ LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 _DEPLOY_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) ?(.*)$")
 _DOCKER_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2}) ?(.*)$")
+_UVICORN_LINE = re.compile(r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL):\s+(.*)$")  # uvicorn's own "ERROR:    …"
 _EXC_LINE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception|Exit|Interrupt|Warning)\b")
 
 
@@ -220,7 +221,7 @@ def docker_when(stamp: str, frac: str | None, zone: str) -> datetime | None:
 
 def parse_docker(lines: Iterable[str], src: str, tz, *, service: str) -> list[Entry]:
     """A container's log read with ``timestamps=1``: each line's time is Docker's stamp. A Lumi line keeps its level,
-    logger and message; any other line is a message on its own, unless it continues the entry before it (indented, a
+    logger and message, a uvicorn line (``ERROR:    …``) its level under the logger ``uvicorn``; any other line is a message on its own, unless it continues the entry before it (indented, a
     ``Traceback`` header, or the exception line that ends a traceback). A line without a stamp folds under the line
     before it, or is dropped when there is none."""
     out: list[Entry] = []
@@ -236,6 +237,9 @@ def parse_docker(lines: Iterable[str], src: str, tz, *, service: str) -> list[En
         when = when.astimezone(tz)
         if lumi:
             out.append(Entry(when, src, lumi[5], lumi[3], lumi[4], service, seq=len(out)))
+            continue
+        if uv := _UVICORN_LINE.match(text):  # the server's and the panel's uvicorn lines keep their level (review #13)
+            out.append(Entry(when, src, uv[2], uv[1], "uvicorn", service, seq=len(out)))
             continue
         prev = out[-1] if out else None
         if prev is not None and prev.service == service and text and (

@@ -65,10 +65,28 @@ def test_a_docker_stamped_line_takes_dockers_time_and_a_lumi_lines_level():
              "no stamp at all"]
     got = lg.parse_docker(lines, "dev-ctr", TZ, service="server")
     assert [(e.level, e.logger, e.message, e.service) for e in got] == [
-        ("ERROR", "lumi.server", "boom", "server"), (None, None, 'INFO:     127.0.0.1 - "GET /v1/health" 200', "server")]
+        ("ERROR", "lumi.server", "boom", "server"), ("INFO", "uvicorn", '127.0.0.1 - "GET /v1/health" 200', "server")]
     assert got[0].when == datetime(2026, 11, 10, 14, 59, 0, 123456, tzinfo=TZ)
     assert got[0].traceback == ["Traceback (most recent call last):", '  File "server.py", line 9', "KeyError: 'x'"]
     assert got[1].traceback == ["no stamp at all"]
+
+
+def test_v5_3_review_13_a_uvicorn_error_keeps_its_level_and_its_traceback_under_an_error_floor():
+    lines = ["2026-11-10T12:59:00Z ERROR:    Exception in ASGI application",
+             "2026-11-10T12:59:00Z Traceback (most recent call last):",
+             "2026-11-10T12:59:00Z   File \"app.py\", line 3, in turn",
+             "2026-11-10T12:59:00Z RuntimeError: boom",
+             "2026-11-10T12:59:01Z WARNING:  Invalid HTTP request received.",
+             "2026-11-10T12:59:02Z INFO:     Application startup complete.",
+             "2026-11-10T12:59:03Z plain text that names ERROR: in its middle"]
+    got = lg.parse_docker(lines, "dev-ctr", TZ, service="server")
+    assert [(e.level, e.logger, e.message) for e in got] == [
+        ("ERROR", "uvicorn", "Exception in ASGI application"), ("WARNING", "uvicorn", "Invalid HTTP request received."),
+        ("INFO", "uvicorn", "Application startup complete."), (None, None, "plain text that names ERROR: in its middle")]
+    assert got[0].traceback[-1] == "RuntimeError: boom"
+    assert [e.message for e in got if lg.Filters(level="ERROR").eligible(e)] == ["Exception in ASGI application"]
+    assert [e.message for e in got if lg.Filters(level="WARNING", logger="uvicorn").eligible(e)] == [
+        "Exception in ASGI application", "Invalid HTTP request received."]
 
 
 def test_a_deploy_log_line_parses_by_its_leading_time():
