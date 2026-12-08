@@ -349,6 +349,7 @@ class Alerts:
         self.batch_noted = False
         self._saved = ""
         self._pruned: str | None = None
+        self._read: str | None = None  # alerts.yaml's text as the rules in memory were read from it
         self.reload()
         self._load_state()
 
@@ -359,11 +360,24 @@ class Alerts:
         return self.sender is not None and self.cfg.off_reason is None
 
     def reload(self) -> None:
-        """Read ``alerts.yaml`` again (at start and after every edit)."""
+        """Read ``alerts.yaml`` again (at start, after every edit, and whenever its text changed)."""
         with self._lock:
+            self._read = self._seen_text()
             self.rules, self.problem = rl.load(self.home, self.known, self.cfg)
             if self.problem:
                 _log.warning("%s", self.problem)
+
+    def _seen_text(self) -> str | None:
+        try:
+            return self._text()
+        except (OSError, UnicodeDecodeError):
+            return "\0unreadable"  # rl.load names the problem
+
+    def _fresh(self) -> None:
+        """A hand edit of ``alerts.yaml`` is read before the rules are used or written (code review #5): a broken file
+        fixed by hand is used at once, and a mute or a switch never writes the rules in memory over the edit."""
+        if self.home is not None and self._seen_text() != self._read:
+            self.reload()
 
     def rule(self, rule_id: str) -> rl.Rule | None:
         return next((r for r in self.rules if r.id == rule_id), None)
@@ -605,6 +619,7 @@ class Alerts:
         if not self.on:
             return []
         with self._lock:
+            self._fresh()
             now = self.clock()
             stamp = _iso(now)
             events: list[dict] = []
@@ -841,6 +856,7 @@ class Alerts:
         if until not in SNOOZES:
             raise ValueError(f"until must be one of {', '.join(SNOOZES)}")
         with self._lock:
+            self._fresh()
             rule = self._rule_of(rule_id)
             now = self.clock()
             end = now + timedelta(hours=1) if until == "1h" else morning_after(now)
@@ -855,6 +871,7 @@ class Alerts:
     def _set(self, rule_id: str, what: str, **change: Any) -> dict:
         """One rule's field in ``alerts.yaml`` (the defaults written out with it the first time)."""
         with self._lock:
+            self._fresh()
             rule = self._rule_of(rule_id)
             self._writable(what)
             if any(getattr(rule, k) != v for k, v in change.items()):
@@ -908,6 +925,7 @@ class Alerts:
     def preview(self, change: dict) -> dict:
         """A change's ``alerts.yaml`` diff and the file's hash; nothing is written."""
         with self._lock:
+            self._fresh()
             text = self._text()
             rules, action, rule = self._change(change)
             after = rl.dump(rules)
@@ -927,6 +945,7 @@ class Alerts:
                 raise Refused("the alert rules have no folder on this panel")
             if self.file_hash(self._text()) != expected:
                 raise Stale(f"{rl.FILE} changed since the preview — preview again")
+            self._fresh()
             rules, action, rule = self._change(change)
             rl.save(self.home, rules)
             self.reload()
@@ -968,6 +987,7 @@ class Alerts:
         """``GET /api/alerts``: the status, the rules with their words and last firing, the firing alerts with their
         acknowledgement and snooze, and the file's problem."""
         with self._lock:
+            self._fresh()
             now = self.clock()
             return self.status() | {
                 "rules": [self._rule_view(r, now) for r in self.rules],

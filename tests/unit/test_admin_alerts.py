@@ -266,6 +266,24 @@ def test_v5_3_a_broken_file_runs_the_default_and_says_why(tmp_path):
     assert len(sender.sent) == 1
 
 
+def test_v5_3_review_5_a_hand_edit_is_read_before_the_rules_are_used_or_written(tmp_path):
+    alerts, clock, sender = _engine(tmp_path, "  - {id: x, kind: check, scope: [prod], severity: loud}\n")
+    assert alerts.view()["problem"]
+    path = tmp_path / rl.FILE
+    path.write_text("rules:\n" + _rule(id="state-red", kind="check", scope="[prod]", check="state"), encoding="utf-8")
+    view = alerts.view()  # fixed by hand: used at once, no restart
+    assert view["problem"] is None and [r["id"] for r in view["rules"]] == ["state-red"]
+    alerts.observe({"prod": _run(server=RED, state=GREEN)})
+    assert sender.sent == []  # the default rule no longer runs
+    path.write_text(path.read_text(encoding="utf-8")
+                    + _rule(id="server-red", kind="check", scope="[prod]", check="server"), encoding="utf-8")
+    alerts.mute("state-red")  # the hand-added rule is not written over by the rules in memory
+    assert [r.id for r in rl.parse(path.read_text(encoding="utf-8"), alerts.known)] == ["state-red", "server-red"]
+    clock.tick(1)
+    alerts.observe({"prod": _run(server=RED, state=GREEN)})
+    assert [m[:24] for m in sender.sent] == ["⚠ Lumi prod failing: ser"]
+
+
 def test_v5_3_the_check_evaluator_amber_for_n_minutes_and_model_failures(tmp_path):
     failures = {"prod": 0}
     alerts, clock, sender = _engine(
