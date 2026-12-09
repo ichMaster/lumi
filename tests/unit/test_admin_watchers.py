@@ -438,3 +438,19 @@ def test_v5_4_review_4_a_shorter_actions_file_is_seeded_at_its_end_and_a_missing
     append(actions, line(50, "e.md"))
     watchers.run()
     assert [r["target"] for r in rows(audit, source="window")] == ["a.md", "b.md", "c.md", "d.md", "e.md"]
+
+
+def test_v5_4_review_5_a_failed_smokes_way_back_is_inside_its_deploys_window(tmp_path):
+    watchers, cfg, runner, audit, clock = world(tmp_path)
+    watchers.run()  # seeds at NOW
+    append(cfg.agent_lock.parent / "deploy.log", f"{at(60)} prod: deploying v5.4.0 as v5.4.0 (was v5.3.1, containers)",
+           f"{at(200)} prod: v5.4.0 failed the smoke — health didn't answer — back to v5.3.1 (containers)")
+    runner.docker_events = [ev(490, "die", "prod", "server", 0), ev(491, "stop", "prod", "server"),  # the way back:
+                            ev(500, "start", "prod", "server"),                                       # 300 s grace
+                            ev(620, "die", "prod", "server", 0), ev(621, "stop", "prod", "server")]  # 7 minutes on
+    clock.when = NOW + timedelta(seconds=800)
+    watchers.run()
+    assert [(r["action"], r["target"], r["result"]) for r in rows(audit, source="agent")] == [
+        ("deploy", "v5.4.0", "failed: health didn't answer — back to v5.3.1")]
+    assert [(r["action"], r["target"], r["ts"]) for r in rows(audit, source="docker")] == [
+        ("stop", "server", (NOW + timedelta(seconds=621)).isoformat())]

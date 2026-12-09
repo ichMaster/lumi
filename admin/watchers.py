@@ -56,6 +56,8 @@ ACTIONS_LOG = "actions.jsonl"
 READ_MAX = 1_000_000          # the most new bytes of one file one run reads (the rest waits for the next run)
 PANEL_SPAN = timedelta(seconds=60)    # a panel entry this close to a container event explains it
 DEPLOY_TAIL = timedelta(minutes=2)    # a deploy's window lasts this long after its outcome line
+WAY_BACK = timedelta(minutes=4)       # a failed smoke's way back stops prod's server with a 300 s grace: its window
+                                      # ends 6 minutes after the outcome line, DEPLOY_TAIL included (code review #5)
 OPEN_MAX = timedelta(minutes=45)      # a deploy without its outcome line explains this long after its start at most
                                       # (the agent's unit allows a run 30 minutes; code review #3)
 GAP_S = 60.0                  # a container's events less than this apart are one change
@@ -357,9 +359,10 @@ class Watchers:
         windows.append([start, end])
         del windows[:-WINDOWS_KEEP]
 
-    def _close(self, cur: dict, instance: str, ts: str, result: str) -> None:
+    def _close(self, cur: dict, instance: str, ts: str, result: str, *, way_back: bool = False) -> None:
         item = cur["open"].pop(instance)
-        self._deploy_window(cur, instance, item["start"], ts)
+        end = _when(ts)
+        self._deploy_window(cur, instance, item["start"], _iso(end + WAY_BACK) if way_back and end else ts)
         if item["kind"] == "deploy":
             changes = {"from": item.get("from"), "to": item["ref"], "tag": item.get("tag")}
             if item.get("archive"):
@@ -392,7 +395,7 @@ class Watchers:
             opened[m[1]]["archive"] = m[2].strip()
             return
         if (m := _FAILED_SMOKE.match(message)) and m[1] in opened and opened[m[1]]["kind"] == "deploy":
-            self._close(cur, m[1], ts, f"failed: {m[3]} — back to {m[4]}")
+            self._close(cur, m[1], ts, f"failed: {m[3]} — back to {m[4]}", way_back=True)
             return
         if (m := _LIVE.match(message)) and m[1] in opened:
             item = opened[m[1]]
