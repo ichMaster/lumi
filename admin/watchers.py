@@ -85,10 +85,12 @@ def _iso(when: datetime) -> str:
 
 
 def _when(text: Any) -> datetime | None:
+    """A time; one without an offset in the panel's zone, never compared naive with an aware one (code review #6)."""
     try:
-        return datetime.fromisoformat(str(text))
+        when = datetime.fromisoformat(str(text))
     except ValueError:
         return None
+    return when if when.tzinfo else when.astimezone()
 
 
 def short_command(cmd: str) -> str:

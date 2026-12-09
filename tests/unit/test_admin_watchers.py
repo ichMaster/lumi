@@ -454,3 +454,22 @@ def test_v5_4_review_5_a_failed_smokes_way_back_is_inside_its_deploys_window(tmp
         ("deploy", "v5.4.0", "failed: health didn't answer — back to v5.3.1")]
     assert [(r["action"], r["target"], r["ts"]) for r in rows(audit, source="docker")] == [
         ("stop", "server", (NOW + timedelta(seconds=621)).isoformat())]
+
+
+def test_v5_4_review_6_a_time_without_an_offset_is_read_in_the_panels_zone(tmp_path):
+    watchers, cfg, runner, audit, clock = world(tmp_path)
+    watchers.run()
+    append(cfg.instances[0].data / "actions.jsonl",
+           json.dumps({"ts": "2026-11-10T14:40:00", "action": "upload", "path": "naive.md"}))  # a foreign line
+    audit.record("stop", "prod", "server", source="panel", ts=(NOW + timedelta(seconds=30)).replace(tzinfo=None)
+                 .isoformat())  # a hand-written panel line, inside the docker run's ±60 s
+    runner.docker_events = [ev(10, "die", "prod", "server", 0), ev(11, "stop", "prod", "server")]
+    clock.when = NOW + timedelta(seconds=200)
+    watchers.run()  # the docker watcher reads the panel's naive line and doesn't fail
+    day = timedelta(days=1)
+    got = rows(audit, start=NOW - day, end=NOW + day)  # the time filter compares it without a TypeError
+    assert [(r["source"], r["target"]) for r in got if r["source"] != "docker"] == [("panel", "server"),
+                                                                                     ("window", "naive.md")]
+    assert wt._when("2026-11-10T14:40:00").tzinfo is not None and au._when("2026-11-10T14:40:00").tzinfo is not None
+    assert json.loads((cfg.home / wt.WATCH_FILE).read_text(encoding="utf-8"))["docker"]["since"] == int(
+        (NOW + timedelta(seconds=200)).timestamp())  # the docker step finished its run

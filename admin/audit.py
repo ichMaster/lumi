@@ -76,10 +76,12 @@ def _one_of(value: str | Iterable[str] | None) -> set[str] | None:
 
 
 def _when(ts: Any) -> datetime | None:
+    """An entry's time; one without an offset (a hand-written or foreign line) in the panel's zone (code review #6)."""
     try:
-        return datetime.fromisoformat(str(ts))
+        when = datetime.fromisoformat(str(ts))
     except (TypeError, ValueError):
         return None
+    return when if when.tzinfo else when.astimezone()
 
 
 class Audit:
