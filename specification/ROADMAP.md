@@ -2376,7 +2376,7 @@ order.
 
 ### v5.5 — The schedule and the models
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-361…365).
 
 **Goal:** the owner sees and changes her timetable in a form — what fires when, what fired last, what fires next —
 instead of YAML text; and sees which model does what on each instance, and switches it.
