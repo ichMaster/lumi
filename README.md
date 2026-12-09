@@ -12,7 +12,14 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.3.1 — Logs and alerts, hardened** (version 5; version 4 complete, last 4.8.1).
+**5.4.0 — The audit** (version 5; version 4 complete, last 4.8.1).
+- **Audit:** one record of every change to either instance, wherever it came from — the panel, the deploy agent, a
+  file edited outside the panel, the window's actions, a container stopped or started outside the panel — with its
+  diff (a secret by its name only), searchable and exportable, each line chained to the one before it so an edit is
+  found. Settings marks a key changed outside the panel, the Overview lists the deploys and changes, and a `change`
+  alert rule tells them in Telegram.
+
+**5.3.1 — Logs and alerts, hardened** (version 5).
 Fixes on 5.3.0: a muted rule stays silent in the morning message, a recovery waits out the quiet hours, a schedule rule
 clears once the scheduler is off, and the panel no longer hangs while Telegram is unreachable; "Logs around" an old
 incident shows its own container lines, and the live tail no longer loses lines between the answer and the stream or

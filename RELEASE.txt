@@ -1,6 +1,15 @@
 Lumi — Release notes
 ====================
 
+Version 5.4.0 (2026-12-09)
+---------------------------
+- v5.4 — the audit: every change to an instance, wherever it came from; the fourth phase of v5, the admin panel II (the owner, 2026-11-20).
+- The audit stream: ~/lumi/admin/audit.jsonl holds every change as one line — its time, source (panel, deploy agent, outside change, window, docker), action, instance, agent, target, changes, result and, for the panel, the request's client; every line redacted before it is written, a secret named by its key only. Each line carries the SHA-256 of the line before it, the head is kept beside it, and verify names the first line that no longer follows (an edited, inserted or removed line, an edited last line); 12 generations of 2 MB. GET /api/audit with filters and paging, POST /api/audit/verify, the CSV and JSONL exports (LUMI-357).
+- The watchers: once a minute the panel turns the deploy agent's log (each deploy, confirm and rollback with its tag, from, archive and outcome), each instance's settings.yaml and secrets.yaml changed outside the panel (the diff; a secret by its hash only), the window's actions and Docker's container events (a stop, start or restart the panel or a deploy didn't make) into audit entries; the first run seeds, the cursors survive a restart, the panel's own writes are never "outside" (LUMI-358).
+- The change alert rule kind: one Telegram message per instance and run for the changes of the chosen sources — settings changed outside the panel, a deploy, a container stopped outside it — through the v5.3 delivery (mute, snooze, quiet hours, the rate limit); no recovery, no reminder; the back-test counts the messages it would have sent (LUMI-359).
+- The Audit view from the v5 design: the chain's banner (intact, broken, not verified yet) and Verify, the exports fetched with the token in a header, the source chips and the other filters in the link, the list paged with "Load earlier", an opened entry's diff and meta; Settings marks a key "changed outside · HH:MM"; the Overview's "Last 24 hours" lists the deploys and the changes (LUMI-360).
+- Code review: seven findings fixed — the audit's time filter reaches as far back as the audit keeps, not 10 days (HIGH); a watcher step that fails half-way writes nothing twice and no false "failed: no outcome", a deploy without its outcome hides container changes 45 minutes at most, a restored actions.jsonl is not told again (MEDIUM); a failed smoke's way back is inside its deploy's window, a time without an offset no longer breaks the filter or the watchers, a dev deploy shows its tag or a short commit (LOW). Nine LOW findings go to the backlog.
+
 Version 5.3.1 (2026-12-08)
 ---------------------------
 - The hardening sweep of the v5.3 code review: the six MEDIUM findings left for it are fixed, each with a regression test.
