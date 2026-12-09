@@ -92,7 +92,7 @@ const NAV = {
     { name: "nav.groups.howSheRuns", items: [
       { id: "usage", label: "nav.views.usage", icon: "chart-bar", both: true, section: "usage" },
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
-      { id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "sections" },
+      { id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "schedule" },
       { id: "models", label: "nav.views.models", icon: "cpu", section: "models" }] }],
 };
 const BODY = {};  // a section with fixed controls renders into its body (none since the v5.3 Logs view)
@@ -521,7 +521,7 @@ function setInstance(name) {
 const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderContainers,
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
-                usage: renderUsage, tools: renderTools, schedule: renderSections, models: renderModels };
+                usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -3313,11 +3313,6 @@ async function sectionCard(name, s) {  // one section's YAML editor: the schedul
     el("h2", {}, t("sections.merged")), mergedView(s, data.merged));
 }
 
-async function renderSections() {  // v5.5: the schedule's section only (the models' moved to the Models view)
-  const card = await sectionCard(state.instance, "schedule");
-  $("#sections").replaceChildren(actionLine(), el("div", { class: "grid wide" }, card));
-}
-
 async function previewSection(k, s) {
   try {
     sec.preview[k] = await api(`/api/sections/${state.instance}/${s}/preview`, { method: "POST",
@@ -3335,6 +3330,480 @@ async function applySection(k, s) {  // a schedule or models save on prod keeps 
     body: JSON.stringify({ text: sec.text[k], hashes: sec.preview[k].hashes, confirm }) }));
   if (r) { delete sec.text[k]; delete sec.preview[k]; }
   refresh();
+}
+
+// --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------
+// One instance (the switcher; prod red): her timetable as rows (/api/agents/<agent>/<instance>/schedule, LUMI-363) —
+// each row's switch, its name and directive, the trigger in words, shown or silent, where it comes from (authored,
+// changed here, added here), its last firing and that firing's line in lumi.log ("then missed N" in amber), its next
+// firing. A row opens its form below it: the directive from her registry, the trigger kind (every, with its optional
+// window; after you go quiet; at a time, with the days), the topic, shown, on — and "Next five firings · live",
+// recomputed through the preview route as the fields change. Save, reset and copy to prod are v2.11 plans: their
+// diff first, then the dialog (prod: the typed "prod"), then the plan and the restart. "Run now" fires the row once —
+// one paid call, said on the button and in the dialog. A cron row, and anything else, is edited in "Advanced · YAML"
+// (the v2.11 section editor). The side column: the scheduler's settings that exist and the next firings across rows.
+const SCHED_KINDS = ["every", "idle", "at"];
+const SCHED_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const SCHED_MARKS = { authored: "authored", "changed here": "changed", "added here": "added" };
+const SCHED_PREVIEW_MS = 350;  // the live preview waits for the typing to pause
+const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1);  // "save catchup on dev" → a dialog's title
+const sch = { data: null, instance: null, open: null, form: null, preview: null, timer: null, previewNode: null,
+              msg: null, busy: false, adv: null, advOpen: false, settings: {} };
+
+function minuteText(m, now) {  // a box-local "2026-12-11T08:30" → "today 08:30", "tomorrow 08:30", "Fri 08:30", "12-18 08:30"
+  const re = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/;
+  const a = re.exec(String(m || "")), b = re.exec(String(now || ""));
+  if (!a) return m ? String(m) : "—";
+  if (!b) return `${a[2]}-${a[3]} ${a[4]}`;
+  const day = (x) => Date.UTC(+x[1], +x[2] - 1, +x[3]) / 86400000;
+  const diff = day(a) - day(b);
+  if (diff === 0) return t("schedule.when.today", { time: a[4] });
+  if (diff === 1) return t("schedule.when.tomorrow", { time: a[4] });
+  if (diff === -1) return t("schedule.when.yesterday", { time: a[4] });
+  if (diff > 1 && diff < 7) {
+    const dow = (new Date(Date.UTC(+a[1], +a[2] - 1, +a[3])).getUTCDay() + 6) % 7;  // Monday first, as SCHED_DAYS
+    return `${t(`schedule.days.${SCHED_DAYS[dow]}`)} ${a[4]}`;
+  }
+  return `${a[2]}-${a[3]} ${a[4]}`;
+}
+
+function missedWords(name, times, now) {  // "catchup didn't fire at 17:30 and 20:30" (the minutes, as minuteText says them)
+  const at = (times || []).map((m) => minuteText(m, now));
+  const list = at.length > 1 ? `${at.slice(0, -1).join(", ")} ${t("schedule.and")} ${at[at.length - 1]}` : at[0] || "";
+  return t("schedule.missedWarn", { name, times: list });
+}
+
+function formOf(r) {  // a row of the view → the form's fields (the route's form: LUMI-363 admin/schedule.py row_from_form)
+  const f = r.form || {};
+  return { name: r.name || "", directive: r.seeds ? null : r.directive || "", seeds: r.seeds || null,
+           topic: r.topic || "", show: !!r.show, enabled: r.enabled !== false, kind: f.kind || "every",
+           every: f.every || "", between: f.between ? [f.between[0] || "", f.between[1] || ""] : ["", ""],
+           idle: f.idle || "", at: f.at || "", days: [...(f.days || [])] };
+}
+
+function newForm(d) {  // "Add a row": an empty row on the first directive of her registry
+  return { name: "", directive: (d.directives || [])[0] || "", seeds: null, topic: "", show: false, enabled: true,
+           kind: "every", every: "1h", between: ["", ""], idle: "", at: "", days: [] };
+}
+
+function formBody(f) {  // the form → the request's row (only the chosen kind's fields; an empty window left out)
+  const row = { name: f.name.trim(), topic: f.topic, show: f.show, enabled: f.enabled, kind: f.kind };
+  if (f.seeds) row.seeds = f.seeds; else row.directive = f.directive;
+  if (f.kind === "every") {
+    row.every = f.every;
+    if (f.between.some((x) => String(x || "").trim())) row.between = f.between.map((x) => String(x || "").trim());
+  } else if (f.kind === "idle") {
+    row.idle = f.idle;
+  } else if (f.kind === "at") {
+    row.at = f.at;
+    row.days = f.days;
+  }
+  return row;
+}
+
+function schedRow(name) { return ((sch.data && sch.data.rows) || []).find((r) => r.name === name) || null; }
+
+function schedNotes(d, name) {  // the instance's server unreachable, or its scheduler off
+  if (!d.reachable) return [el("p", { class: "sc-note warn" }, icon("plugs", 14),
+                               t("schedule.unreachable", { instance: name, error: d.error || "?" }))];
+  if (!d.served) return [el("p", { class: "sc-note warn" }, icon("warning-circle", 14), t("schedule.off", { instance: name }))];
+  return [];
+}
+
+function lastCell(r, now) {
+  if (!r.last_fired) return el("span", { class: "sc-last dim" }, t("schedule.neverFired"));
+  const out = r.outcome ? r.outcome.result : t("schedule.noLine");
+  const failed = /^failed/.test(out);
+  return el("span", { class: "sc-last" }, el("span", { class: "time" }, minuteText(r.last_fired, now)),
+    el("span", { class: `out ${failed ? "bad" : ""}`.trim() }, out),
+    (r.missed || []).length ? el("span", { class: "sc-missed" }, plural("schedule.thenMissed", r.missed.length,
+                                                                       { n: r.missed.length })) : "");
+}
+
+function nextCell(r, now) {
+  const at = r.next_due || (r.next || [])[0];
+  if (!r.enabled) return el("span", { class: "sc-next dim" }, t("schedule.offRow"));
+  if (!at) return el("span", { class: "sc-next dim" }, "—");
+  return el("span", { class: "sc-next" }, minuteText(at, now), r.if_silent ? el("span", { class: "dim" }, ` · ${t("schedule.ifSilent")}`) : "");
+}
+
+function schedRowEl(r, name, now) {
+  const open = sch.open === r.name;
+  const mark = SCHED_MARKS[r.mark] || "authored";
+  return el("div", { class: `sc-row ${open ? "open" : ""} ${r.enabled ? "" : "off"}`.replace(/\s+/g, " ").trim(),
+                     "data-name": r.name || "" },
+    el("div", { class: "sc-grid sc-line" },
+      toggleSwitch(r.enabled, t("schedule.fields.on"), (on) => toggleRow(r, on)),
+      el("button", { class: "sc-name", type: "button", "aria-expanded": open ? "true" : "false",
+                     onclick: () => openRow(open ? null : r) },
+        el("span", { class: "name" }, r.name || "—"),
+        el("span", { class: "what" }, [r.seeds ? `seeds ${r.seeds}` : r.directive, r.topic].filter(Boolean).join(" · "))),
+      el("span", { class: "sc-words" }, r.words || (r.form && r.form.kind === "cron" ? `cron ${r.form.cron}` : "—"),
+        r.pending ? el("span", { class: "sc-badge pending" }, t("schedule.pending")) : ""),
+      el("span", { class: `sc-shown ${r.show ? "on" : ""}`.trim() }, t(r.show ? "schedule.shown" : "schedule.silent")),
+      el("span", { class: `sc-mark ${mark}` }, t(`schedule.marks.${mark}`)),
+      lastCell(r, now), nextCell(r, now)),
+    (r.problems || []).length ? el("p", { class: "sc-problem" }, icon("warning", 13),
+                                   t("schedule.invalid", { problem: r.problems.join("; ") })) : "",
+    open ? schedForm(r, name, now) : "");
+}
+
+function field(label, control, hint) {
+  return el("label", { class: "sc-field" }, el("span", { class: "lbl" }, label), control,
+            hint ? el("span", { class: "hint" }, hint) : "");
+}
+
+function textInput(value, key, attrs = {}) {  // a text field of the form: typing updates the form and the live preview
+  return el("input", { class: "input", type: "text", value: value ?? "", spellcheck: "false", ...attrs,
+                       oninput: (ev) => { setFormValue(key, ev.target.value); } });
+}
+
+function setFormValue(key, value) {
+  const f = sch.form;
+  if (!f) return;
+  if (key === "between0") f.between[0] = value;
+  else if (key === "between1") f.between[1] = value;
+  else f[key] = value;
+  queuePreview();
+}
+
+function triggerFields(f) {
+  if (f.kind === "every") {
+    return el("div", { class: "sc-fields" },
+      field(t("schedule.fields.every"), textInput(f.every, "every", { placeholder: "3h" }), t("schedule.hints.every")),
+      field(t("schedule.fields.between"), textInput(f.between[0], "between0", { placeholder: "08:30" }), t("schedule.hints.between")),
+      field(t("schedule.fields.and"), textInput(f.between[1], "between1", { placeholder: "23:30" })));
+  }
+  if (f.kind === "idle") {
+    return el("div", { class: "sc-fields" },
+      field(t("schedule.fields.idle"), textInput(f.idle, "idle", { placeholder: "15m" }), t("schedule.hints.idle")));
+  }
+  return el("div", { class: "sc-fields" },
+    field(t("schedule.fields.at"), textInput(f.at, "at", { placeholder: "07:10" })),
+    el("div", { class: "sc-field" }, el("span", { class: "lbl" }, t("schedule.fields.days")),
+      el("div", { class: "sc-days" }, SCHED_DAYS.map((d) => el("button", {
+        class: `sc-day ${f.days.includes(d) ? "on" : ""}`.trim(), type: "button", "aria-pressed": f.days.includes(d) ? "true" : "false",
+        onclick: () => { f.days = f.days.includes(d) ? f.days.filter((x) => x !== d) : SCHED_DAYS.filter((x) => x === d || f.days.includes(x));
+                         drawSchedule(); queuePreview(); } }, t(`schedule.days.${d}`)))),
+      el("span", { class: "hint" }, t("schedule.hints.days"))));
+}
+
+function previewBox(now) {  // "Next five firings · live": the trigger in words and the five times, or why the row is invalid
+  const p = sch.preview;
+  const body = !p ? [el("p", { class: "dim" }, t("schedule.previewing"))]
+    : !p.ok ? [el("ul", { class: "sc-problems" }, (p.problems || []).map((x) => el("li", {}, x)))]
+    : [el("p", { class: "sc-words-live" }, p.words || ""),
+       (p.next || []).length ? el("ol", { class: "sc-next5" }, p.next.map((m) => el("li", {}, minuteText(m, now))))
+         : el("p", { class: "dim" }, t("schedule.noNext"))];
+  return el("div", { class: "sc-preview", "aria-live": "polite" }, ...body);
+}
+
+function schedForm(r, name, now) {
+  const f = sch.form;
+  const d = sch.data;
+  const isNew = r === null;
+  const mark = isNew ? null : r.mark;
+  const box = previewBox(now);
+  sch.previewNode = box;
+  const cron = !isNew && r.form && r.form.kind === "cron";
+  return el("div", { class: "sc-form" },
+    el("div", { class: "sc-form-main" },
+      isNew ? field(t("schedule.fields.name"), textInput(f.name, "name", { placeholder: "morning-touch" }), t("schedule.hints.name")) : "",
+      f.seeds ? field(t("schedule.fields.seeds"), el("span", { class: "mono" }, f.seeds), t("schedule.hints.seeds"))
+        : field(t("schedule.fields.directive"), el("select", { class: "input",
+            onchange: (ev) => { f.directive = ev.target.value; queuePreview(); } },
+          (d.directives || []).map((x) => { const o = el("option", { value: x }, `%${x}`); if (x === f.directive) o.setAttribute("selected", ""); return o; }))),
+      cron ? el("p", { class: "sc-note warn" }, icon("warning-circle", 14), t("schedule.cronHere")) : [
+        el("div", { class: "sc-field" }, el("span", { class: "lbl" }, t("schedule.fields.trigger")),
+          el("div", { class: "seg", role: "radiogroup" }, SCHED_KINDS.map((k) => el("button", {
+            class: `seg-opt ${f.kind === k ? "on" : ""}`.trim(), type: "button", role: "radio",
+            "aria-checked": f.kind === k ? "true" : "false",
+            onclick: () => { f.kind = k; drawSchedule(); queuePreview(); } }, t(`schedule.kinds.${k}`))))),
+        triggerFields(f)],
+      field(t("schedule.fields.topic"), textInput(f.topic, "topic"),
+            t("schedule.hints.placeholders", { list: (d.placeholders || []).map((p) => `{${p}}`).join(" ") || "—" })),
+      el("div", { class: "sc-checks" },
+        el("label", {}, checkbox(f.show, (v) => { f.show = v; queuePreview(); }), t("schedule.fields.shown")),
+        el("label", {}, checkbox(f.enabled, (v) => { f.enabled = v; queuePreview(); }), t("schedule.fields.on")))),
+    el("div", { class: "sc-form-side" }, el("span", { class: "sc-h" }, t("schedule.next5")), box),
+    el("div", { class: "sc-form-acts" },
+      !isNew && mark !== "authored" ? el("button", { class: "btn btn-ghost", type: "button", disabled: sch.busy ? "" : null,
+        onclick: () => resetRow(r) }, icon("arrow-counter-clockwise", 13),
+        t(mark === "added here" ? "schedule.removeAdded" : "schedule.resetAuthored")) : "",
+      !isNew && name === "dev" ? el("button", { class: "btn btn-ghost", type: "button", disabled: sch.busy ? "" : null,
+        onclick: () => copyRow(r) }, icon("arrow-fat-lines-up", 13), t("schedule.copyProd")) : "",
+      !isNew ? el("button", { class: `btn btn-secondary ${name === "prod" ? "btn-confirm-prod" : ""}`.trim(), type: "button",
+        disabled: sch.busy || (r.problems || []).length ? "" : null, onclick: () => runRow(r) },
+        icon("play", 13), t("schedule.runNow")) : "",
+      el("button", { class: "btn btn-ghost", type: "button", onclick: () => { sch.advOpen = true; drawSchedule(); } },
+        t("schedule.advanced")),
+      cron ? "" : el("button", { class: `btn btn-primary ${name === "prod" ? "btn-confirm-prod" : ""}`.trim(), type: "button",
+        disabled: sch.busy ? "" : null, onclick: () => saveRow(isNew ? null : r) }, icon("check", 13), t("schedule.save"))),
+    schedMsg(isNew ? "+new" : r.name));
+}
+
+function checkbox(on, onChange) {
+  const box = el("input", { type: "checkbox", onchange: (ev) => onChange(ev.target.checked) });
+  box.checked = !!on;
+  if (on) box.setAttribute("checked", "");
+  return box;
+}
+
+function schedMsg(where) {  // the answer of the last action asked here (a row, or the scheduler's settings), in place
+  const m = sch.msg;
+  return m && m.where === where ? el("p", { class: `sc-msg ${m.error ? "error" : ""}`.trim(), role: "status" }, m.text) : "";
+}
+
+function settingInput(s) {  // a scheduler setting in the side column: its value as text; Save sends what changed
+  const key = s.key;
+  const value = key in sch.settings ? sch.settings[key] : asText(s.value);
+  return el("input", { class: "input", type: "text", value, spellcheck: "false", "aria-label": key,
+                       oninput: (ev) => { sch.settings[key] = ev.target.value; } });
+}
+
+function schedulerCard(d, name, now) {
+  const items = d.settings || [];
+  const by = (k) => items.find((s) => s.key === k);
+  const on = by("scheduler.enabled");
+  const rows = [["thoughts.quiet_hours", "quietHours"], ["scheduler.day_cap", "dayCap"], ["thoughts.spoken_ratio", "spokenRatio"]];
+  return el("section", { class: "sc-card" },
+    el("div", { class: "sc-card-head" }, el("span", { class: "sc-h" }, t("schedule.scheduler")),
+      on ? toggleSwitch(on.value === true, t("schedule.scheduler"),
+                        (v) => saveSettings({ "scheduler.enabled": v ? "true" : "false" })) : ""),
+    (d.missed || []).map((m) => el("p", { class: "sc-warn" }, icon("warning", 13), missedWords(m.name, m.at, now))),
+    d.served && d.day_cap != null ? el("p", { class: "dim" }, t("schedule.firedToday", { n: d.fired_today ?? 0, cap: d.day_cap })) : "",
+    el("div", { class: "sc-settings" }, rows.filter(([k]) => by(k)).map(([k, label]) =>
+      field(t(`schedule.settings.${label}`), settingInput(by(k)), k))),
+    el("div", { class: "sc-card-acts" }, el("button", { class: `btn btn-secondary ${name === "prod" ? "btn-confirm-prod" : ""}`.trim(),
+      type: "button", disabled: sch.busy ? "" : null,
+      onclick: () => saveSettings(Object.fromEntries(Object.entries(sch.settings)
+        .filter(([k, v]) => asText((by(k) || {}).value) !== v))) }, t("schedule.saveSettings"))),
+    schedMsg("settings"));
+}
+
+function nextUpCard(d, now) {
+  return el("section", { class: "sc-card" }, el("span", { class: "sc-h" }, t("schedule.nextUp")),
+    (d.next_up || []).length ? el("ol", { class: "sc-up" }, d.next_up.map((u) => el("li", {},
+      el("span", { class: "time" }, minuteText(u.at, now)), el("span", { class: "name" }, u.name),
+      el("span", { class: "dim" }, u.words || ""))))
+      : el("p", { class: "dim" }, t("schedule.nothingUp")));
+}
+
+function drawSchedule() {
+  const d = sch.data, name = sch.instance, now = d.now;
+  const adding = sch.open === "+new";
+  $("#schedule").replaceChildren(
+    actionLine(),
+    ...schedNotes(d, name),
+    el("div", { class: "sc-layout" },
+      el("section", { class: "sc-main" },
+        el("div", { class: "sc-grid sc-head" }, ["on", "row", "trigger", "shown", "origin", "last", "next"]
+          .map((h) => el("span", {}, t(`schedule.head.${h}`)))),
+        (d.rows || []).map((r) => schedRowEl(r, name, now)),
+        adding ? el("div", { class: "sc-row open new" }, schedForm(null, name, now))
+          : el("button", { class: "btn btn-ghost sc-add", type: "button", onclick: () => openRow("+new") },
+              icon("plus", 13), t("schedule.addRow")),
+        el("details", { class: "sc-adv legacy", open: sch.advOpen ? "" : null,
+                        ontoggle: (ev) => { sch.advOpen = ev.target.open; } },
+          el("summary", {}, t("schedule.advanced")), sch.adv || "")),
+      el("aside", { class: "sc-side" }, schedulerCard(d, name, now), nextUpCard(d, now))));
+}
+
+async function renderSchedule() {
+  const name = state.instance;
+  if (sch.instance !== name) Object.assign(sch, { open: null, form: null, preview: null, msg: null, settings: {}, instance: name });
+  const [data, adv] = await Promise.all([api(`/api/agents/${state.agent}/${name}/schedule`),
+                                         sectionCard(name, "schedule").catch(() => null)]);
+  if (state.instance !== name) return;
+  sch.data = data;
+  sch.adv = adv;
+  if (sch.open && sch.open !== "+new" && !schedRow(sch.open)) Object.assign(sch, { open: null, form: null, preview: null });
+  drawSchedule();
+}
+
+function openRow(r) {  // a row's form (r: a row, "+new", or null to close); its preview starts at once
+  clearTimeout(sch.timer);
+  if (r === null) { Object.assign(sch, { open: null, form: null, preview: null }); drawSchedule(); return null; }
+  const isNew = r === "+new";
+  Object.assign(sch, { open: isNew ? "+new" : r.name, form: isNew ? newForm(sch.data) : formOf(r), preview: null, msg: null,
+                       advOpen: !isNew && r.form && r.form.kind === "cron" ? true : sch.advOpen });
+  drawSchedule();
+  return livePreview();
+}
+
+function queuePreview() {
+  clearTimeout(sch.timer);
+  sch.timer = setTimeout(() => { livePreview(); }, SCHED_PREVIEW_MS);
+}
+
+async function livePreview() {  // the form's row through the preview route; only the preview box is redrawn
+  const f = sch.form, name = sch.instance;
+  if (!f) return null;
+  const want = JSON.stringify(formBody(f));
+  try {
+    const p = await api(`/api/agents/${state.agent}/${name}/schedule/preview`, { method: "POST",
+                                                                                  body: JSON.stringify({ row: formBody(f) }) });
+    if (sch.form !== f || JSON.stringify(formBody(f)) !== want) return null;  // the form moved on: a newer preview follows
+    sch.preview = p;
+  } catch (e) {
+    if (e.message === "401") return null;
+    sch.preview = { ok: false, problems: [e.message] };
+  }
+  const box = previewBox(sch.data.now);
+  if (sch.previewNode) sch.previewNode.replaceWith(box);
+  sch.previewNode = box;
+  return sch.preview;
+}
+
+// A plan (save, reset, copy, the settings): its preview (the diff, the problems) → the dialog, on dev too (prod: the
+// typed "prod") → the write with the previewed files' hashes → the view again. The answer stays where it was asked.
+async function schedulePlan({ what, where, target, path, body, title, action }) {
+  sch.busy = true;
+  sch.msg = null;
+  drawSchedule();
+  try {
+    let p;
+    try {
+      p = await api(path, { method: "POST", body: JSON.stringify({ ...body, preview: true }) });
+    } catch (e) {
+      if (e.message === "401") return;
+      sch.msg = { where, text: t("actions.refused", { what, error: e.message }), error: true };
+      setAction(t("actions.refused", { what, error: e.message }), true);
+      return;
+    }
+    if (!p.ok) {
+      const why = (p.problems || []).join("; ");
+      sch.msg = { where, text: t("actions.refused", { what, error: why }), error: true };
+      setAction(t("actions.refused", { what, error: why }), true);
+      return;
+    }
+    const confirm = await askConfirm(target, title, { always: true, action,
+      body: el("div", {}, (p.notes || []).map((n) => el("div", { class: "ed-note" }, n)),
+               el("div", {}, t("schedule.planBody", { instance: target })), diffBlock(p.diff)) });
+    if (confirm === null) {
+      sch.msg = { where, text: t("actions.cancelled", { what }), error: true };
+      setAction(t("actions.cancelled", { what }), true);
+      return;
+    }
+    const r = await runWrite(what, () => api(path, { method: "POST", body: JSON.stringify({ ...body, hashes: p.hashes, confirm }) }));
+    sch.msg = r ? { where, text: t("actions.done", { what, restarted: restartedText(r) }) }
+      : { where, text: (state.lastAction && state.lastAction.text) || "", error: true };
+    if (r && where !== "settings") Object.assign(sch, { open: null, form: null, preview: null });
+    if (r && where === "settings") sch.settings = {};
+    await renderSchedule().catch((e) => setAction(e.message, true));
+  } finally {
+    sch.busy = false;
+    drawSchedule();
+  }
+}
+
+function saveRow(r) {
+  const name = sch.instance, row = formBody(sch.form);
+  const what = t("schedule.whatSave", { row: row.name || "?", instance: name });
+  return schedulePlan({ what, where: r ? r.name : "+new", target: name, path: `/api/agents/${state.agent}/${name}/schedule/save`,
+                        body: { row }, title: t("schedule.saveTitle", { what: sentence(what) }), action: t("schedule.saveAction") });
+}
+
+function toggleRow(r, on) {  // the table's switch: the row saved with "on" flipped (the same plan as the form's Save)
+  const name = sch.instance, row = { ...formBody(formOf(r)), enabled: on };
+  const what = t(on ? "schedule.whatOn" : "schedule.whatOff", { row: r.name, instance: name });
+  return schedulePlan({ what, where: r.name, target: name, path: `/api/agents/${state.agent}/${name}/schedule/save`,
+                        body: { row }, title: t("schedule.saveTitle", { what: sentence(what) }), action: t("schedule.saveAction") });
+}
+
+function resetRow(r) {
+  const name = sch.instance;
+  const what = t(r.mark === "added here" ? "schedule.whatRemove" : "schedule.whatReset", { row: r.name, instance: name });
+  return schedulePlan({ what, where: r.name, target: name, path: `/api/agents/${state.agent}/${name}/schedule/reset`,
+                        body: { name: r.name }, title: t("schedule.saveTitle", { what: sentence(what) }), action: t("schedule.saveAction") });
+}
+
+function copyRow(r) {  // from dev (the view's instance) to prod: prod's plan, prod's typed "prod"
+  const what = t("schedule.whatCopy", { row: r.name });
+  return schedulePlan({ what, where: r.name, target: "prod", path: `/api/agents/${state.agent}/dev/schedule/copy`,
+                        body: { name: r.name }, title: t("schedule.saveTitle", { what: sentence(what) }), action: t("schedule.saveAction") });
+}
+
+function saveSettings(changes) {  // the scheduler's settings: the v2.11 settings plan (preview → dialog → apply)
+  const name = sch.instance;
+  if (!Object.keys(changes).length) {
+    sch.msg = { where: "settings", text: t("schedule.nothingChanged"), error: true };
+    drawSchedule();
+    return null;
+  }
+  const what = t("schedule.whatSettings", { instance: name });
+  return settingsPlan(what, name, changes);
+}
+
+async function settingsPlan(what, name, changes) {
+  sch.busy = true;
+  sch.msg = null;
+  drawSchedule();
+  try {
+    let p;
+    try {
+      p = await api(`/api/settings/${name}/preview`, { method: "POST", body: JSON.stringify({ changes }) });
+    } catch (e) {
+      if (e.message === "401") return;
+      sch.msg = { where: "settings", text: t("actions.previewRefused", { error: e.message }), error: true };
+      return;
+    }
+    if (!p.ok) {
+      sch.msg = { where: "settings", text: (p.problems || []).join("; "), error: true };
+      setAction(t("actions.refused", { what, error: (p.problems || []).join("; ") }), true);
+      return;
+    }
+    const confirm = await askConfirm(name, t("schedule.saveTitle", { what: sentence(what) }), { always: true,
+      action: t("schedule.saveAction"), diff: changesDiff(p.changes), body: t("schedule.planBody", { instance: name }) });
+    if (confirm === null) {
+      sch.msg = { where: "settings", text: t("actions.cancelled", { what }), error: true };
+      setAction(t("actions.cancelled", { what }), true);
+      return;
+    }
+    const r = await runWrite(what, () => api(`/api/settings/${name}/apply`, { method: "POST",
+      body: JSON.stringify({ changes, hashes: p.hashes, confirm }) }));
+    sch.msg = r ? { where: "settings", text: t("actions.done", { what, restarted: restartedText(r) }) }
+      : { where: "settings", text: (state.lastAction && state.lastAction.text) || "", error: true };
+    if (r) sch.settings = {};
+    await renderSchedule().catch((e) => setAction(e.message, true));
+  } finally {
+    sch.busy = false;
+    drawSchedule();
+  }
+}
+
+// Run now: one paid call — the dialog says so on dev too (prod: the typed "prod"); her thought shown where it was asked.
+async function runRow(r) {
+  const name = sch.instance;
+  const what = t("schedule.whatRun", { row: r.name, instance: name });
+  const confirm = await askConfirm(name, t("schedule.runTitle", { row: r.name, instance: name }),
+                                   { always: true, action: t("schedule.runNow"), body: t("schedule.runBody") });
+  if (confirm === null) {
+    sch.msg = { where: r.name, text: t("actions.cancelled", { what }), error: true };
+    setAction(t("actions.cancelled", { what }), true);
+    drawSchedule();
+    return;
+  }
+  sch.busy = true;
+  sch.msg = null;
+  drawSchedule();
+  setAction(t("actions.running", { what }));
+  try {
+    const out = await api(`/api/agents/${state.agent}/${name}/schedule/${encodeURIComponent(r.name)}/run`,
+                          { method: "POST", body: JSON.stringify({ confirm }) });
+    const text = out.thought ? t("schedule.runDone", { row: r.name, mode: out.mode || "—", text: out.thought.text })
+      : t("schedule.runNoThought", { row: r.name });
+    sch.msg = { where: r.name, text, error: !out.ok };
+    setAction(text, !out.ok);
+    if (out.ok) showToast(t("actions.doneShort", { what }));
+  } catch (e) {
+    if (e.message === "401") return;
+    sch.msg = { where: r.name, text: t("actions.refused", { what, error: e.message }), error: true };
+    setAction(t("actions.refused", { what, error: e.message }), true);
+  } finally {
+    sch.busy = false;
+    drawSchedule();
+  }
 }
 
 // --- the Models view (v5.5 LUMI-364, design/v5/handoff/prototype/Models.dc.html) -------------------------------------

@@ -982,29 +982,114 @@
     "pickHint": "Pick a tool to see its calls per day, its slowest and its failed calls."
   },
   "schedule": {
-    "columns": [
-      "On",
-      "Row · directive",
-      "Trigger",
-      "Shown",
-      "Origin",
-      "Last firing"
-    ],
-    "origins": [
-      "authored",
-      "changed here",
-      "added here"
-    ],
-    "triggers": [
-      "every N h",
-      "after you go quiet",
-      "at a time"
-    ],
+    "head": {
+      "on": "On",
+      "row": "Row · directive",
+      "trigger": "Trigger",
+      "shown": "Shown",
+      "origin": "Origin",
+      "last": "Last firing",
+      "next": "Next"
+    },
+    "marks": {
+      "authored": "authored",
+      "changed": "changed here",
+      "added": "added here"
+    },
+    "shown": "shown",
+    "silent": "silent",
+    "ifSilent": "if silent",
+    "offRow": "off",
+    "neverFired": "never fired",
+    "noLine": "no line",
+    "thenMissed": "then missed {n}",
+    "thenMissedOne": "then missed 1",
+    "pending": "saved — applies at the restart",
+    "invalid": "invalid — {problem}",
+    "kinds": {
+      "every": "every",
+      "idle": "after you go quiet",
+      "at": "at a time"
+    },
+    "fields": {
+      "name": "Name",
+      "directive": "Directive",
+      "seeds": "Seeds",
+      "trigger": "Trigger",
+      "every": "Every",
+      "between": "Between",
+      "and": "and",
+      "idle": "After you go quiet for",
+      "at": "At",
+      "days": "Days",
+      "topic": "Topic · optional",
+      "shown": "Shown",
+      "on": "On"
+    },
+    "hints": {
+      "name": "its overrides and its firing line go by it",
+      "every": "a duration: 20m, 3h, 1d",
+      "between": "optional window, HH:MM",
+      "idle": "a duration: 15m, 1h",
+      "days": "none chosen: every day",
+      "placeholders": "Placeholders: {list}",
+      "seeds": "a seeds menu — edit it in Advanced · YAML"
+    },
+    "days": {
+      "mon": "Mon",
+      "tue": "Tue",
+      "wed": "Wed",
+      "thu": "Thu",
+      "fri": "Fri",
+      "sat": "Sat",
+      "sun": "Sun"
+    },
+    "when": {
+      "today": "today {time}",
+      "tomorrow": "tomorrow {time}",
+      "yesterday": "yesterday {time}"
+    },
+    "and": "and",
     "next5": "Next five firings · live",
-    "advanced": "Advanced · YAML",
-    "scheduler": "The scheduler",
+    "previewing": "computing…",
+    "noNext": "nothing in the next eight days",
     "resetAuthored": "Reset to authored",
-    "addRow": "Add a row"
+    "removeAdded": "Remove (added here)",
+    "copyProd": "Copy to prod",
+    "runNow": "Run now · one paid call",
+    "advanced": "Advanced · YAML",
+    "save": "Save row",
+    "addRow": "Add a row",
+    "cronHere": "A cron row is edited in Advanced · YAML.",
+    "scheduler": "The scheduler",
+    "settings": {
+      "quietHours": "Quiet hours",
+      "dayCap": "Thoughts per day",
+      "spokenRatio": "Spoken ratio"
+    },
+    "saveSettings": "Save settings",
+    "nothingChanged": "nothing changed — edit a value first",
+    "firedToday": "fired today: {n} of {cap}",
+    "missedWarn": "{name} didn't fire at {times}",
+    "nextUp": "Next up",
+    "nothingUp": "nothing due",
+    "unreachable": "{instance}'s server didn't answer ({error}) — the rows as its settings say; the last firings from schedule.state",
+    "off": "The scheduler is off on {instance} — no row fires until it's on.",
+    "whatSave": "save {row} on {instance}",
+    "whatOn": "turn on {row} on {instance}",
+    "whatOff": "turn off {row} on {instance}",
+    "whatReset": "reset {row} to the authored row on {instance}",
+    "whatRemove": "remove {row} (added here) on {instance}",
+    "whatCopy": "copy {row} from dev to prod",
+    "whatSettings": "the scheduler's settings on {instance}",
+    "whatRun": "run {row} once on {instance}",
+    "saveTitle": "{what}?",
+    "saveAction": "Save and restart",
+    "planBody": "Written to {instance}'s settings.yaml as a plan (the history keeps the previous file); its services restart.",
+    "runTitle": "Run {row} now on {instance}?",
+    "runBody": "One paid call: she thinks the row's directive once, now. Not a scheduled firing — schedule.state is not stamped.",
+    "runDone": "{row} ran — {mode}: {text}",
+    "runNoThought": "{row} ran — no thought came"
   },
   "models": {
     "profiles": "Profiles",

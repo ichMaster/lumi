@@ -97,10 +97,10 @@ def test_v2_11_a_secret_is_typed_into_a_password_field_and_never_shown():
 
 def test_v2_11_the_configure_views_exist_and_keep_their_outcome_on_the_page():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
-    for section in ("settings", "secrets", "sections", "history", "promote", "audit"):
+    for section in ("settings", "secrets", "schedule", "history", "promote", "audit"):
         assert f'<section id="{section}"' in html
     js = _js()
-    for view, section in (("settings", "settings"), ("secrets", "secrets"), ("schedule", "sections"),
+    for view, section in (("settings", "settings"), ("secrets", "secrets"), ("schedule", "schedule"),
                           ("confighistory", "history"), ("promote", "promote"), ("audit", "audit")):  # in the rail
         assert f'id: "{view}"' in js and f'section: "{section}"' in js
     assert "setAction(" in _fn(js, "runWrite") and "actionLine()" in _fn(js, "settingsBar")
@@ -2270,7 +2270,7 @@ def test_v5_5_models_is_in_the_rail_after_the_schedule_and_its_strings_and_roles
     from admin.models import MODEL_ROLES
 
     js, strings = _js(), _strings()
-    assert ('{ id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "sections" },\n'
+    assert ('{ id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "schedule" },\n'
             '      { id: "models", label: "nav.views.models", icon: "cpu", section: "models" }] }],') in js
     assert "models: renderModels" in js[js.index("const VIEWS = "):]
     assert '<section id="models" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
@@ -2279,8 +2279,423 @@ def test_v5_5_models_is_in_the_rail_after_the_schedule_and_its_strings_and_roles
     assert not [r for r in MODEL_ROLES if not _has(strings, f"models.roles.{r}")]
     for key in ("models.nowDone", "models.nowFailed", "nav.views.models", "nav.views.schedule"):
         assert _has(strings, key), key
-    # the schedule's view keeps only its own section; the models' YAML is the Models view's Advanced · YAML
-    assert 'sectionCard(state.instance, "schedule")' in _fn(js, "renderSections")
+    # each view keeps its own section's YAML as its Advanced · YAML (v5.5 LUMI-365: the Schedule view's)
+    assert 'sectionCard(name, "schedule")' in _fn(js, "renderSchedule")
     assert 'sectionCard(name, "models")' in _fn(js, "renderModels")
     section = _models_section()
     assert "innerHTML" not in section and "state.token" not in section and "Authorization" not in section
+
+
+# --- v5.5 LUMI-365: the Schedule view --------------------------------------------------------------------------------
+
+
+def _schedule_answers(tmp_path):
+    """The real answers of the schedule world (admin/schedule.py over tests/_admin_world.py): dev with catchup changed
+    here (every 2 h between 08:30 and 23:30) and night-note added here, catchup's last firing at 08:30 with its line in
+    lumi.log and three due times missed since; prod, whose scheduler is off; the live previews of a valid, an "at" and
+    an invalid form; a reset's and a copy's plan; a save's plan and write; a run; the settings' plan and apply."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, all_secret_values, build_world
+
+    app, _cfg, _runner, servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+
+    def get(path):
+        r = client.get(path, headers=AUTH)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def post(path, body):
+        r = client.post(path, headers=AUTH, json=body)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    base = "/api/agents/lili/dev/schedule"
+    authored = next(r for r in get(base)["rows"] if r["name"] == "catchup")
+    form = {"name": "catchup", "directive": "catchup", "topic": authored["topic"], "show": authored["show"],
+            "enabled": True, "kind": "every", "every": "2h", "between": ["08:30", "23:30"]}
+    post(f"{base}/save", {"row": form})
+    post(f"{base}/save", {"row": {"name": "night-note", "directive": "think", "topic": "", "show": False,
+                                  "enabled": True, "kind": "at", "at": "23:10", "days": ["fri"]}})
+    servers.schedules["dev"] = {"now": "2026-11-10T15:00", "quiet_hours": [1, 8], "day_cap": 24, "fired_today": 3,
+                                "entries": [{"name": "catchup", "last_fired": "2026-11-10T08:30",
+                                             "next_due": "2026-11-10T16:30"}]}
+    with open(tmp_path / "dev" / "data" / "lumi.log", "a", encoding="utf-8") as f:
+        f.write("2026-11-10 08:30:20,000 INFO lumi.schedule: fired catchup → shown\n")
+    out = {"dev": get(base), "prod": get("/api/agents/lili/prod/schedule")}
+    out["preview_ok"] = post(f"{base}/preview", {"row": form})
+    out["preview_at"] = post(f"{base}/preview", {"row": {k: v for k, v in form.items() if k not in ("every", "between")}
+                                                 | {"kind": "at", "at": "07:10", "days": ["mon", "fri"]}})
+    out["preview_bad"] = post(f"{base}/preview", {"row": form | {"every": "10x"}})
+    out["reset_preview"] = post(f"{base}/reset", {"name": "catchup", "preview": True})
+    out["copy_preview"] = post(f"{base}/copy", {"name": "catchup", "preview": True})
+    out["save_preview"] = post(f"{base}/save", {"row": form | {"every": "4h"}, "preview": True})
+    out["save"] = post(f"{base}/save", {"row": form | {"every": "4h"}, "hashes": out["save_preview"]["hashes"]})
+    out["run"] = post(f"{base}/catchup/run", {})
+    out["settings_preview"] = post("/api/settings/dev/preview", {"changes": {"scheduler.day_cap": "12"}})
+    out["settings_apply"] = post("/api/settings/dev/apply", {"changes": {"scheduler.day_cap": "12"},
+                                                             "hashes": out["settings_preview"]["hashes"]})
+    for key in ("preview_ok", "preview_at", "reset_preview", "copy_preview", "save_preview", "settings_preview"):
+        assert out[key]["ok"], (key, out[key]["problems"])
+    assert not out["preview_bad"]["ok"] and out["run"]["ok"] and out["run"]["thought"]
+    text = json.dumps(out)
+    assert not any(v in text for v in all_secret_values())  # the page is given no key and no token
+    return out
+
+
+def _schedule_section() -> str:
+    js = _js()
+    return js[js.index("// --- the Schedule view"):js.index("// --- the Models view")]
+
+
+def _schedule_script(answers, body):
+    """The Schedule view in node over the real answers: api answers by path (the instance's view; a live preview by
+    PREVIEW; a plan's preview or write by its route and ``preview``; RUN_ERROR refuses a run) and records every call
+    with its body; the dialog is recorded and resolves CONFIRM (``"prod"`` typed, ``undefined`` on dev, ``null``
+    cancelled); the Advanced · YAML card is the v2.11 section editor's, stubbed."""
+    import json
+
+    js = _js()
+    shared = (js[js.index("const asText = "):js.index("\n", js.index("const asText = ")) + 1]
+              + js[js.index("const restartedText = "):js.index("function plural(")])
+    run_write = js[js.index("async function runWrite("):js.index("\n}\n", js.index("async function runWrite(")) + 3]
+    return (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+            + f"\nconst STRINGS = {json.dumps(_strings())};\n"
+            + "const state = { view: 'schedule', instance: 'dev', agent: 'lili', token: 'TOKEN-XYZ-123',"
+              " lastAction: null };\n"
+            + "const SECTION = new N('section');\n"
+            + "const $ = (sel) => sel === '#schedule' ? SECTION\n"
+              "  : sel === '#act-result' ? (SECTION.all().find((n) => n.attrs.id === 'act-result') || null) : null;\n"
+            + "const calls = [], dialogs = [], toasts = [];\n"
+            + "let CONFIRM, PREVIEW = 'preview_ok', RUN_ERROR = null;\n"
+            + "const showToast = (m, tone) => toasts.push([m, tone || 'ok']);\n"
+            + "const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, title: o.title,"
+              " body: typeof o.body === 'string' ? o.body : o.body.textContent.replace(/\\s+/g, ' ').trim(),"
+              " action: o.action, diff: o.diff }); return CONFIRM; };\n"
+            + "const sectionCard = async (name, s) => { calls.push({ path: `section ${name}/${s}`, method: 'GET' });"
+              " return el('div', { class: 'card yaml' }, `the ${s} editor of ${name}`); };\n"
+            + f"const A = {json.dumps(answers)};\n"
+            + """
+const api = async (path, opts = {}) => {
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  calls.push({ path, method: opts.method || "GET", body });
+  if (/\\/schedule$/.test(path)) return A[path.includes("/prod/") ? "prod" : "dev"];
+  if (path.endsWith("/schedule/preview")) return A[PREVIEW];
+  for (const r of ["save", "reset", "copy"]) if (path.endsWith(`/schedule/${r}`)) return body.preview ? A[`${r}_preview`] : A.save;
+  if (path.endsWith("/run")) { if (RUN_ERROR) throw new Error(RUN_ERROR); return A.run; }
+  if (/^\\/api\\/settings\\/\\w+\\/preview$/.test(path)) return A.settings_preview;
+  if (/^\\/api\\/settings\\/\\w+\\/apply$/.test(path)) return A.settings_apply;
+  throw new Error(`unexpected ${path}`);
+};
+""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "toggleSwitch", "plural", "diffBlock")
+            + shared + run_write + _schedule_section()
+            + """
+const all = () => SECTION.all();
+const byClass = (nodes, c) => nodes.filter((n) => (n.className || "").split(" ").includes(c));
+const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
+const texts = (nodes, c) => byClass(nodes, c).map(words);
+const button = (nodes, text) => nodes.find((n) => n.tag === "button" && words(n).includes(text));
+const row = (name) => byClass(all(), "sc-row").find((r) => r.attrs["data-name"] === name);
+const input = (placeholder) => all().find((n) => n.tag === "input" && n.attrs.placeholder === placeholder);
+const type = (placeholder, value) => input(placeholder).on.input({ target: { value } });
+const pause = () => new Promise((r) => setTimeout(r, SCHED_PREVIEW_MS + 50));
+const posts = (re) => calls.filter((c) => c.method === "POST" && (!re || re.test(c.path))).map((c) => [c.path, c.body]);
+const leaks = () => all().some((n) => (n.text || "").includes("TOKEN-XYZ") || "innerHTML" in n.attrs
+  || Object.values(n.attrs).some((v) => v.includes("TOKEN-XYZ")));
+""" + body)
+
+
+def test_v5_5_the_schedule_view_draws_the_rows_their_origin_last_firings_and_the_scheduler_side(tmp_path):
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  await renderSchedule();
+  const pick = (r) => { const w = byClass(r.all(), "sc-words")[0];
+    return { name: r.attrs["data-name"], what: texts(r.all(), "what")[0], words: words(w.children[0]),
+             pending: byClass(w.all(), "sc-badge").length, shown: texts(r.all(), "sc-shown")[0],
+             mark: byClass(r.all(), "sc-mark").map((m) => [m.className, words(m)])[0], last: texts(r.all(), "sc-last")[0],
+             next: texts(r.all(), "sc-next")[0], on: r.all().find((n) => n.attrs.role === "switch").attrs["aria-checked"],
+             problems: texts(r.all(), "sc-problem") }; };
+  const side = byClass(all(), "sc-card")[0];
+  console.log(JSON.stringify({ rows: byClass(all(), "sc-row").map(pick), head: texts(all(), "sc-head")[0],
+    warn: texts(all(), "sc-warn"), up: byClass(all(), "sc-up")[0].children.map(words),
+    switch: side.all().find((n) => n.attrs.role === "switch").attrs["aria-checked"],
+    settings: byClass(all(), "sc-settings")[0].all().filter((n) => n.tag === "input").map((n) => [n.attrs["aria-label"], n.attrs.value]),
+    fired: side.children.filter((n) => n.tag === "p" && n.className === "dim").map(words),
+    adv: all().filter((n) => n.tag === "details").map((n) => [n.className, words(n), "open" in n.attrs]),
+    add: !!button(all(), "Add a row"), notes: texts(all(), "sc-note"), forms: byClass(all(), "sc-form").length,
+    gets: calls.map((c) => c.path), leaks: leaks() }));
+})();
+"""))
+    rows = {r["name"]: r for r in got["rows"]}
+    assert list(rows) == [r["name"] for r in answers["dev"]["rows"]] and list(rows)[-1] == "night-note"
+    assert rows["catchup"] == {
+        "name": "catchup", "what": "catchup · " + answers["dev"]["rows"][2]["topic"],
+        "words": "every 2 h between 08:30 and 23:30", "pending": 1, "shown": "shown",
+        "mark": ["sc-mark changed", "changed here"],
+        "last": "today 08:30 shown then missed 3",  # its lumi.log line, and the three due times since
+        "next": "today 16:30", "on": "true", "problems": []}
+    assert rows["night-note"]["mark"] == ["sc-mark added", "added here"]
+    assert rows["night-note"]["words"] == "at 23:10 on Fri" and rows["night-note"]["shown"] == "silent"
+    assert rows["night-note"]["last"] == "never fired" and rows["night-note"]["next"] == "Fri 23:10"
+    assert rows["muse-silent"]["what"] == "seeds core/think_seeds.md"  # a seeds row names its seeds file
+    assert rows["muse-silent"]["next"] == "today 15:15 · if silent"
+    assert rows["morning-brief"]["words"] == "at 08:00 on Mon, Tue, Wed, Thu, Fri"
+    assert rows["morning-brief"]["next"] == "tomorrow 08:00"
+    assert {r["mark"][1] for n, r in rows.items() if n not in ("catchup", "night-note")} == {"authored"}
+    assert got["head"] == "On Row · directive Trigger Shown Origin Last firing Next"
+    assert got["warn"] == ["catchup didn't fire at today 10:30, today 12:30 and today 14:30"]
+    assert got["up"][:3] == ["today 15:15 muse-silent 15 min after you go quiet",
+                             "today 15:55 muse-aloud 55 min after you go quiet",
+                             "today 16:30 catchup every 2 h between 08:30 and 23:30"]
+    assert got["switch"] == "true" and got["fired"] == ["fired today: 3 of 24"]
+    assert [k for k, _ in got["settings"]] == ["thoughts.quiet_hours", "scheduler.day_cap", "thoughts.spoken_ratio"]
+    assert dict(got["settings"])["scheduler.day_cap"] == "24" and dict(got["settings"])["thoughts.quiet_hours"] == ""
+    assert got["adv"] == [["sc-adv legacy", "Advanced · YAML the schedule editor of dev", False]]
+    assert got["add"] and got["notes"] == [] and got["forms"] == 0 and got["leaks"] is False
+    assert got["gets"] == ["/api/agents/lili/dev/schedule", "section dev/schedule"]
+
+
+def test_v5_5_the_schedule_view_on_prod_says_its_scheduler_is_off_and_never_offers_a_copy(tmp_path):
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  state.instance = "prod";
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  console.log(JSON.stringify({ notes: texts(all(), "sc-note"), fired: byClass(all(), "sc-card")[0].children
+      .filter((n) => n.tag === "p" && n.className === "dim").map(words),
+    copy: !!button(all(), "Copy to prod"), run: button(all(), "Run now").className,
+    save: button(all(), "Save row").className, settings: button(all(), "Save settings").className,
+    words: texts(all(), "sc-words-live"), posts: posts() }));
+})();
+"""))
+    assert got["notes"] == ["The scheduler is off on prod — no row fires until it's on."]
+    assert got["fired"] == []  # nothing fires there, so no count
+    assert got["copy"] is False  # a copy goes from dev to prod only
+    assert all("btn-confirm-prod" in got[k] for k in ("run", "save", "settings"))
+    assert got["words"] == ["every 2 h between 08:30 and 23:30"]  # the preview answer the stub gives
+    assert [p for p, _ in got["posts"]] == ["/api/agents/lili/prod/schedule/preview"]
+
+
+def test_v5_5_a_row_form_previews_live_as_its_fields_change_and_shows_why_a_row_is_invalid(tmp_path):
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  const form = byClass(all(), "sc-form")[0].all();
+  const opened = { selected: form.filter((n) => n.tag === "option" && "selected" in n.attrs).map(words),
+    values: form.filter((n) => n.tag === "input" && n.attrs.type === "text").map((n) => n.attrs.value),
+    kinds: byClass(form, "seg-opt").map((n) => [words(n), n.attrs["aria-checked"]]),
+    checks: form.filter((n) => n.attrs.type === "checkbox").map((n) => n.checked),
+    buttons: byClass(byClass(all(), "sc-form-acts")[0].all(), "btn").map(words),
+    live: texts(all(), "sc-words-live"), next: byClass(all(), "sc-next5")[0].children.map(words),
+    body: posts()[0][1] };
+  PREVIEW = "preview_at";
+  button(all(), "at a time").on.click();
+  type("07:10", "07:10");
+  button(all(), "Mon").on.click();
+  button(all(), "Fri").on.click();
+  await pause();
+  const at = { body: posts().slice(1).map(([, b]) => b), live: texts(all(), "sc-words-live"),
+    next: byClass(all(), "sc-next5")[0].children.map(words),
+    days: byClass(all(), "sc-day").filter((n) => n.className.includes("on")).map(words) };
+  PREVIEW = "preview_bad";
+  button(all(), "every").on.click();
+  type("3h", "10x");
+  await pause();
+  const bad = { body: posts().slice(1 + at.body.length).map(([, b]) => b),
+    problems: byClass(all(), "sc-problems")[0].children.map(words), live: texts(all(), "sc-words-live") };
+  button(byClass(all(), "sc-form-acts")[0].all(), "Advanced · YAML").on.click();
+  const adv = all().filter((n) => n.tag === "details").map((n) => ["open" in n.attrs, words(n)]);
+  console.log(JSON.stringify({ opened, at, bad, adv, forms: byClass(all(), "sc-form").length }));
+})();
+"""))
+    topic = answers["dev"]["rows"][2]["topic"]
+    o = got["opened"]
+    assert o["selected"] == ["%catchup"] and o["values"] == ["2h", "08:30", "23:30", topic]
+    assert o["kinds"] == [["every", "true"], ["after you go quiet", "false"], ["at a time", "false"]]
+    assert o["checks"] == [True, True]
+    assert o["buttons"] == ["Reset to authored", "Copy to prod", "Run now · one paid call", "Advanced · YAML",
+                            "Save row"]
+    assert o["live"] == ["every 2 h between 08:30 and 23:30"]
+    assert o["next"] == ["today 15:00", "today 17:00", "today 19:00", "today 21:00", "today 23:00"]
+    assert o["body"] == {"row": {"name": "catchup", "topic": topic, "show": True, "enabled": True, "kind": "every",
+                                 "directive": "catchup", "every": "2h", "between": ["08:30", "23:30"]}}
+    # four changes while typing → one preview, of the form as it ended (only the chosen kind's fields)
+    assert got["at"]["body"] == [{"row": {"name": "catchup", "topic": topic, "show": True, "enabled": True,
+                                          "kind": "at", "directive": "catchup", "at": "07:10",
+                                          "days": ["mon", "fri"]}}]
+    assert got["at"]["live"] == ["at 07:10 on Mon, Fri"] and got["at"]["days"] == ["Mon", "Fri"]
+    assert got["at"]["next"] == ["Fri 07:10", "Mon 07:10", "11-20 07:10", "11-23 07:10", "11-27 07:10"]
+    assert got["bad"]["body"] == [{"row": o["body"]["row"] | {"every": "10x"}}]
+    assert got["bad"]["problems"] == ["every: `10x` — a duration above zero, like 10m, 2h or 600s"]
+    assert got["bad"]["live"] == [] and got["forms"] == 1
+    assert got["adv"] == [[True, "Advanced · YAML the schedule editor of dev"]]  # the v2.11 section editor, opened
+
+
+def test_v5_5_a_schedule_save_is_a_plan_with_its_diff_the_typed_prod_and_a_cancel_that_sends_nothing(tmp_path):
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  const out = {};
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  type("3h", "4h");
+  await pause();
+  calls.length = 0;
+  await button(all(), "Save row").on.click();
+  out.dev = { posts: posts(), dialogs: dialogs.splice(0), action: state.lastAction && state.lastAction.text,
+              forms: byClass(all(), "sc-form").length, toasts: toasts.splice(0) };
+  CONFIRM = null;
+  await openRow(schedRow("catchup"));
+  calls.length = 0;
+  await button(all(), "Save row").on.click();
+  out.cancel = { posts: posts(), msg: texts(all(), "sc-msg"), forms: byClass(all(), "sc-form").length };
+  CONFIRM = "prod"; state.instance = "prod"; dialogs.length = 0;
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  calls.length = 0;
+  await button(all(), "Save row").on.click();
+  out.prod = { posts: posts(), dialog: dialogs[0] };
+  console.log(JSON.stringify(out));
+})();
+"""))
+    row = got["dev"]["posts"][0][1]["row"]
+    assert row["every"] == "4h"
+    assert got["dev"]["posts"] == [["/api/agents/lili/dev/schedule/save", {"row": row, "preview": True}],
+                                   ["/api/agents/lili/dev/schedule/save",
+                                    {"row": row, "hashes": answers["save_preview"]["hashes"]}]]  # no confirm on dev
+    (d,) = got["dev"]["dialogs"]
+    assert d["instance"] == "dev" and d["title"] == "Save catchup on dev?" and d["action"] == "Save and restart"
+    assert d["body"].startswith("Written to dev's settings.yaml as a plan")
+    assert "- name: catchup - every: 2h + every: 4h" in d["body"]  # the plan's diff (spaces folded)
+    assert got["dev"]["action"] == ("save catchup on dev: done — server restarted · telegram-inbound restarted · "
+                                    "telegram-outbound restarted")
+    assert got["dev"]["forms"] == 0 and got["dev"]["toasts"] == [["save catchup on dev: done", "ok"]]
+    assert got["cancel"]["posts"] == [["/api/agents/lili/dev/schedule/save",
+                                       {"row": got["cancel"]["posts"][0][1]["row"], "preview": True}]]
+    assert got["cancel"]["msg"] == ["save catchup on dev: cancelled — nothing sent"] and got["cancel"]["forms"] == 1
+    (_p, preview), (path, write) = got["prod"]["posts"]
+    assert path == "/api/agents/lili/prod/schedule/save" and preview["preview"] is True
+    assert write["confirm"] == "prod" and write["hashes"] == answers["save_preview"]["hashes"]
+    assert got["prod"]["dialog"]["instance"] == "prod" and got["prod"]["dialog"]["title"] == "Save catchup on prod?"
+
+
+def test_v5_5_reset_copy_the_switch_run_now_and_the_scheduler_settings_send_their_requests(tmp_path):
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  const out = {};
+  const step = async (name, act) => { calls.length = 0; dialogs.length = 0; await act();
+    out[name] = { posts: posts(), dialogs: dialogs.map((d) => [d.instance, d.title, d.action]) }; };
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  await step("reset", () => button(all(), "Reset to authored").on.click());
+  await openRow(schedRow("night-note"));
+  out.removeLabel = !!button(all(), "Remove (added here)");
+  CONFIRM = "prod";
+  await openRow(schedRow("catchup"));
+  await step("copy", () => button(all(), "Copy to prod").on.click());
+  CONFIRM = undefined;
+  await step("toggle", () => row("night-note").all().find((n) => n.attrs.role === "switch").on.click());
+  await openRow(schedRow("catchup"));
+  await step("run", () => button(all(), "Run now").on.click());
+  out.run.msg = texts(all(), "sc-msg"); out.run.dialog = dialogs[0].body; out.run.toasts = toasts.slice(-1);
+  RUN_ERROR = "dev is busy — a turn is running";
+  await step("runRefused", () => button(all(), "Run now").on.click());
+  out.runRefused.msg = texts(all(), "sc-msg");
+  await step("nothing", () => button(all(), "Save settings").on.click());
+  out.nothing.msg = texts(all(), "sc-msg");
+  all().find((n) => n.attrs["aria-label"] === "scheduler.day_cap").on.input({ target: { value: "12" } });
+  await step("settings", () => button(all(), "Save settings").on.click());
+  out.settings.diff = dialogs[0].diff; out.settings.msg = texts(all(), "sc-msg");
+  const side = byClass(all(), "sc-card")[0];
+  await step("off", () => side.all().find((n) => n.attrs.role === "switch").on.click());
+  console.log(JSON.stringify(out));
+})();
+"""))
+    base = "/api/agents/lili/dev/schedule"
+    assert got["reset"]["posts"] == [[f"{base}/reset", {"name": "catchup", "preview": True}],
+                                     [f"{base}/reset", {"name": "catchup",
+                                                        "hashes": answers["reset_preview"]["hashes"]}]]
+    assert got["reset"]["dialogs"] == [["dev", "Reset catchup to the authored row on dev?", "Save and restart"]]
+    assert got["removeLabel"] is True
+    assert got["copy"]["posts"] == [[f"{base}/copy", {"name": "catchup", "preview": True}],
+                                    [f"{base}/copy", {"name": "catchup", "hashes": answers["copy_preview"]["hashes"],
+                                                      "confirm": "prod"}]]
+    assert got["copy"]["dialogs"] == [["prod", "Copy catchup from dev to prod?", "Save and restart"]]
+    (_p, preview), (_w, write) = got["toggle"]["posts"]
+    assert preview["row"] == {"name": "night-note", "topic": "", "show": False, "enabled": False, "kind": "at",
+                              "directive": "think", "at": "23:10", "days": ["fri"]}
+    assert write["row"] == preview["row"] and got["toggle"]["dialogs"][0][1] == "Turn off night-note on dev?"
+    assert got["run"]["posts"] == [[f"{base}/catchup/run", {}]]  # one call, no confirm on dev
+    assert got["run"]["dialogs"] == [["dev", "Run catchup now on dev?", "Run now · one paid call"]]
+    assert got["run"]["dialog"].startswith("One paid call:")
+    assert got["run"]["msg"] == ["catchup ran — open: Тиха думка про новини."]
+    assert got["run"]["toasts"] == [["run catchup once on dev: done", "ok"]]
+    assert got["runRefused"]["msg"] == ["run catchup once on dev refused: dev is busy — a turn is running"]
+    assert got["nothing"]["posts"] == [] and got["nothing"]["msg"] == ["nothing changed — edit a value first"]
+    assert got["settings"]["posts"] == [
+        ["/api/settings/dev/preview", {"changes": {"scheduler.day_cap": "12"}}],
+        ["/api/settings/dev/apply", {"changes": {"scheduler.day_cap": "12"},
+                                     "hashes": answers["settings_preview"]["hashes"]}]]
+    assert got["settings"]["dialogs"] == [["dev", "The scheduler's settings on dev?", "Save and restart"]]
+    assert [c["k"] for c in got["settings"]["diff"]] == ["scheduler.day_cap"]
+    assert got["settings"]["msg"][0].startswith("the scheduler's settings on dev: done — server restarted")
+    assert got["off"]["posts"][0] == ["/api/settings/dev/preview", {"changes": {"scheduler.enabled": "false"}}]
+
+
+def test_v5_5_the_schedule_view_says_a_minute_as_a_day_and_a_time_and_lists_the_missed_ones():
+    got = _node_eval(_schedule_script({}, """
+const now = "2026-11-10T15:00";
+console.log(JSON.stringify({
+  when: ["2026-11-10T08:30", "2026-11-11T07:10", "2026-11-09T23:30", "2026-11-13T23:10", "2026-11-16T08:00",
+         "2026-11-17T08:00", "2026-12-31T00:30"].map((m) => minuteText(m, now)),
+  odd: [minuteText(null, now), minuteText("soon", now), minuteText("2026-11-10T08:30", null)],
+  missed: [missedWords("catchup", ["2026-11-10T10:30"], now),
+           missedWords("brief", ["2026-11-09T08:00", "2026-11-10T08:00"], now)],
+  plural: [plural("schedule.thenMissed", 1, { n: 1 }), plural("schedule.thenMissed", 4, { n: 4 })],
+  idle: formBody({ name: " muse ", directive: "think", seeds: null, topic: "", show: false, enabled: true, kind: "idle",
+                   every: "2h", between: ["08:30", ""], idle: "15m", at: "07:10", days: ["mon"] }),
+  seeds: formBody({ name: "muse-silent", directive: null, seeds: "core/think_seeds.md", topic: "", show: false,
+                    enabled: true, kind: "every", every: "1h", between: ["", " "], idle: "", at: "", days: [] }),
+}));
+"""))
+    assert got["when"] == ["today 08:30", "tomorrow 07:10", "yesterday 23:30", "Fri 23:10", "Mon 08:00",
+                           "11-17 08:00", "12-31 00:30"]
+    assert got["odd"] == ["—", "soon", "11-10 08:30"]
+    assert got["missed"] == ["catchup didn't fire at today 10:30",
+                             "brief didn't fire at yesterday 08:00 and today 08:00"]
+    assert got["plural"] == ["then missed 1", "then missed 4"]
+    assert got["idle"] == {"name": "muse", "topic": "", "show": False, "enabled": True, "kind": "idle",
+                           "directive": "think", "idle": "15m"}  # only the chosen kind's fields go
+    assert got["seeds"] == {"name": "muse-silent", "topic": "", "show": False, "enabled": True, "kind": "every",
+                            "seeds": "core/think_seeds.md", "every": "1h"}  # a blank window is left out
+
+
+def test_v5_5_the_schedule_view_is_in_the_rail_and_every_schedule_string_it_uses_exists():
+    import re
+
+    js, strings = _js(), _strings()
+    section = _schedule_section()
+    assert "schedule: renderSchedule" in js[js.index("const VIEWS = "):]
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert '<section id="schedule" class="view" hidden></section>' in html and 'id="sections"' not in html
+    assert "renderSections" not in js
+    keys = set(re.findall(r'"(schedule\.[\w.]+)"', section))
+    for prefix, names in (("marks", ("authored", "changed", "added")), ("kinds", ("every", "idle", "at")),
+                          ("days", ("mon", "tue", "wed", "thu", "fri", "sat", "sun")),
+                          ("head", ("on", "row", "trigger", "shown", "origin", "last", "next")),
+                          ("settings", ("quietHours", "dayCap", "spokenRatio"))):
+        keys |= {f"schedule.{prefix}.{n}" for n in names}  # the template-literal keys
+    keys |= {"schedule.thenMissedOne"}  # plural()'s twin
+    missing = sorted(k for k in keys if not _has(strings, k))
+    assert not missing, missing
+    assert len(keys) > 60
+    assert "innerHTML" not in section and "state.token" not in section and "Authorization" not in section
+    assert "one paid call" in strings["schedule"]["runNow"]  # the button says what it costs
