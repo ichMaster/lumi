@@ -56,6 +56,8 @@ ACTIONS_LOG = "actions.jsonl"
 READ_MAX = 1_000_000          # the most new bytes of one file one run reads (the rest waits for the next run)
 PANEL_SPAN = timedelta(seconds=60)    # a panel entry this close to a container event explains it
 DEPLOY_TAIL = timedelta(minutes=2)    # a deploy's window lasts this long after its outcome line
+OPEN_MAX = timedelta(minutes=45)      # a deploy without its outcome line explains this long after its start at most
+                                      # (the agent's unit allows a run 30 minutes; code review #3)
 GAP_S = 60.0                  # a container's events less than this apart are one change
 WINDOWS_KEEP = 20             # the newest deploy / rollback windows kept per instance
 CMD_MAX = 200                 # a failed command, as an entry's result shows it
@@ -510,9 +512,10 @@ class Watchers:
 
     # --- docker: the containers' events ----------------------------------------------------------------------------
 
-    def _explained(self, instance: str, service: str, when: datetime, panel: list[dict], now: datetime) -> bool:
+    def _explained(self, instance: str, service: str, when: datetime, panel: list[dict]) -> bool:
         """A panel action on that service (or a write that restarts it) within ±60 s, or a deploy / rollback window
-        of that instance (+ 2 minutes; an open one lasts until now)."""
+        of that instance (+ 2 minutes; one without its outcome line lasts 45 minutes from its start, never longer —
+        an interrupted rollback or a killed agent hides nothing after that)."""
         for entry in panel:
             at = _when(entry.get("ts"))
             if at is None or entry.get("instance") != instance or abs(at - when) > PANEL_SPAN:
@@ -521,8 +524,11 @@ class Watchers:
                 return True
         windows = ((self.state().get("agent") or {}).get("windows") or {}).get(instance) or []
         for start, end in windows:
-            lo, hi = _when(start), _when(end) if end else now
-            if lo is not None and hi is not None and lo <= when <= hi + DEPLOY_TAIL:
+            lo = _when(start)
+            if lo is None:
+                continue
+            hi = _when(end) + DEPLOY_TAIL if end and _when(end) else lo + OPEN_MAX
+            if lo <= when <= hi:
                 return True
         return False
 
@@ -556,7 +562,7 @@ class Watchers:
             instance, service = projects[group[0]["project"]], group[0]["service"]
             for change in changes_of(group):
                 when = datetime.fromtimestamp(change["time"], now.tzinfo)
-                if not self._explained(instance, service, when, panel, now):
+                if not self._explained(instance, service, when, panel):
                     self._record(change["action"], instance, service, source="docker", ts=_iso(when),
                                  changes=change["changes"])
             done.update(_event_key(e) for e in group)

@@ -401,3 +401,21 @@ def test_v5_4_outside_marks_name_each_key_changed_outside_since_the_panel_last_w
     assert marks == {"b": "2026-11-19T22:14:00+02:00", "TOKEN": "2026-11-19T22:14:00+02:00",
                      "c": "2026-11-19T22:10:00+02:00"}
     assert wt.outside_marks([]) == {}
+
+
+def test_v5_4_review_3_a_rollback_without_its_outcome_hides_container_changes_45_minutes_at_most(tmp_path):
+    watchers, cfg, runner, audit, clock = world(tmp_path)
+    watchers.run()  # seeds at NOW
+    append(cfg.agent_lock.parent / "deploy.log",
+           f"{at(60)} prod: rolling back v5.4.0 (containers) → v5.3.1 (containers) (by hand)")  # interrupted: no outcome
+    runner.docker_events = [ev(600, "die", "prod", "server", 0), ev(601, "stop", "prod", "server"),  # the rollback's
+                            ev(3660, "die", "prod", "server", 0), ev(3661, "stop", "prod", "server")]  # an hour on
+    clock.when = NOW + timedelta(seconds=3800)
+    watchers.run()
+    assert [(r["action"], r["instance"], r["target"], r["ts"]) for r in rows(audit, source="docker")] == [
+        ("stop", "prod", "server", (NOW + timedelta(seconds=3661)).isoformat())]
+    append(cfg.agent_lock.parent / "deploy.log", f"{at(3900)} prod: deploying v5.4.1 as v5.4.1 (was v5.3.1, containers)")
+    clock.when = NOW + timedelta(seconds=3960)
+    watchers.run()
+    assert [(r["action"], r["target"], r["result"]) for r in rows(audit, source="agent")] == [
+        ("rollback", "v5.3.1", "failed: no outcome in the deploy log")]  # the next one still closes it
