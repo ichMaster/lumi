@@ -131,6 +131,40 @@ def test_agent_a_failed_smoke_a_rollback_and_a_failed_pull(tmp_path):
     ]
 
 
+def test_v5_4_review_2_a_write_that_fails_half_way_writes_each_entry_once_and_no_false_failure(tmp_path, monkeypatch):
+    watchers, cfg, _runner, audit, _clock = world(tmp_path)
+    log = cfg.agent_lock.parent / "deploy.log"
+    actions = cfg.instances[0].data / "actions.jsonl"
+    watchers.run()
+    real, failed = audit.record, []
+
+    def full_disk_once(action, *args, **kwargs):
+        if action in ("confirm", "rename") and action not in failed:
+            failed.append(action)
+            raise OSError(28, "No space left on device")
+        return real(action, *args, **kwargs)
+
+    monkeypatch.setattr(audit, "record", full_disk_once)
+    append(log, f"{at(-600)} dev: deploying 0123456789abcdef as sha-0123456 (was fedcba9876543210, containers)",
+           f"{at(-480)} dev: 0123456789abcdef is live — the smoke is green",
+           f"{at(-419)} prod: deploying v5.4.0 as v5.4.0 (was v5.3.1, containers)",
+           f"{at(-418)} prod: the owner confirmed v5.4.0")
+    append(actions, json.dumps({"ts": "2026-11-10T14:40:00+02:00", "action": "upload", "path": "notes/a.md"}),
+           json.dumps({"ts": "2026-11-10T14:41:00+02:00", "action": "rename", "path": "notes/a.md",
+                       "to": "notes/b.md"}))
+    watchers.run()  # the confirm's write and then the rename's write fail; the steps after them still run
+    assert failed == ["confirm", "rename"]
+    watchers.run()
+    append(log, f"{at(-300)} prod: v5.4.0 is live — the smoke is green")
+    watchers.run()
+    assert [(r["source"], r["action"], r["instance"], r["target"], r["result"]) for r in rows(audit)] == [
+        ("agent", "deploy", "dev", "0123456789abcdef", "done"),
+        ("window", "upload", "prod", "notes/a.md", "done"),
+        ("agent", "confirm", "prod", "v5.4.0", "done"),
+        ("window", "rename", "prod", "notes/a.md → notes/b.md", "done"),
+        ("agent", "deploy", "prod", "v5.4.0", "done")]  # once each, and prod's deploy not "failed: no outcome"
+
+
 def test_agent_a_cut_log_is_read_from_its_start(tmp_path):
     watchers, cfg, _runner, audit, _clock = world(tmp_path)
     log = cfg.agent_lock.parent / "deploy.log"

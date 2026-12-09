@@ -94,10 +94,10 @@ def short_command(cmd: str) -> str:
     return cmd if len(cmd) <= CMD_MAX else cmd[:CMD_MAX - 1] + "…"
 
 
-def new_lines(path: Path, offset: int) -> tuple[list[str], int, bool] | None:
-    """The complete lines of ``path`` after ``offset``, at most :data:`READ_MAX` bytes, the offset after the last one,
-    and whether the file was read from its start again (it is shorter than ``offset``: cut or replaced). ``None`` when
-    the file can't be read; a missing file has no lines."""
+def new_lines(path: Path, offset: int) -> tuple[list[tuple[str, int]], int, bool] | None:
+    """The complete lines of ``path`` after ``offset``, at most :data:`READ_MAX` bytes, each with the offset after it,
+    the offset after the last one, and whether the file was read from its start again (it is shorter than ``offset``:
+    cut or replaced). ``None`` when the file can't be read; a missing file has no lines."""
     restarted = False
     try:
         with open(path, "rb") as f:
@@ -113,7 +113,12 @@ def new_lines(path: Path, offset: int) -> tuple[list[str], int, bool] | None:
     end = data.rfind(b"\n")
     if end < 0:
         return [], offset, restarted
-    return data[:end].decode("utf-8", errors="replace").split("\n"), offset + end + 1, restarted
+    out: list[tuple[str, int]] = []
+    at = offset
+    for raw in data[:end].split(b"\n"):
+        at += len(raw) + 1
+        out.append((raw.decode("utf-8", errors="replace"), at))
+    return out, offset + end + 1, restarted
 
 
 def _size(path: Path) -> int:
@@ -290,7 +295,9 @@ class Watchers:
                           source=source, agent=agent, client=client, ts=ts)
 
     def run(self) -> None:
-        """One pass of every watcher; never raises."""
+        """One pass of every watcher; never raises. Each step saves its state after every entry it writes, so a step
+        that fails half-way drops what it changed since (code review #2): the next step and the next run read the
+        last state saved whole and write nothing twice."""
         for name, step in (("agent", self._agent), ("outside", self._outside), ("window", self._actions),
                            ("docker", self._docker)):
             try:
@@ -298,6 +305,8 @@ class Watchers:
                     step()
                     self._save()
             except Exception:  # noqa: BLE001 — a watcher's surprise never stops the panel's health loop
+                with self.lock:
+                    self._state = None
                 log.warning("the %s watcher was skipped this minute", name, exc_info=True)
 
     # --- agent: the deploy agent's log ------------------------------------------------------------------------------
@@ -319,7 +328,9 @@ class Watchers:
         tz = self.clock().tzinfo
         message: list[str] = []  # a message with its continuation lines (a failed command's output), folded
         ts = None
-        for raw in lines:
+        prev = 0 if restarted else int(cur.get("offset") or 0)
+        for raw, end in lines:
+            start, prev = prev, end
             m = lg._DEPLOY_LINE.match(raw.rstrip())
             when = lg._local(m[1], m[2], tz) if m else None
             if m is None or when is None:
@@ -328,6 +339,8 @@ class Watchers:
                 continue
             if ts is not None:
                 self._agent_line(cur, "\n".join(message), ts)
+                cur["offset"] = start  # the message before this line is done: saved with what it changed
+                self._save()
             message, ts = [m[3]], _iso(when)
         if ts is not None:
             self._agent_line(cur, "\n".join(message), ts)
@@ -415,10 +428,12 @@ class Watchers:
                     self._record(FILE_ACTION[name], inst.name, name, source="outside", ts=now,
                                  result="failed: unreadable")
                 known[inst.name][name] = {"sha": digest, "snap": was.get("snap") or {}, "unreadable": True}
+                self._save()
                 continue
             changes = snapshot_diff(was.get("snap") or {}, snap, name)
             self._record(FILE_ACTION[name], inst.name, name, source="outside", ts=now, changes=changes)
             known[inst.name][name] = {"sha": digest, "snap": snap}
+            self._save()
 
     @staticmethod
     def _known_of(files: ed.Files) -> dict[str, Any]:
@@ -477,7 +492,7 @@ class Watchers:
                 continue
             lines, offset, _restarted = read
             agent = self._agent_of(inst.name)
-            for raw in lines:
+            for raw, end in lines:
                 try:
                     line = json.loads(raw)
                 except ValueError:
@@ -489,6 +504,8 @@ class Watchers:
                 client = {"app": str(line["client"])} if line.get("client") else None
                 self._record(line["action"], inst.name, target, source="window", agent=agent, changes=changes,
                              client=client, ts=str(line.get("ts") or _iso(self.clock())))
+                cursors[inst.name] = end
+                self._save()
             cursors[inst.name] = offset
 
     # --- docker: the containers' events ----------------------------------------------------------------------------
@@ -543,6 +560,8 @@ class Watchers:
                     self._record(change["action"], instance, service, source="docker", ts=_iso(when),
                                  changes=change["changes"])
             done.update(_event_key(e) for e in group)
+            cur["done"] = sorted(done)  # this container's group is written: saved, never written again
+            self._save()
         next_since = math.floor(deferred) if deferred is not None else until
         cur["since"] = next_since
         cur["done"] = sorted(k for k in done if _key_time(k) >= next_since)
