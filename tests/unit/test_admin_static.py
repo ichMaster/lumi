@@ -625,7 +625,7 @@ def _incident_answers(tmp_path):
 
 INCIDENT_HELPERS = ("t", "el", "plural", "localStamp", "shortTime", "placeSpan", "timelineWindow", "exitText",
                     "containerEventText", "eventMarks", "incidentMeta", "incidentRow", "incidentPanel", "openIncidents",
-                    "feedKeys", "auditResult", "feedRow", "last24h", "ruleWatches", "instanceCard",
+                    "feedKeys", "auditResult", "shortRef", "feedRow", "last24h", "ruleWatches", "instanceCard",
                     "lastAnswerText")
 
 
@@ -1724,7 +1724,7 @@ const button = (text) => SECTION.all().find((n) => n.tag === "button" && n.textC
 const banner = () => { const b = byClass(SECTION.all(), "au-banner")[0];
   return { cls: b.className, title: texts(b.all(), "title")[0], meta: texts(b.all(), "meta")[0] }; };
 """ + _view_helpers("t", "el", "plural", "shortTime", "emptyState", "errorState", "hashFor", "isoLocal", "feedKeys",
-                    "exitText", "feedRow")
+                    "exitText", "shortRef", "feedRow")
             + _audit_section() + body)
 
 
@@ -1858,6 +1858,27 @@ console.log(JSON.stringify(rows.map((e) => { const r = feedRow(e, new Set()); re
     assert ["sliders-horizontal", "Settings changed in the panel — providers.anthropic_api_key", "panel", "", "audit",
             {"source": ["panel"], "instance": "dev"}] in got
     assert NEW_KEY not in str(got) and len(got) == 4  # the refused restart and the window's rename are not the feed's
+
+
+def test_v5_4_review_7_a_dev_deploy_shows_its_tag_or_a_short_commit_never_its_40_characters():
+    full, was = "d83bd2178d25b3f0c1e9a7b6c5d4e3f2a1b0c9d8", "6ce1e7f0a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    got = _node_eval(f"\nconst STRINGS = {__import__('json').dumps(_strings())};\n"
+                     + "const AUDIT_SECRET = '(secret)';\n"
+                     + _view_helpers("t", "feedKeys", "auditResult", "shortRef", "feedRow", "auditValue",
+                                     "auditChanges", "auditChangeWords", "auditTarget") + f"""
+const dev = {{ kind: "deploy", what: "deploy", source: "agent", instance: "dev", target: "{full}", tag: "sha-d83bd21",
+              from: "{was}", result: "done" }};
+const rollback = {{ kind: "deploy", what: "rollback", source: "agent", instance: "dev", target: "{was}", result: "done" }};
+const prod = {{ kind: "deploy", what: "confirm", source: "agent", instance: "prod", target: "v5.4.0", result: "done" }};
+const entry = {{ source: "agent", action: "deploy", target: "{full}", changes: {{ from: "{was}", to: "{full}",
+                tag: "sha-d83bd21" }} }};
+console.log(JSON.stringify({{ feed: [dev, rollback, prod].map((e) => feedRow(e, new Set()).text),
+                             cell: auditTarget(entry), tag: auditTarget({{ source: "agent", target: "v5.4.0",
+                             changes: {{ from: "v5.3.1" }} }}) }}));
+""")
+    assert got["feed"] == ["Deploy — sha-d83bd21", "Rollback — back to 6ce1e7f", "Confirmed — v5.4.0 for prod"]
+    assert got["cell"] == "6ce1e7f → d83bd21" and got["tag"] == "v5.3.1 → v5.4.0"
+    assert full not in str(got) and was not in str(got)
 
 
 def test_v5_4_settings_marks_a_key_changed_outside_with_its_time():

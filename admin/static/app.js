@@ -775,6 +775,13 @@ function feedKeys(e) {
   return e.more ? t("overview.ev.moreKeys", { keys, n: e.more }) : keys;
 }
 
+// A deploy's ref as the page shows it: a commit (a dev deploy names its 40-character one) by its first 7 characters,
+// a tag as it is (code review #7).
+function shortRef(ref) {
+  const s = String(ref ?? "");
+  return /^[0-9a-f]{12,}$/.test(s) ? s.slice(0, 7) : s;
+}
+
 // One row of the Overview's "Last 24 hours": an incident, an alert, a container event, a deploy or a change (v5.4) —
 // pure: the row's parts. A deploy or a change opens the Audit on its source and instance.
 function feedRow(e, ongoingIds) {
@@ -783,7 +790,7 @@ function feedRow(e, ongoingIds) {
   if (e.kind === "deploy") {
     const ok = e.result === "done";
     const what = e.what === "rollback" ? "rolledBack" : e.what === "confirm" ? "confirmed" : "deployed";
-    return { icon: "rocket-launch", text: t(`overview.ev.${what}`, { target: e.target || e.tag || "?" }),
+    return { icon: "rocket-launch", text: t(`overview.ev.${what}`, { target: e.tag || shortRef(e.target) || "?" }),
              result: auditResult(e.result).text, tone: ok ? "ok" : "bad", title: e.detail || "", to: "audit", audit };
   }
   if (e.kind === "change" && e.source === "docker") {
@@ -3441,7 +3448,7 @@ function auditChangeWords(changes) {  // "quiet_hours 1-8 → 1-7, KEY changed" 
 
 function auditTarget(e) {  // the target cell: a deploy's from → to, a container's exit, a write's keys
   const ch = auditChanges(e), target = String(e.target ?? "");
-  if (e.source === "agent") return ch.from ? `${ch.from} → ${target}` : target;
+  if (e.source === "agent") return ch.from ? `${shortRef(ch.from)} → ${shortRef(target)}` : shortRef(target);
   if (e.source === "docker") {
     const code = ch.exit_code ?? ch.after_exit;
     return [target, code != null ? t("audit.exit", { code }) : ""].filter(Boolean).join(" · ");
