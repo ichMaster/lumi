@@ -1059,3 +1059,64 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .au-more { display: flex; justify-content: center; }
 .au-more:empty { display: none; }
 .cfg-badge.outside { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+
+/* --- v5.5 LUMI-364: the Models view (design/v5/handoff/prototype/Models.dc.html) --------------------------------- */
+#models.view { padding-top: 16px; display: flex; flex-direction: column; gap: 16px; font-size: 13px; }
+#models .btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; font-size: 12.5px; }
+.mo-h { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+.mo-h h2 { margin: 0; font-size: 15px; font-weight: 500; letter-spacing: 0; }
+.mo-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.mo-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 8px;
+  background: var(--color-surface); }
+.mo-card.on { box-shadow: inset 0 0 0 1px var(--color-accent); }
+.mo-card-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.mo-name { font: 500 13.5px var(--mono); }
+.mo-prov { font-size: 12px; color: var(--color-neutral-400); }
+.mo-tag { font-size: 11px; padding: 0 6px; border-radius: 3px; color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 14%, transparent); }
+.mo-tag.dim { color: var(--color-neutral-300); background: color-mix(in srgb, var(--color-text) 8%, transparent); }
+.mo-tiers { font: 11.5px/1.5 var(--mono); color: var(--color-neutral-400); overflow-wrap: anywhere; }
+.mo-card-acts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+.mo-roles { display: flex; flex-direction: column; overflow-x: auto; }
+.mo-grid { display: grid; min-width: 760px; gap: 12px; align-items: center;
+  grid-template-columns: 130px 110px minmax(0, 1fr) minmax(0, 1fr) 90px; }
+.mo-head { padding: 0 10px 6px; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--color-neutral-500); }
+.mo-role { min-width: 760px; display: flex; flex-direction: column; border-radius: 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-text) 9%, transparent); }
+.mo-role.open { background: color-mix(in srgb, var(--color-text) 3%, transparent); }
+.mo-row { min-height: 36px; padding: 3px 10px; }
+.mo-row .role { font-weight: 500; }
+.mo-row .prov { color: var(--color-neutral-300); font-size: 12px; }
+.mo-row .now { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.mo-row .model, .mo-row .says { font: 12px var(--mono); overflow-wrap: anywhere; }
+.mo-row .says { color: var(--color-neutral-400); }
+.mo-row .says.differs { color: var(--color-neutral-200); }
+.mo-row > .btn { justify-self: end; }
+.mo-badge { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 0 6px; border-radius: 3px;
+  white-space: nowrap; color: var(--color-neutral-300); background: color-mix(in srgb, var(--color-text) 8%, transparent); }
+.mo-badge.runtime { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 14%, transparent); }
+.mo-badge.saved { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.mo-badge.off { color: var(--color-neutral-500); }
+.mo-panel { display: flex; flex-direction: column; gap: 4px; margin: 2px 10px 12px 262px; padding: 8px 10px;
+  border-radius: 6px; background: var(--color-bg); }
+.mo-opt { display: grid; grid-template-columns: 18px 90px minmax(0, 1fr) auto; gap: 10px; align-items: center;
+  padding: 4px 6px; border-radius: 4px; cursor: pointer; }
+.mo-opt:hover { background: color-mix(in srgb, var(--color-text) 5%, transparent); }
+.mo-opt.on { background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
+.mo-opt.off { cursor: not-allowed; opacity: .7; }
+.mo-opt input { margin: 0; accent-color: var(--color-accent); }
+.mo-opt .prov { font-size: 12px; color: var(--color-neutral-400); }
+.mo-opt .model { font: 12px var(--mono); overflow-wrap: anywhere; }
+.mo-opt .price { font: 11.5px var(--mono); color: var(--color-neutral-400); white-space: nowrap; }
+.mo-nokey { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--warn); }
+.mo-panel-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.mo-panel-foot > .dim { margin-right: auto; font-size: 11.5px; color: var(--color-neutral-500); }
+.mo-msg { margin: 6px 0 0; font-size: 12px; color: var(--color-neutral-300); }
+.mo-msg.error { color: var(--bad); }
+.mo-note { display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 12px; border-radius: 6px; font-size: 12.5px; }
+.mo-note.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.mo-note.bad { color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); }
+.mo-adv > summary { cursor: pointer; font-weight: 500; padding: 4px 0; color: var(--color-neutral-300); }
+.mo-adv[open] > summary { margin-bottom: 8px; }
+#models .dim { color: var(--color-neutral-500); font-size: 12px; }

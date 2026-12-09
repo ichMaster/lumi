@@ -51,8 +51,7 @@
       "schedule": "Schedule",
       "models": "Models",
       "texts": "Texts",
-      "prompt": "Prompt",
-      "scheduleModels": "Schedule & models"
+      "prompt": "Prompt"
     },
     "agentPicker": {
       "secondAgent": "Second agent",
@@ -1009,16 +1008,65 @@
   },
   "models": {
     "profiles": "Profiles",
-    "columns": [
-      "Role",
-      "Provider",
-      "Running now",
-      "Settings say"
-    ],
+    "profilesSub": "a profile sets every role at once",
+    "head": {
+      "role": "Role",
+      "provider": "Provider",
+      "now": "Running now",
+      "settings": "Settings say"
+    },
+    "roles": {
+      "reply": "reply",
+      "think": "think",
+      "mood": "mood",
+      "housekeeping": "housekeeping",
+      "voice_register": "voice register",
+      "tool_step": "tool step",
+      "room": "the room",
+      "web_lookup": "web lookup",
+      "pictures": "pictures",
+      "embeddings": "embeddings",
+      "voice": "voice",
+      "recognition": "recognition"
+    },
     "switched": "switched until the restart",
+    "savedWaits": "saved — applies at the restart",
+    "differs": "differs from the settings",
+    "off": "off",
+    "change": "Change",
+    "runningOn": "running on {instance}",
+    "inSettings": "in the settings",
     "save": "Save",
-    "now": "Now, until restart",
-    "noKey": "no key — set {secret} in Secrets"
+    "now": "Now, until the restart",
+    "noKey": "no key — set {secret} in Secrets",
+    "noOptions": "No model to choose from for this role.",
+    "notPriced": "not priced",
+    "tokenPrice": "{input} / {output} per 1M tokens",
+    "unitPrice": "{usd} per {per}",
+    "per": {
+      "chars": "{n} characters",
+      "minute": "minute of audio",
+      "seconds": "{n} s of audio",
+      "picture": "picture",
+      "pictures": "{n} pictures",
+      "request": "search",
+      "requests": "{n} searches"
+    },
+    "restartNote": "Save writes settings.yaml and restarts {instance}'s server.",
+    "unreachable": "{instance}'s server didn't answer ({error}) — what runs now is unknown; the settings side is shown.",
+    "settingsProblem": "The settings can't be read: {problem}",
+    "advanced": "Advanced · YAML",
+    "whatProfile": "save the {profile} profile on {instance}",
+    "whatRole": "save {role} → {model} on {instance}",
+    "saveTitle": "Save: {what}",
+    "saveAndRestart": "Save and restart",
+    "saveBody": "Written to {instance}'s settings.yaml; its server restarts to take it.",
+    "whatNowProfile": "switch {instance} to the {profile} profile now",
+    "whatNowRole": "switch {instance}'s reply to {model} now",
+    "nowTitle": "Switch now: {what}",
+    "nowBody": "Until {instance}'s next restart — the settings are not changed.",
+    "nowDone": "{what}: {text} — until the restart",
+    "nowFailed": "{what}: {text}"
   },
   "texts": {
     "release": "release",

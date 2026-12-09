@@ -67,7 +67,8 @@ def _fn(js, name):
 
 def test_v2_11_every_write_asks_prod_for_its_confirmation_and_says_when_cancelled():
     js = _js()
-    for name in ("applySettings", "saveSecret", "clearSecret", "rollback", "applySection", "applyPromote", "act"):
+    for name in ("applySettings", "saveSecret", "clearSecret", "rollback", "applySection", "applyPromote", "act",
+                 "saveModels", "nowModels"):  # v5.5 LUMI-364: the Models view's Save and Now
         body = _fn(js, name)
         assert "await askConfirm(" in body and _says_cancelled(body), name
     ask = _fn(js, "askConfirm")  # v5.1: the dialog with the typed "prod" instead of prompt()
@@ -1900,3 +1901,386 @@ console.log(JSON.stringify({ marked: badge(marked).map((b) => [b.textContent.tri
     assert text.startswith("changed outside · ") and text.endswith("22:14")
     assert title.startswith("Changed outside the panel at 2026-11-19T22:14:00")
     assert got["plain"] == 0
+
+
+# --- v5.5 LUMI-364: the Models view ----------------------------------------------------------------------------------
+
+def _models_answers(tmp_path):
+    """The real answers of the models world (admin/models.py over tests/_admin_world.py): dev with its reply switched
+    by a /model after the start (``runtime``), prod unreachable and then answering, the settings' previews of the keys
+    a Save writes, a switch now, a busy one, a save, and dev after the save, waiting for the restart (``saved``)."""
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi.testclient import TestClient
+
+    from admin import models as md
+    from tests._admin_world import AUTH, all_secret_values, build_world
+
+    app, _cfg, runner, servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    listed = runner.list
+
+    def started(when):  # the server container's start (Docker's started_at): before or after the settings file
+        runner.list = lambda name: {s: d | ({"started_at": when.isoformat()} if s == "server" else {})
+                                    for s, d in listed(name).items()}
+
+    def configured(name):  # the instance's GET /v1/models when it runs what its settings say
+        conf, problem = md.settings_config(tmp_path / name)
+        assert problem is None
+        return md.configured_roles(conf)
+
+    def get(name):
+        r = client.get(f"/api/agents/lili/{name}/models", headers=AUTH)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def post(path, body):
+        return client.post(path, headers=AUTH, json=body)
+
+    before = configured("dev")
+    running = json.loads(json.dumps(before))
+    next(r for r in running["roles"] if r["role"] == "reply")["model"] = "claude-sonnet-5"  # a /model sonnet
+    servers.models["dev"] = running
+    started(datetime.now(UTC) + timedelta(hours=1))  # the settings file is older than the start: a runtime switch
+    out = {"runtime": get("dev"), "prod_down": get("prod")}
+    servers.models["prod"] = configured("prod")
+    out["prod"] = get("prod")
+    out["previews"] = {}
+    for name, changes in (("dev", {"model.profile": "anthropic"}), ("dev", {"model.think": "claude-sonnet-5"}),
+                          ("prod", {"model.profile": "gemini"})):
+        r = post(f"/api/settings/{name}/preview", {"changes": changes})
+        assert r.status_code == 200 and r.json()["ok"], r.text
+        out["previews"][f"{name} {','.join(sorted(changes))}"] = r.json()
+    r = post("/api/agents/lili/dev/models/now", {"profile": "anthropic"})
+    assert r.status_code == 200, r.text
+    out["now"] = r.json()
+    servers.busy.add("dev")
+    r = post("/api/agents/lili/dev/models/now", {"profile": "anthropic"})
+    assert r.status_code == 409
+    out["busy"] = r.json()["detail"]
+    servers.busy.discard("dev")
+    r = post("/api/agents/lili/dev/models/save",
+             {"profile": "anthropic", "hashes": out["previews"]["dev model.profile"]["hashes"]})
+    assert r.status_code == 200, r.text
+    out["save"] = r.json()
+    servers.models["dev"] = before
+    started(datetime.now(UTC) - timedelta(hours=1))  # the save is newer than the start: it waits for the restart
+    out["saved"] = get("dev")
+    text = json.dumps(out)
+    assert not any(v in text for v in all_secret_values())  # the page is given no key and no token
+    return out
+
+
+def _models_section() -> str:
+    js = _js()
+    return js[js.index("// --- the Models view"):js.index("// --- the Audit view")]
+
+
+def _models_script(answers, body):
+    """The Models view in node over the real answers: api answers by path (DEV / PROD pick the instance's answer, a
+    preview by its instance and keys, NOW_ERROR refuses a switch) and records every call with its body; the
+    confirmation dialog is recorded and resolves CONFIRM (``"prod"`` typed, ``undefined`` on dev, ``null``
+    cancelled); the Advanced · YAML card is the v2.11 section editor's, stubbed."""
+    import json
+
+    js = _js()
+    shared = (js[js.index("const asText = "):js.index("\n", js.index("const asText = ")) + 1]
+              + js[js.index("const restartedText = "):js.index("function plural(")])
+    run_write = js[js.index("async function runWrite("):js.index("\n}\n", js.index("async function runWrite(")) + 3]
+    return (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+            + f"\nconst STRINGS = {json.dumps(_strings())};\n"
+            + "const state = { view: 'models', instance: 'dev', agent: 'lili', token: 'TOKEN-XYZ-123', lastAction: null };\n"
+            + "const SECTION = new N('section');\n"
+            + "const $ = (sel) => sel === '#models' ? SECTION\n"
+              "  : sel === '#act-result' ? (SECTION.all().find((n) => n.attrs.id === 'act-result') || null) : null;\n"
+            + "const calls = [], dialogs = [], toasts = [];\n"
+            + "let CONFIRM, DEV = 'runtime', PROD = 'prod', NOW_ERROR = null;\n"
+            + "const showToast = (m, tone) => toasts.push([m, tone || 'ok']);\n"
+            + "const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, title: o.title, body: o.body,"
+              " action: o.action, typed: o.typed, diff: o.diff }); return CONFIRM; };\n"
+            + "const sectionCard = async (name, s) => { calls.push({ path: `section ${name}/${s}`, method: 'GET' });"
+              " return el('div', { class: 'card yaml' }, `the ${s} editor of ${name}`); };\n"
+            + f"const A = {json.dumps(answers)};\n"
+            + """
+const api = async (path, opts = {}) => {
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  calls.push({ path, method: opts.method || "GET", body });
+  if (path === "/api/agents/lili/dev/models") return A[DEV];
+  if (path === "/api/agents/lili/prod/models") return A[PROD];
+  const m = /^\\/api\\/settings\\/(\\w+)\\/preview$/.exec(path);
+  if (m) return A.previews[`${m[1]} ${Object.keys(body.changes).sort().join(",")}`];
+  if (path.endsWith("/models/save")) return A.save;
+  if (path.endsWith("/models/now")) { if (NOW_ERROR) throw new Error(NOW_ERROR); return A.now; }
+  throw new Error(`unexpected ${path}`);
+};
+""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine") + shared + run_write + _models_section()
+            + """
+const all = () => SECTION.all();
+const byClass = (nodes, c) => nodes.filter((n) => (n.className || "").split(" ").includes(c));
+const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
+const texts = (nodes, c) => byClass(nodes, c).map(words);
+const button = (nodes, text) => nodes.find((n) => n.tag === "button" && words(n).includes(text));
+const card = (name) => byClass(all(), "mo-card").find((c) => texts(c.all(), "mo-name")[0] === name);
+const row = (role) => byClass(all(), "mo-role").find((r) => r.attrs["data-role"] === role);
+const posts = () => calls.filter((c) => c.method === "POST").map((c) => [c.path, c.body]);
+const leaks = () => all().some((n) => (n.text || "").includes("TOKEN-XYZ") || "innerHTML" in n.attrs
+  || Object.values(n.attrs).some((v) => v.includes("TOKEN-XYZ")));
+""" + body)
+
+
+def test_v5_5_the_models_view_draws_the_profile_cards_and_the_role_table_with_the_runtime_switch(tmp_path):
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  await renderModels();
+  const cards = byClass(all(), "mo-card");
+  const rows = byClass(all(), "mo-role");
+  const adv = all().find((n) => n.tag === "details");
+  console.log(JSON.stringify({
+    cards: cards.map((c) => ({ name: texts(c.all(), "mo-name")[0], cls: c.className, tiers: texts(c.all(), "mo-tiers")[0],
+      nokey: texts(c.all(), "mo-nokey"),
+      buttons: c.all().filter((n) => n.tag === "button").map((b) => [words(b), "disabled" in b.attrs]) })),
+    head: texts(all(), "mo-head")[0],
+    rows: rows.map((r) => [r.attrs["data-role"], ...["role", "prov", "model", "says"].map((c) => texts(r.all(), c)[0])]),
+    badges: rows.map((r) => byClass(r.all(), "mo-badge").map((b) => [b.className, words(b),
+      b.all().filter((n) => n.tag === "svg" && n.children.length).length])),
+    adv: adv && [adv.className, texts(adv.all(), "yaml"), words(adv.children[0])],
+    gets: calls.map((c) => c.path), notes: byClass(all(), "mo-note").length, leaks: leaks() }));
+})();
+"""))
+    names = [c["name"] for c in got["cards"]]
+    assert names == [p["name"] for p in answers["runtime"]["profiles"]] == ["anthropic", "gemini", "openai"]
+    anthropic, gemini, openai = got["cards"]
+    assert anthropic["tiers"].startswith("reply claude-opus-4-8 · think claude-sonnet-5")
+    assert anthropic["nokey"] == [] and anthropic["buttons"] == [["Save", False], ["Now, until the restart", False]]
+    assert gemini["nokey"] == ["no key — set GEMINI_API_KEY in Secrets"]  # marked, and nothing it can do
+    assert gemini["buttons"] == [["Save", True], ["Now, until the restart", True]] and openai["buttons"][0][1] is True
+    assert all(c["cls"] == "mo-card" for c in got["cards"])  # no profile runs on dev: none ringed
+    assert got["head"] == "Role Provider Running now Settings say"
+    assert [r[0] for r in got["rows"]] == ["reply", "think", "mood", "housekeeping", "voice_register", "tool_step",
+                                           "room", "web_lookup", "pictures", "embeddings", "voice", "recognition"]
+    assert got["rows"][0] == ["reply", "reply", "anthropic", "claude-sonnet-5", "claude-haiku-4-5-20251001"]
+    assert got["badges"][0] == [["mo-badge runtime", "switched until the restart", 1]]  # ⚡: the lightning drawn
+    assert all(b in ([], [["mo-badge off", "off", 0]]) for b in got["badges"][1:])  # nothing else differs
+    assert got["badges"][5] == [["mo-badge off", "off", 0]]  # the tool step is off
+    assert got["adv"] == ["mo-adv legacy", ["the models editor of dev"], "Advanced · YAML"]  # the v2.11 editor
+    assert got["gets"] == ["/api/agents/lili/dev/models", "section dev/models"]
+    assert got["notes"] == 0 and got["leaks"] is False
+
+
+def test_v5_5_a_saved_change_is_badged_and_an_unreachable_server_shows_the_settings_side_marked(tmp_path):
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  DEV = "saved";
+  await renderModels();
+  const saved = byClass(all(), "mo-role").map((r) => [r.attrs["data-role"], texts(r.all(), "mo-badge")]);
+  const tags = byClass(all(), "mo-card").map((c) => [texts(c.all(), "mo-name")[0], c.className, texts(c.all(), "mo-tag")]);
+  state.instance = "prod"; PROD = "prod_down";
+  await renderModels();
+  const down = { notes: byClass(all(), "mo-note").map((n) => [n.className, words(n)]),
+    now: byClass(all(), "mo-role").map((r) => texts(r.all(), "model")[0]),
+    says: byClass(all(), "mo-role").map((r) => texts(r.all(), "says")[0]),
+    badges: byClass(all(), "mo-badge").map((b) => b.className) };
+  console.log(JSON.stringify({ saved, tags, down, leaks: leaks() }));
+})();
+"""))
+    waiting = [role for role, badges in got["saved"] if "saved — applies at the restart" in badges]
+    assert waiting and waiting == [r["role"] for r in answers["saved"]["roles"] if r["why"] == "saved"]
+    assert answers["saved"]["profile"] == {"running": None, "settings": "anthropic"}
+    assert got["tags"][0] == ["anthropic", "mo-card", ["in the settings"]]  # named by the settings, not running yet
+    assert answers["prod_down"]["reachable"] is False
+    [[cls, note]] = got["down"]["notes"]
+    assert cls == "mo-note warn" and note.startswith("prod's server didn't answer (HTTP 404)")
+    assert set(got["down"]["now"]) == {"—"}  # what runs is unknown
+    assert got["down"]["says"][0] == "claude-haiku-4-5-20251001" and "—" not in got["down"]["says"][:5]
+    assert set(got["down"]["badges"]) <= {"mo-badge off"}  # nothing claimed to differ
+    assert got["leaks"] is False
+
+
+def test_v5_5_change_opens_the_options_with_their_prices_and_a_provider_without_a_key_cant_be_chosen(tmp_path):
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  await renderModels();
+  button(row("reply").all(), "Change").on.click();
+  const opts = () => byClass(row("reply").all(), "mo-opt");
+  const radios = () => row("reply").all().filter((n) => n.tag === "input");
+  const acts = (role) => row(role).all().filter((n) => n.tag === "button").map((b) => [words(b), "disabled" in b.attrs]);
+  const out = { expanded: button(row("reply").all(), "Change").attrs["aria-expanded"],
+    opts: opts().map((o) => [o.className, words(o)]),
+    radios: radios().map((i) => [i.attrs.value, "disabled" in i.attrs, !!i.checked]),
+    icons: opts().filter((o) => o.className.includes("off"))
+      .map((o) => byClass(o.all(), "mo-nokey")[0].all().filter((n) => n.tag === "svg" && n.children.length).length),
+    acts: acts("reply") };
+  radios().find((i) => i.attrs.value === "anthropic:claude-opus-4-8").on.change();
+  out.picked = radios().filter((i) => i.checked).map((i) => i.attrs.value);
+  out.after = acts("reply");
+  button(row("think").all(), "Change").on.click();
+  out.think = acts("think").map((b) => b[0]);
+  out.open = byClass(all(), "mo-panel").length;
+  out.prices = ["reply", "web_lookup", "pictures", "voice", "recognition", "embeddings"].map((role) => {
+    const r = A.runtime.roles.find((x) => x.role === role);
+    return [role, priceText(r.options.find((o) => o.price || role === "embeddings").price)];
+  });
+  console.log(JSON.stringify(out));
+})();
+"""))
+    assert got["expanded"] == "true"
+    reply = {r["role"]: r for r in answers["runtime"]["roles"]}["reply"]
+    assert len(got["opts"]) == len(reply["options"])
+    assert got["opts"][0] == ["mo-opt", "anthropic claude-opus-4-8 $5 / $25 per 1M tokens"]
+    assert ["mo-opt on", "anthropic claude-haiku-4-5-20251001 $1 / $5 per 1M tokens"] in got["opts"]  # the settings'
+    assert ["mo-opt off", "openai gpt-5.5 no key — set OPENAI_API_KEY in Secrets"] in got["opts"]
+    assert all("no key — set" in text for cls, text in got["opts"] if cls.endswith("off"))
+    assert got["icons"] and all(n == 1 for n in got["icons"])  # the prohibit icon drawn on each
+    for value, disabled, _checked in got["radios"]:
+        option = next(o for o in reply["options"] if f"{o['provider']}:{o['model']}" == value)
+        assert disabled is (not option["key_set"]), value  # a provider without a key can't be chosen
+    assert [v for v, _d, checked in got["radios"] if checked] == ["anthropic:claude-haiku-4-5-20251001"]
+    # the settings' own model: Save has nothing to write; it runs sonnet now, so Now can switch back
+    assert got["acts"] == [["Change", False], ["Now, until the restart", False], ["Save", True]]
+    assert got["picked"] == ["anthropic:claude-opus-4-8"]
+    assert got["after"] == [["Change", False], ["Now, until the restart", False], ["Save", False]]
+    assert got["think"] == ["Change", "Save"]  # only the reply stack switches now
+    assert got["open"] == 1  # one role's list open at a time
+    assert dict(got["prices"]) == {
+        "reply": "$5 / $25 per 1M tokens",
+        "web_lookup": "$2 / $12 per 1M tokens + $0.035 per search",
+        "pictures": "$0.039 per picture",
+        "voice": "$0.10 per 1,000 characters",
+        "recognition": "$0.0077 per minute of audio",
+        "embeddings": "not priced"}
+
+
+def test_v5_5_save_previews_the_diff_confirms_and_sends_the_plan_with_its_hashes(tmp_path):
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  await renderModels();
+  await button(card("anthropic").all(), "Save").on.click();
+  const profile = { posts: posts(), dialogs: dialogs.splice(0), msg: texts(all(), "mo-msg"), act: words($("#act-result")),
+                    toasts: toasts.splice(0) };
+  calls.length = 0;
+  button(row("think").all(), "Change").on.click();
+  row("think").all().find((n) => n.tag === "input" && n.attrs.value === "anthropic:claude-sonnet-5").on.change();
+  await button(row("think").all(), "Save").on.click();
+  const role = { posts: posts(), dialogs: dialogs.splice(0), msg: texts(row("think").all(), "mo-msg") };
+  calls.length = 0;
+  CONFIRM = null;  // cancelled: nothing sent, said in place
+  await button(card("anthropic").all(), "Save").on.click();
+  const cancelled = { posts: posts(), msg: texts(all(), "mo-msg"),
+                      act: [words($("#act-result")), $("#act-result").className], busy: mdl.busy,
+                      saveOn: !("disabled" in button(card("anthropic").all(), "Save").attrs) };
+  console.log(JSON.stringify({ profile, role, cancelled, leaks: leaks() }));
+})();
+"""))
+    p = got["profile"]
+    assert p["posts"] == [["/api/settings/dev/preview", {"changes": {"model.profile": "anthropic"}}],
+                          ["/api/agents/lili/dev/models/save",
+                           {"profile": "anthropic", "hashes": answers["previews"]["dev model.profile"]["hashes"]}]]
+    [d] = p["dialogs"]  # asked on dev too, with the plan's diff
+    assert d["instance"] == "dev" and d["typed"] is True and d["action"] == "Save and restart"
+    assert d["title"] == "Save: save the anthropic profile on dev"
+    assert d["diff"] == [{"k": "model.profile", "from": "(default)", "to": "anthropic"}]
+    assert p["msg"][0].startswith("save the anthropic profile on dev: done — ")  # the plan's restart, in place
+    assert p["act"].split(" — ", 1)[1].startswith("save the anthropic profile on dev: done — ")
+    assert p["toasts"] == [["save the anthropic profile on dev: done", "ok"]]
+    r = got["role"]
+    assert r["posts"] == [["/api/settings/dev/preview", {"changes": {"model.think": "claude-sonnet-5"}}],
+                          ["/api/agents/lili/dev/models/save",
+                           {"role": "think", "provider": "anthropic", "model": "claude-sonnet-5",
+                            "hashes": answers["previews"]["dev model.think"]["hashes"]}]]
+    assert r["dialogs"][0]["diff"][0]["k"] == "model.think" and r["dialogs"][0]["diff"][0]["to"] == "claude-sonnet-5"
+    assert r["msg"][0].startswith("save think → claude-sonnet-5 on dev: done — ")
+    c = got["cancelled"]
+    assert c["posts"] == [["/api/settings/dev/preview", {"changes": {"model.profile": "anthropic"}}]]  # no save
+    assert c["msg"] == ["save the anthropic profile on dev: cancelled — nothing sent"]
+    assert c["act"][0].endswith("save the anthropic profile on dev: cancelled — nothing sent") and c["act"][1] == "error"
+    assert c["busy"] is False and c["saveOn"] is True  # the buttons back
+    assert got["leaks"] is False
+
+
+def test_v5_5_prod_asks_for_the_typed_prod_before_a_save_and_before_a_switch_now(tmp_path):
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  state.instance = "prod"; CONFIRM = "prod";
+  await renderModels();
+  const red = byClass(all(), "btn-confirm-prod").map((b) => words(b));
+  await button(card("gemini").all(), "Save").on.click();
+  await button(card("gemini").all(), "Now").on.click();
+  button(row("reply").all(), "Change").on.click();
+  row("reply").all().find((n) => n.tag === "input" && n.attrs.value === "gemini:gemini-3.1-pro-preview").on.change();
+  await button(row("reply").all(), "Now").on.click();
+  const sent = posts();
+  calls.length = 0;
+  CONFIRM = null;
+  await button(card("gemini").all(), "Now").on.click();
+  console.log(JSON.stringify({ red, sent, dialogs, cancelled: posts(), msg: texts(all(), "mo-msg"), leaks: leaks() }));
+})();
+"""))
+    assert got["red"] == ["Save", "Save", "Save"]  # the profile cards' Save in red; the reply's list is closed
+    assert got["sent"] == [
+        ["/api/settings/prod/preview", {"changes": {"model.profile": "gemini"}}],
+        ["/api/agents/lili/prod/models/save",
+         {"profile": "gemini", "hashes": answers["previews"]["prod model.profile"]["hashes"], "confirm": "prod"}],
+        ["/api/agents/lili/prod/models/now", {"profile": "gemini", "confirm": "prod"}],
+        ["/api/agents/lili/prod/models/now",
+         {"role": "reply", "provider": "gemini", "model": "gemini-3.1-pro-preview", "confirm": "prod"}]]
+    assert [(d["instance"], d["typed"]) for d in got["dialogs"]] == [("prod", True)] * 4  # each one typed
+    assert got["dialogs"][1]["title"] == "Switch now: switch prod to the gemini profile now"
+    assert got["dialogs"][1]["body"] == "Until prod's next restart — the settings are not changed."
+    assert got["cancelled"] == [] and got["msg"] == ["switch prod to the gemini profile now: cancelled — nothing sent"]
+    assert got["leaks"] is False
+
+
+def test_v5_5_now_on_dev_sends_the_switch_without_a_dialog_and_shows_the_answer_or_the_refusal_in_place(tmp_path):
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  await renderModels();
+  await button(card("anthropic").all(), "Now").on.click();
+  const done = { posts: posts(), dialogs: dialogs.length, msg: byClass(all(), "mo-msg").map((m) => [m.className, words(m)]),
+                 toasts: toasts.splice(0) };
+  calls.length = 0;
+  NOW_ERROR = A.busy;
+  await button(card("anthropic").all(), "Now").on.click();
+  const refused = { msg: byClass(all(), "mo-msg").map((m) => [m.className, words(m)]),
+                    act: $("#act-result").className, toasts: toasts.length, again: posts().length };
+  console.log(JSON.stringify({ done, refused, leaks: leaks() }));
+})();
+"""))
+    assert got["done"]["posts"] == [["/api/agents/lili/dev/models/now", {"profile": "anthropic"}]]
+    assert got["done"]["dialogs"] == 0  # dev: no dialog for a switch until the restart
+    assert answers["now"]["text"] == "switched by /model-set anthropic"
+    assert got["done"]["msg"] == [["mo-msg", "switch dev to the anthropic profile now: switched by /model-set anthropic"
+                                   " — until the restart"]]
+    assert got["done"]["toasts"] == [["switch dev to the anthropic profile now: done", "ok"]]
+    assert got["refused"]["msg"] == [["mo-msg error", "switch dev to the anthropic profile now refused: "
+                                      "dev is busy — a turn is running; try again"]]
+    assert got["refused"]["act"] == "error" and got["refused"]["toasts"] == 0 and got["refused"]["again"] == 1
+    assert got["leaks"] is False
+
+
+def test_v5_5_models_is_in_the_rail_after_the_schedule_and_its_strings_and_roles_exist():
+    import re
+
+    from admin.models import MODEL_ROLES
+
+    js, strings = _js(), _strings()
+    assert ('{ id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "sections" },\n'
+            '      { id: "models", label: "nav.views.models", icon: "cpu", section: "models" }] }],') in js
+    assert "models: renderModels" in js[js.index("const VIEWS = "):]
+    assert '<section id="models" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
+    roles = re.search(r"const MODEL_ROLES = \[([^\]]*)\]", js).group(1)
+    assert re.findall(r'"(\w+)"', roles) == list(MODEL_ROLES)  # the panel's twelve, in its order
+    assert not [r for r in MODEL_ROLES if not _has(strings, f"models.roles.{r}")]
+    for key in ("models.nowDone", "models.nowFailed", "nav.views.models", "nav.views.schedule"):
+        assert _has(strings, key), key
+    # the schedule's view keeps only its own section; the models' YAML is the Models view's Advanced · YAML
+    assert 'sectionCard(state.instance, "schedule")' in _fn(js, "renderSections")
+    assert 'sectionCard(name, "models")' in _fn(js, "renderModels")
+    section = _models_section()
+    assert "innerHTML" not in section and "state.token" not in section and "Authorization" not in section

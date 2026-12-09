@@ -92,7 +92,8 @@ const NAV = {
     { name: "nav.groups.howSheRuns", items: [
       { id: "usage", label: "nav.views.usage", icon: "chart-bar", both: true, section: "usage" },
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
-      { id: "schedule", label: "nav.views.scheduleModels", icon: "calendar-blank", section: "sections" }] }],
+      { id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "sections" },
+      { id: "models", label: "nav.views.models", icon: "cpu", section: "models" }] }],
 };
 const BODY = {};  // a section with fixed controls renders into its body (none since the v5.3 Logs view)
 
@@ -520,7 +521,7 @@ function setInstance(name) {
 const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderContainers,
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
-                usage: renderUsage, tools: renderTools, schedule: renderSections };
+                usage: renderUsage, tools: renderTools, schedule: renderSections, models: renderModels };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -3291,30 +3292,30 @@ function mergedView(s, merged) {
     Object.entries(merged.profiles).map(([n, p]) => el("tr", {}, el("td", {}, n), roles.map((k) => el("td", {}, p[k] || "—")))));
 }
 
-async function renderSections() {
-  const name = state.instance;
-  const cards = [];
-  for (const s of ["schedule", "models"]) {
-    const data = await api(`/api/sections/${name}/${s}`);
-    const k = `${name}/${s}`;
-    if (!(k in sec.text)) sec.text[k] = data.text;
-    const ta = el("textarea", { rows: "10", spellcheck: "false", placeholder: t(`sections.${s}.placeholder`),
-                                "aria-label": t(`sections.${s}.title`, { instance: name }),
-                                oninput: (ev) => { sec.text[k] = ev.target.value; sec.preview[k] = null; } });
-    ta.value = sec.text[k];
-    const p = sec.preview[k];
-    cards.push(el("div", { class: `card ${name === "prod" ? "prod" : ""}` },
-      el("h2", {}, t(`sections.${s}.title`, { instance: name })),
-      el("p", { class: "muted" }, t(`sections.${s}.help`)),
-      ta,
-      el("div", { class: "controls" },
-        el("button", { onclick: () => previewSection(k, s) }, t("sections.preview")),
-        el("button", { class: name === "prod" ? "danger" : "primary", disabled: p && p.ok ? null : "",
-                       onclick: () => applySection(k, s) }, t(name === "prod" ? "sections.applyProd" : "sections.apply"))),
-      p ? previewBlock(p) : "",
-      el("h2", {}, t("sections.merged")), mergedView(s, data.merged)));
-  }
-  $("#sections").replaceChildren(actionLine(), el("div", { class: "grid wide" }, cards));
+async function sectionCard(name, s) {  // one section's YAML editor: the schedule's view, and the Models view's Advanced
+  const data = await api(`/api/sections/${name}/${s}`);
+  const k = `${name}/${s}`;
+  if (!(k in sec.text)) sec.text[k] = data.text;
+  const ta = el("textarea", { rows: "10", spellcheck: "false", placeholder: t(`sections.${s}.placeholder`),
+                              "aria-label": t(`sections.${s}.title`, { instance: name }),
+                              oninput: (ev) => { sec.text[k] = ev.target.value; sec.preview[k] = null; } });
+  ta.value = sec.text[k];
+  const p = sec.preview[k];
+  return el("div", { class: `card ${name === "prod" ? "prod" : ""}` },
+    el("h2", {}, t(`sections.${s}.title`, { instance: name })),
+    el("p", { class: "muted" }, t(`sections.${s}.help`)),
+    ta,
+    el("div", { class: "controls" },
+      el("button", { onclick: () => previewSection(k, s) }, t("sections.preview")),
+      el("button", { class: name === "prod" ? "danger" : "primary", disabled: p && p.ok ? null : "",
+                     onclick: () => applySection(k, s) }, t(name === "prod" ? "sections.applyProd" : "sections.apply"))),
+    p ? previewBlock(p) : "",
+    el("h2", {}, t("sections.merged")), mergedView(s, data.merged));
+}
+
+async function renderSections() {  // v5.5: the schedule's section only (the models' moved to the Models view)
+  const card = await sectionCard(state.instance, "schedule");
+  $("#sections").replaceChildren(actionLine(), el("div", { class: "grid wide" }, card));
 }
 
 async function previewSection(k, s) {
@@ -3322,7 +3323,7 @@ async function previewSection(k, s) {
     sec.preview[k] = await api(`/api/sections/${state.instance}/${s}/preview`, { method: "POST",
                                                                                 body: JSON.stringify({ text: sec.text[k] }) });
   } catch (e) { setAction(t("actions.previewRefused", { error: e.message }), true); }
-  renderSections();
+  refresh();  // the view it was shown in: the schedule's, or the Models view's Advanced · YAML
 }
 
 async function applySection(k, s) {  // a schedule or models save on prod keeps the typed "prod" (a plan, like a setting)
@@ -3333,7 +3334,271 @@ async function applySection(k, s) {  // a schedule or models save on prod keeps 
   const r = await runWrite(what, () => api(`/api/sections/${name}/${s}/apply`, { method: "POST",
     body: JSON.stringify({ text: sec.text[k], hashes: sec.preview[k].hashes, confirm }) }));
   if (r) { delete sec.text[k]; delete sec.preview[k]; }
-  renderSections();
+  refresh();
+}
+
+// --- the Models view (v5.5 LUMI-364, design/v5/handoff/prototype/Models.dc.html) -------------------------------------
+// One instance (the switcher; prod red): the profiles as cards, then each of the twelve roles — what runs now
+// (/api/agents/<agent>/<instance>/models, read from the instance's GET /v1/models by the panel, never by the page)
+// beside what the settings say, the difference marked ("⚡ switched until the restart" for a /model-set or /model
+// switch, "saved — applies at the restart" for a saved change). Change opens the role's options with their prices; a
+// provider without a key can't be chosen. Save is a v2.11 plan — its diff previewed through the settings' preview, the
+// dialog (prod: the typed "prod"), the restart; "Now, until the restart" sends the instance's own command (prod: the
+// typed "prod"). Every answer stays on the page (the action line, and the line where it was asked).
+const MODEL_ROLES = ["reply", "think", "mood", "housekeeping", "voice_register", "tool_step", "room", "web_lookup",
+                     "pictures", "embeddings", "voice", "recognition"];
+const mdl = { data: null, instance: null, open: null, pick: {}, msg: null, busy: false, adv: null, advOpen: false };
+
+function money(x) {  // 15 → "$15", 0.3 → "$0.30", 0.0077 → "$0.0077" (never more than four decimals)
+  if (x == null || Number.isNaN(Number(x))) return "—";
+  const n = Number(x);
+  if (Number.isInteger(n)) return `$${n}`;
+  const s = n.toFixed(4).replace(/0+$/, "");
+  return `$${s.split(".")[1].length < 2 ? n.toFixed(2) : s}`;
+}
+
+function unitText(u) {  // a paid unit's price: "$0.05 per 1,000 characters", "$0.0077 per minute of audio"
+  const size = Number(u.size) || 1;
+  const per = u.per === "chars" ? t("models.per.chars", { n: size.toLocaleString("en") })
+    : u.per === "audio_s" ? (size === 60 ? t("models.per.minute") : t("models.per.seconds", { n: size }))
+    : u.per === "images" ? (size === 1 ? t("models.per.picture") : t("models.per.pictures", { n: size }))
+    : u.per === "requests" ? (size === 1 ? t("models.per.request") : t("models.per.requests", { n: size }))
+    : `${size} ${u.per}`;
+  return t("models.unitPrice", { usd: money(u.usd), per });
+}
+
+function priceText(p) {  // an option's price (core/pricing.yaml): tokens in and out, a unit, or none
+  if (!p) return t("models.notPriced");
+  if (p.input != null) {
+    const tok = t("models.tokenPrice", { input: money(p.input), output: money(p.output) });
+    return p.search ? `${tok} + ${unitText(p.search)}` : tok;
+  }
+  return unitText(p);
+}
+
+function pairText(e) { return e && e.model ? e.model : "—"; }
+
+function roleBadge(r) {  // the running side's mark: why it differs from the settings; a role that is off says so
+  if (r.differs && r.why === "runtime") return el("span", { class: "mo-badge runtime" }, icon("lightning", 12), t("models.switched"));
+  if (r.differs && r.why === "saved") return el("span", { class: "mo-badge saved" }, t("models.savedWaits"));
+  if (r.differs) return el("span", { class: "mo-badge" }, t("models.differs"));
+  return "";
+}
+
+function optionKey(o) { return `${o.provider}:${o.model}`; }
+
+function pickedOption(r) {  // the option a role's list has chosen: the owner's pick, else what the settings say
+  const k = mdl.pick[r.role] || (r.settings ? `${r.settings.provider}:${r.settings.model}` : null);
+  return (r.options || []).find((o) => optionKey(o) === k && o.key_set) || null;
+}
+
+function noKeyLine(env) {
+  return el("span", { class: "mo-nokey" }, icon("prohibit", 13), t("models.noKey", { secret: env || "?" }));
+}
+
+function msgLine(where) {  // the answer of the last switch asked here (a role, or the profiles), in place
+  const m = mdl.msg;
+  return m && m.where === where ? el("p", { class: `mo-msg ${m.error ? "error" : ""}`.trim(), role: "status" }, m.text)
+    : "";
+}
+
+function profileCard(p, name) {
+  const ring = mdl.data.reachable ? p.running : p.settings;
+  const tiers = ["reply", "think", "mood", "housekeeping", "voice"].map((k) => `${k} ${p[k] || "—"}`).join(" · ");
+  const blocked = !p.key_set || mdl.busy;
+  return el("div", { class: `mo-card ${ring ? "on" : ""}`.trim() },
+    el("div", { class: "mo-card-head" }, el("span", { class: "mo-name" }, p.name),
+      el("span", { class: "mo-prov" }, p.provider),
+      p.running ? el("span", { class: "mo-tag" }, t("models.runningOn", { instance: name })) : "",
+      p.settings ? el("span", { class: "mo-tag dim" }, t("models.inSettings")) : ""),
+    el("span", { class: "mo-tiers" }, tiers),
+    p.key_set ? "" : noKeyLine(p.key_env),
+    el("div", { class: "mo-card-acts" },
+      el("button", { class: `btn btn-secondary ${name === "prod" ? "btn-confirm-prod" : ""}`.trim(), type: "button",
+                     disabled: blocked || p.settings ? "" : null, onclick: () => saveProfile(p) }, t("models.save")),
+      el("button", { class: "btn btn-secondary", type: "button", disabled: blocked || p.running ? "" : null,
+                     onclick: () => nowProfile(p) }, icon("lightning", 13), t("models.now"))));
+}
+
+function optionRow(r, o, picked) {
+  const on = picked && optionKey(picked) === optionKey(o);
+  const input = el("input", { type: "radio", name: `mo-${r.role}`, value: optionKey(o), disabled: o.key_set ? null : "",
+                              onchange: () => { mdl.pick[r.role] = optionKey(o); drawModels(); } });
+  input.checked = !!on;
+  if (on) input.setAttribute("checked", "");
+  return el("label", { class: `mo-opt ${on ? "on" : ""} ${o.key_set ? "" : "off"}`.replace(/\s+/g, " ").trim() },
+    input, el("span", { class: "prov" }, o.provider), el("span", { class: "model" }, o.model),
+    o.key_set ? el("span", { class: "price" }, priceText(o.price)) : noKeyLine(o.key_env));
+}
+
+function rolePanel(r, name) {  // Save once the pick differs from the settings; Now once it differs from what runs
+  const picked = pickedOption(r);
+  const is = (side) => !!(picked && side && side.model && optionKey(picked) === optionKey(side));
+  const saveOff = !picked || mdl.busy || is(r.settings);
+  const nowOff = !picked || mdl.busy || (mdl.data.reachable && is(r.running));
+  return el("div", { class: "mo-panel" },
+    (r.options || []).length ? (r.options || []).map((o) => optionRow(r, o, picked))
+      : el("p", { class: "dim" }, t("models.noOptions")),
+    el("div", { class: "mo-panel-foot" },
+      el("span", { class: "dim" }, t("models.restartNote", { instance: name })),
+      r.now_switch ? el("button", { class: "btn btn-secondary", type: "button", disabled: nowOff ? "" : null,
+                                    onclick: () => nowRole(r, picked) }, icon("lightning", 13), t("models.now")) : "",
+      el("button", { class: `btn btn-primary ${name === "prod" ? "btn-confirm-prod" : ""}`.trim(), type: "button",
+                     disabled: saveOff ? "" : null, onclick: () => saveRole(r, picked) }, t("models.save"))),
+    msgLine(r.role));
+}
+
+function roleRow(r, name) {
+  const open = mdl.open === r.role;
+  const run = r.running, says = r.settings;
+  const provider = (run && run.provider) || (says && says.provider) || "—";
+  return el("div", { class: `mo-role ${open ? "open" : ""}`.trim(), "data-role": r.role },
+    el("div", { class: "mo-grid mo-row" },
+      el("span", { class: "role" }, t(`models.roles.${r.role}`)),
+      el("span", { class: "prov" }, provider),
+      el("span", { class: "now" }, el("span", { class: "model" }, mdl.data.reachable ? pairText(run) : "—"),
+        roleBadge(r), ((mdl.data.reachable ? run : says) || {}).on === false
+          ? el("span", { class: "mo-badge off" }, t("models.off")) : ""),
+      el("span", { class: `says ${r.differs ? "differs" : ""}`.trim() }, pairText(says)),
+      el("button", { class: "btn btn-ghost", type: "button", "aria-expanded": open ? "true" : "false",
+                     onclick: () => { mdl.open = open ? null : r.role; drawModels(); } },
+        t("models.change"), icon(open ? "caret-down" : "caret-right", 12))),
+    open ? rolePanel(r, name) : "");
+}
+
+function modelsNotes(d, name) {  // the instance's server unreachable, or its settings refused
+  return [d.reachable ? "" : el("p", { class: "mo-note warn" }, icon("plugs", 14),
+                                t("models.unreachable", { instance: name, error: d.error || "?" })),
+          d.settings_problem ? el("p", { class: "mo-note bad" }, icon("warning-circle", 14),
+                                  t("models.settingsProblem", { problem: d.settings_problem })) : ""];
+}
+
+function drawModels() {
+  const d = mdl.data, name = mdl.instance;
+  const roles = MODEL_ROLES.map((role) => (d.roles || []).find((r) => r.role === role)).filter(Boolean);
+  $("#models").replaceChildren(
+    actionLine(),
+    ...modelsNotes(d, name),
+    el("section", { class: "mo-profiles" },
+      el("div", { class: "mo-h" }, el("h2", {}, t("models.profiles")), el("span", { class: "dim" }, t("models.profilesSub"))),
+      el("div", { class: "mo-cards" }, (d.profiles || []).map((p) => profileCard(p, name))),
+      msgLine("profiles")),
+    el("section", { class: "mo-roles" },
+      el("div", { class: "mo-grid mo-head" }, el("span", {}, t("models.head.role")), el("span", {}, t("models.head.provider")),
+        el("span", {}, t("models.head.now")), el("span", {}, t("models.head.settings")), el("span", {})),
+      roles.map((r) => roleRow(r, name))),
+    el("details", { class: "mo-adv legacy", open: mdl.advOpen ? "" : null,
+                    ontoggle: (ev) => { mdl.advOpen = ev.target.open; } },  // stays open across a preview's re-render
+      el("summary", {}, t("models.advanced")), mdl.adv || ""));
+}
+
+async function renderModels() {
+  const name = state.instance;
+  if (mdl.instance !== name) Object.assign(mdl, { open: null, pick: {}, msg: null, instance: name });
+  const [data, adv] = await Promise.all([api(`/api/agents/${state.agent}/${name}/models`),
+                                         sectionCard(name, "models").catch(() => null)]);
+  if (state.instance !== name) return;
+  mdl.data = data;
+  mdl.adv = adv;
+  drawModels();
+}
+
+function saveChanges(r, o) {  // what a role's Save writes (admin/models.py save_changes) — for the diff before it
+  return r.role === "reply" ? { "model.provider": o.provider, "model.reply": o.model } : { [r.key]: o.model };
+}
+
+function saveProfile(p) {
+  return saveModels(t("models.whatProfile", { profile: p.name, instance: mdl.instance }), "profiles",
+                    { "model.profile": p.name }, { profile: p.name });
+}
+
+function saveRole(r, o) {
+  if (!o) return null;
+  return saveModels(t("models.whatRole", { role: t(`models.roles.${r.role}`), model: o.model, instance: mdl.instance }),
+                    r.role, saveChanges(r, o), { role: r.role, provider: o.provider, model: o.model });
+}
+
+// Save: the diff (the settings' preview of the keys it writes) → the dialog, on dev too (prod: the typed "prod") →
+// the plan (the history, the audit, the restart) with the previewed files' hashes.
+async function saveModels(what, where, changes, body) {
+  const name = mdl.instance;
+  mdl.busy = true;
+  mdl.msg = null;
+  drawModels();
+  try {
+    let p;
+    try {
+      p = await api(`/api/settings/${name}/preview`, { method: "POST", body: JSON.stringify({ changes }) });
+    } catch (e) {
+      mdl.msg = { where, text: t("actions.previewRefused", { error: e.message }), error: true };
+      setAction(t("actions.previewRefused", { error: e.message }), true);
+      return;
+    }
+    if (!p.ok) {
+      mdl.msg = { where, text: (p.problems || []).join("; "), error: true };
+      setAction(t("actions.refused", { what, error: (p.problems || []).join("; ") }), true);
+      return;
+    }
+    const confirm = await askConfirm(name, t("models.saveTitle", { what }), { always: true,
+      action: t("models.saveAndRestart"), diff: changesDiff(p.changes), body: t("models.saveBody", { instance: name }) });
+    if (confirm === null) {
+      setAction(t("actions.cancelled", { what }), true);
+      mdl.msg = { where, text: t("actions.cancelled", { what }), error: true };
+      return;
+    }
+    const r = await runWrite(what, () => api(`/api/agents/${state.agent}/${name}/models/save`, { method: "POST",
+      body: JSON.stringify({ ...body, hashes: p.hashes, confirm }) }));
+    mdl.msg = r ? { where, text: t("actions.done", { what, restarted: restartedText(r) }) }
+      : { where, text: (state.lastAction && state.lastAction.text) || "", error: true };
+    await renderModels().catch((e) => setAction(e.message, true));
+  } finally {
+    mdl.busy = false;
+    drawModels();  // a refused preview or a cancel ends here too: the buttons back, the answer in place
+  }
+}
+
+function nowProfile(p) {
+  return nowModels(t("models.whatNowProfile", { profile: p.name, instance: mdl.instance }), "profiles",
+                   { profile: p.name });
+}
+
+function nowRole(r, o) {
+  if (!o) return null;
+  return nowModels(t("models.whatNowRole", { model: o.model, instance: mdl.instance }), r.role,
+                   { role: r.role, provider: o.provider, model: o.model });
+}
+
+// Now, until the restart: the instance's own /model-set or /model through the panel (prod: the typed "prod"); the
+// command's answer shown where it was asked.
+async function nowModels(what, where, body) {
+  const name = mdl.instance;
+  const confirm = await askConfirm(name, t("models.nowTitle", { what }), { action: t("models.now"),
+                                                                           body: t("models.nowBody", { instance: name }) });
+  if (confirm === null) {
+    setAction(t("actions.cancelled", { what }), true);
+    mdl.msg = { where, text: t("actions.cancelled", { what }), error: true };
+    drawModels();
+    return;
+  }
+  mdl.busy = true;
+  mdl.msg = null;
+  drawModels();
+  setAction(t("actions.running", { what }));
+  try {
+    const r = await api(`/api/agents/${state.agent}/${name}/models/now`, { method: "POST",
+      body: JSON.stringify({ ...body, confirm }) });
+    const text = t(r.ok ? "models.nowDone" : "models.nowFailed", { what, text: r.text || r.line });
+    mdl.msg = { where, text, error: !r.ok };
+    setAction(text, !r.ok);
+    if (r.ok) showToast(t("actions.doneShort", { what }));
+  } catch (e) {
+    if (e.message === "401") return;
+    mdl.msg = { where, text: t("actions.refused", { what, error: e.message }), error: true };
+    setAction(t("actions.refused", { what, error: e.message }), true);
+  } finally {
+    mdl.busy = false;
+  }
+  await renderModels().catch((e) => setAction(e.message, true));
 }
 
 // --- the Audit view (v5.4 LUMI-360, design/v5/handoff/prototype/Audit.dc.html) ----------------------------------------
