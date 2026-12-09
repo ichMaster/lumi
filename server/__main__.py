@@ -472,7 +472,7 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real model)
                      on_new_session=lambda: _refresh_world(core, cfg), outbox=outbox_of(cfg),
                      space=space, room_token=cfg.agora_token if space is not None else None,
                      thumbs_dir=thumbs_dir_of(cfg), actions_log=actions_log_of(cfg), voice=voice_of(cfg),
-                     dictation=dictation_of(cfg))
+                     dictation=dictation_of(cfg), config=cfg)  # v5.5: GET /v1/models reads the roles from it
     service = writer["service"] = app.state.service
     from server.brain import BrainHost
 

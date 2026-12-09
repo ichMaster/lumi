@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import fcntl
 import http.client
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -678,3 +678,146 @@ def test_v5_3_a_fifth_live_tail_is_refused(world):
     client.app.state.log_streams["open"] = 3
     assert client.get("/api/logs/stream?src=dev-lumi", headers=AUTH).status_code == 200
     assert client.app.state.log_streams["open"] == 3  # the stream that ended gave its place back
+
+
+# --- v5.5 LUMI-362: the models — running beside the settings, a switch saved as a plan or sent now ----------------
+
+
+@pytest.fixture
+def models_world(tmp_path):
+    app, cfg, runner, servers, health = build_world(tmp_path)
+    return TestClient(app), runner, servers, tmp_path
+
+
+def _server_started(runner, when: datetime) -> None:
+    """The fake runner's server container started at ``when`` (Docker's ``started_at``)."""
+    listed = runner.list
+    runner.list = lambda name: {s: d | ({"started_at": when.isoformat()} if s == "server" else {})
+                                for s, d in listed(name).items()}
+
+
+def _as_the_settings_say(tmp_path, instance: str) -> dict:
+    """The instance's ``GET /v1/models`` when it runs what its settings say."""
+    from admin import models as md
+
+    conf, problem = md.settings_config(tmp_path / instance)
+    assert problem is None
+    return md.configured_roles(conf)
+
+
+def test_v5_5_the_models_view_marks_a_runtime_switch_and_never_shows_a_key(models_world):
+    from tests._admin_world import all_secret_values
+
+    client, runner, servers, tmp_path = models_world
+    running = _as_the_settings_say(tmp_path, "dev")
+    running["profile"] = "gemini"  # a /model-set gemini on the instance, after its start
+    for role in running["roles"]:
+        if role["role"] == "reply":
+            role["provider"], role["model"] = "gemini", "gemini-3.1-pro-preview"
+    servers.models["dev"] = running
+    _server_started(runner, datetime.now(UTC) + timedelta(hours=1))  # the settings file is older than the start
+    r = client.get("/api/agents/lili/dev/models", headers=AUTH)
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["reachable"] is True and out["profile"] == {"running": "gemini", "settings": None}
+    by = {x["role"]: x for x in out["roles"]}
+    assert len(by) == 12 and by["reply"]["differs"] is True and by["reply"]["why"] == "runtime"
+    assert by["reply"]["running"]["model"] == "gemini-3.1-pro-preview"
+    assert not any(x["differs"] for x in out["roles"] if x["role"] != "reply")
+    assert out["keys"]["anthropic"]["set"] is True and out["keys"]["gemini"] == {"set": False, "env": "GEMINI_API_KEY"}
+    assert not any(v in r.text for v in all_secret_values())
+    assert any(u.endswith(":8766/v1/models") for u in servers.urls) and servers.posts == []  # a read, never a POST
+    prod = client.get("/api/agents/lili/prod/models", headers=AUTH).json()  # its server has no /v1/models here
+    assert prod["reachable"] is False and prod["error"] == "HTTP 404"
+    assert {x["role"]: x for x in prod["roles"]}["reply"]["settings"]["model"]  # the settings side still shown
+
+
+def test_v5_5_a_profile_saved_is_a_plan_with_its_history_audit_and_restart_and_waits_for_the_restart(models_world):
+    client, runner, servers, tmp_path = models_world
+    servers.models["dev"] = _as_the_settings_say(tmp_path, "dev")
+    _server_started(runner, datetime.now(UTC) - timedelta(hours=1))  # the save below is newer than the start
+    r = client.post("/api/agents/lili/dev/models/save", headers=AUTH, json={"profile": "anthropic"})
+    assert r.status_code == 200, r.text
+    assert r.json()["changes"] == {"model.profile": [None, "anthropic"]}
+    assert "profile: anthropic" in _file(tmp_path, "dev")
+    assert ("dev", "server", "restart") in runner.calls
+    assert len(client.get("/api/history/dev", headers=AUTH).json()["entries"]) == 1
+    [entry] = _audit(client, instance="dev")
+    assert (entry["action"], entry["result"], entry["changes"]) == (
+        "model save", "done", {"model.profile": [None, "anthropic"]})
+    out = client.get("/api/agents/lili/dev/models", headers=AUTH).json()
+    assert out["profile"] == {"running": None, "settings": "anthropic"}
+    waiting = [x for x in out["roles"] if x["differs"]]
+    assert waiting and {x["why"] for x in waiting} == {"saved"}  # waiting for the restart
+    r = client.post("/api/agents/lili/dev/models/save", headers=AUTH,
+                    json={"role": "think", "provider": "anthropic", "model": "claude-haiku-4-5-20251001"})
+    assert r.status_code == 200, r.text
+    assert "think: claude-haiku-4-5-20251001" in _file(tmp_path, "dev")  # a role saves its own key
+
+
+def test_v5_5_a_save_on_prod_needs_prod_and_a_provider_without_a_key_is_refused(models_world):
+    client, runner, servers, tmp_path = models_world
+    before = {n: _file(tmp_path, n) for n in ("prod", "dev")}
+    r = client.post("/api/agents/lili/prod/models/save", headers=AUTH, json={"profile": "gemini"})
+    assert r.status_code == 409 and "type 'prod'" in r.json()["detail"]
+    r = client.post("/api/agents/lili/dev/models/save", headers=AUTH, json={"profile": "gemini"})
+    assert r.status_code == 409 and r.json()["detail"] == "no key — set GEMINI_API_KEY in Secrets"
+    assert {n: _file(tmp_path, n) for n in ("prod", "dev")} == before and runner.calls == []
+    assert [(a["action"], a["result"].split(":")[0]) for a in _audit(client)] == [("model save", "refused")] * 2
+    r = client.post("/api/agents/lili/prod/models/save", headers=AUTH, json={"profile": "gemini", "confirm": "prod"})
+    assert r.status_code == 200, r.text
+    assert "profile: gemini" in _file(tmp_path, "prod") and ("prod", "server", "restart") in runner.calls
+
+
+def test_v5_5_a_switch_now_is_the_instances_own_command_until_the_restart_and_audited(models_world):
+    client, runner, servers, tmp_path = models_world
+    before = _file(tmp_path, "dev")
+    r = client.post("/api/agents/lili/dev/models/now", headers=AUTH, json={"profile": "anthropic"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "line": "/model-set anthropic", "kind": "info",
+                        "text": "switched by /model-set anthropic", "until": "the restart"}
+    assert client.post("/api/agents/lili/dev/models/now", headers=AUTH,
+                       json={"provider": "anthropic", "model": "claude-sonnet-5"}).status_code == 200
+    assert client.post("/api/agents/lili/dev/models/now", headers=AUTH, json={"alias": "opus"}).status_code == 200
+    assert servers.commands == [("dev", {"line": "/model-set anthropic"}),
+                                ("dev", {"line": "/model anthropic:claude-sonnet-5"}), ("dev", {"line": "/model opus"})]
+    assert _file(tmp_path, "dev") == before and runner.calls == []  # nothing saved, nothing restarted
+    assert [(a["action"], a["target"], a["result"]) for a in reversed(_audit(client, instance="dev"))] == [
+        ("model now", "profile anthropic", "done"), ("model now", "reply anthropic:claude-sonnet-5", "done"),
+        ("model now", "reply opus", "done")]
+
+
+def test_v5_5_a_switch_now_is_refused_for_another_role_on_prod_unconfirmed_keyless_or_while_a_turn_runs(models_world):
+    client, runner, servers, tmp_path = models_world
+    url = "/api/agents/lili/{}/models/now"
+    r = client.post(url.format("dev"), headers=AUTH,
+                    json={"role": "think", "provider": "anthropic", "model": "claude-haiku-4-5-20251001"})
+    assert r.status_code == 422 and r.json()["detail"] == "only Save changes think — or switch the profile now"
+    r = client.post(url.format("prod"), headers=AUTH, json={"profile": "gemini"})
+    assert r.status_code == 409 and "type 'prod'" in r.json()["detail"]
+    r = client.post(url.format("dev"), headers=AUTH, json={"profile": "gemini"})
+    assert r.status_code == 422 and r.json()["detail"] == "no key — set GEMINI_API_KEY in Secrets"
+    servers.busy.add("dev")
+    r = client.post(url.format("dev"), headers=AUTH, json={"profile": "anthropic"})
+    assert r.status_code == 409 and "busy" in r.json()["detail"]
+    assert servers.commands == []
+    assert [a["result"].split(":")[0] for a in _audit(client)] == ["refused"] * 4
+    r = client.post(url.format("prod"), headers=AUTH, json={"profile": "gemini", "confirm": "prod"})
+    assert r.status_code == 200 and servers.commands == [("prod", {"line": "/model-set gemini"})]
+
+
+def test_v5_5_the_models_of_an_instance_outside_the_agent_are_a_404(tmp_path):
+    from dataclasses import replace
+
+    from admin.app import create_app
+    from admin.registry import Agent
+
+    app, cfg, runner, servers, health = build_world(tmp_path)
+    cfg = replace(cfg, agents=(Agent("lili", "Lili", ("prod",)),))
+    client = TestClient(create_app(cfg, runner, health, http=servers, post=servers.post, background=False))
+    assert client.get("/api/agents/lili/prod/models", headers=AUTH).status_code == 200
+    for method, path in (("get", ""), ("post", "/save"), ("post", "/now")):
+        kw = {} if method == "get" else {"json": {"profile": "anthropic"}}
+        r = getattr(client, method)(f"/api/agents/lili/dev/models{path}", headers=AUTH, **kw)
+        assert r.status_code == 404, path
+    assert servers.commands == [] and "profile" not in _file(tmp_path, "dev")

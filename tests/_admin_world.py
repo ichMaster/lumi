@@ -68,6 +68,9 @@ class FakeServers:
         self.urls: list[str] = []
         self.posts: list[str] = []  # v5.2: every POST (only the probe route sends one)
         self.probe_fails: set[str] = set()  # v5.2: the instances whose model fails a probe
+        self.models: dict[str, dict] = {}  # v5.5: each instance's GET /v1/models answer (absent → 404)
+        self.commands: list[tuple[str, dict]] = []  # v5.5: each POST /v1/command's (instance, body)
+        self.busy: set[str] = set()  # v5.5: the instances whose turn holds the lock (a command → 409)
 
     def __call__(self, url: str, headers: dict):
         self.urls.append(url)
@@ -80,18 +83,29 @@ class FakeServers:
             return 200, {"model": "gemini-3.1-pro-preview", "provider": "gemini", "profile": "gemini",
                          "mood": "тиша", "theme": "calm", "session_id": "s1", "totals": {"turns": 4},
                          "extra_field_never_forwarded": "x"}, 10.0
+        if url.endswith("/v1/models"):  # v5.5: the model each role runs now, behind the token
+            if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
+                return 401, None, 10.0
+            return (200, self.models[name], 10.0) if name in self.models else (404, None, 10.0)
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
 
-    def post(self, url: str, headers: dict):
-        """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure)."""
+    def post(self, url: str, headers: dict, body: dict | None = None):
+        """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure); v5.5: ``POST
+        /v1/command`` (its line recorded, a busy instance → 409)."""
         self.posts.append(url)
         name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
         if name in self.down:
             return 0, None, 5000.0
-        if not url.endswith("/v1/probe"):
-            return 404, None, 5.0
         if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
             return 401, None, 5.0
+        if url.endswith("/v1/command"):
+            if name in self.busy:
+                return 409, {"detail": "busy"}, 5.0
+            self.commands.append((name, dict(body or {})))
+            return 200, {"handled": True, "result": {"text": f"switched by {(body or {}).get('line')}", "kind": "info",
+                                                     "confirm": None, "turn": None}, "state": {}}, 20.0
+        if not url.endswith("/v1/probe"):
+            return 404, None, 5.0
         if name in self.probe_fails:
             return 200, {"ok": False, "model": "gemini-3.1-pro-preview", "ms": 30000, "answer": "",
                          "error": "LLMError"}, 30000.0

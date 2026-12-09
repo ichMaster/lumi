@@ -290,6 +290,11 @@ One stream, `~/lumi/admin/audit.jsonl`, with a `source` on every entry, and the 
   can't be chosen; a role's options show each model's price from `core/pricing.yaml`.
   **Save** writes the setting as a plan (persisted, prod's confirmation, the restart); **now, until the restart**
   uses the existing commands through `POST /v1/command` for the roles they cover. Every switch is audited.
+  (Built in LUMI-362: "what the settings say" is `core.config`'s own resolution of the instance's files with an empty
+  environment; a difference is marked `runtime` — a switch until the restart — or `saved` — a change waiting for the
+  restart, always so outside the reply stack; "now" covers the profile (`/model-set`) and the reply (`/model`), every
+  other role changes by Save only; a Save writes `model.profile` or the role's own key, while the profiles' and
+  aliases' definitions stay in `core/models.yaml` and the instance's `models:` section.)
 
 ## v5.6 — her texts and the prompt
 

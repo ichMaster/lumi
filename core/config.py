@@ -14,6 +14,7 @@ in v0.9 behind the same ``LLMClient`` seam, so ``provider`` is reserved here.
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -676,7 +677,8 @@ class Config:
     openai_reasoning_summary: str = "auto"
 
 
-def load_config(*, load_env: bool = True, settings_dir: Path | None = None) -> Config:
+def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
+                environ: Mapping[str, str] | None = None) -> Config:
     """Build a :class:`Config` from the instance's settings (v2.9: ``settings.yaml`` + ``secrets.yaml``).
 
     Precedence, weakest → strongest (``core/settings.py``): the built-in default < ``.env`` (deprecated, warned)
@@ -685,10 +687,14 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None) -> C
     ``load_env=False`` reads the process environment only (the hermetic tests); an explicit ``settings_dir``
     reads that folder's files even then. A wrong value in a settings file raises
     :class:`core.settings.SettingsError` (a readable ``SystemExit``) naming the key and the allowed values.
+
+    ``environ`` (v5.5) stands in for the process environment — ``{}`` with ``load_env=False`` and a ``settings_dir``
+    reads an instance's files alone (the admin panel: what an instance's settings say, never the panel's own env).
     """
     from core import settings as _settings
 
-    _res = _settings.resolve(os.environ, folder=settings_dir, load_files=load_env or settings_dir is not None)
+    _res = _settings.resolve(os.environ if environ is None else environ, folder=settings_dir,
+                             load_files=load_env or settings_dir is not None)
     if load_env:
         _settings.export(_res)  # what load_dotenv() did: the SDKs, the probes and direct readers see the files
         _settings.warn_once(_res)

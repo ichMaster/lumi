@@ -22,6 +22,9 @@
     only (``/events`` too), and no secret value reaches a watcher's entry or its cursor file (``audit-watch.json``) —
     a secret changed outside the panel is named, never shown; (LUMI-360) nor ``/api/events``' deploy and change rows
     or ``/api/settings/{instance}``'s ``outside`` marks (keys and times only).
+14. (v5.5, LUMI-362) the models: the view names a provider's key as set or not, never its value; its GET reads only
+    the instance's ``GET /v1/models`` (never a POST); a model switch on prod unconfirmed, without the provider's key
+    or for a tier on another provider's client never reaches a file.
 """
 
 from __future__ import annotations
@@ -94,6 +97,12 @@ CALLS = [
     ("POST", "/api/alerts/rules/preview", {"rule": {"id": "x", "kind": "check", "scope": ["dev"]}}),
     ("POST", "/api/alerts/rules/apply", {"rule": {"id": "x", "kind": "check", "scope": ["dev"]}, "hash": "stale"}),
     ("POST", "/api/alerts/rules/any-check-red/off", None), ("POST", "/api/alerts/rules/any-check-red/on", None),
+    # v5.5 (LUMI-362) — the models: the view, a profile saved (dev; prod unconfirmed), a switch now and a refused one
+    ("GET", "/api/agents/lili/dev/models", None), ("GET", "/api/agents/lili/prod/models", None),
+    ("POST", "/api/agents/lili/dev/models/save", {"profile": "anthropic"}),
+    ("POST", "/api/agents/lili/prod/models/save", {"profile": "gemini"}),
+    ("POST", "/api/agents/lili/dev/models/now", {"profile": "anthropic"}),
+    ("POST", "/api/agents/lili/dev/models/now", {"role": "think", "provider": "anthropic", "model": "x"}),
     # v5.4 (LUMI-357) — the audit: its filters, its chain, its export (last, so the writes above are in it)
     ("GET", "/api/audit?source=panel&result=done&q=secret", None), ("GET", "/api/audit?instance=dev&limit=5", None),
     ("GET", "/api/audit?source=panel,outside&result=refused,failed", None), ("GET", "/api/events?hours=24", None),
@@ -140,6 +149,9 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/tools": "/api/agents/lili/tools",
                  "/api/agents/{agent}/{instance}/usage": "/api/agents/lili/prod/usage",
                  "/api/agents/{agent}/{instance}/tools": "/api/agents/lili/dev/tools",
+                 "/api/agents/{agent}/{instance}/models": "/api/agents/lili/dev/models",
+                 "/api/agents/{agent}/{instance}/models/save": "/api/agents/lili/dev/models/save",
+                 "/api/agents/{agent}/{instance}/models/now": "/api/agents/lili/dev/models/now",
                  "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000",
                  "/api/containers/{group}/{service}": "/api/containers/dev/server",
                  "/api/health/{instance}/probe": "/api/health/dev/probe",
@@ -189,6 +201,9 @@ def test_3_no_secret_in_any_response_or_the_audit_log(world):
     ("/api/sections/dev/schedule/apply", {"text": "- name: x\n  at: 19:00\n", "hashes": "@dev"}),
     ("/api/promote/apply", {"keys": ["memory.window"], "hashes": "@prod"}),
     ("/api/promote/apply", {"keys": ["server.token"], "hashes": "@prod", "confirm": "prod"}),
+    ("/api/agents/lili/prod/models/save", {"profile": "gemini"}),  # v5.5: prod unconfirmed
+    ("/api/agents/lili/dev/models/save", {"profile": "gemini"}),  # v5.5: dev has no Gemini key
+    ("/api/agents/lili/dev/models/save", {"role": "think", "provider": "gemini", "model": "gemini-2.5-flash"}),
 ])
 def test_4_an_invalid_stale_or_unconfirmed_write_never_reaches_a_file(world, path, body):
     client, _, cfg, _ = world
@@ -291,7 +306,8 @@ def test_8_v5_2_no_health_run_sample_or_get_route_calls_the_probe_or_posts_to_a_
     health.run_once()
     assert servers.posts == []
     assert not [u for u in servers.urls if "/v1/probe" in u]
-    assert {u.rsplit("/v1/", 1)[1] for u in servers.urls} <= {"health", "state"}  # only the two reads
+    # only the reads: the two of v2.10, and v5.5's models view (GET /v1/models — never the turn lock, no model call)
+    assert {u.rsplit("/v1/", 1)[1] for u in servers.urls} <= {"health", "state", "models"}
 
 
 def test_9_v5_3_no_secret_in_a_log_view_a_live_tail_or_a_download(tmp_path):

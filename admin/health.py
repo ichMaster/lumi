@@ -348,12 +348,15 @@ def urllib_http(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, 
     return status, data, (time.monotonic() - start) * 1000
 
 
-def urllib_post(url: str, headers: dict, *, timeout: float = 90.0) -> tuple[int, Any, float]:
-    """v5.2: a POST with no body → ``(status, json or None, elapsed ms)``; any failure → status 0. Only the model
-    probe's route uses it (the panel's one paid call)."""
+def urllib_post(url: str, headers: dict, *, timeout: float = 90.0, body: Any = None) -> tuple[int, Any, float]:
+    """v5.2: a POST → ``(status, json or None, elapsed ms)``; any failure → status 0. The model probe sends no body;
+    v5.5's switch "now" sends ``body`` as JSON (``POST /v1/command``)."""
     start = time.monotonic()
     try:
-        req = urllib.request.Request(url, data=b"", headers=headers, method="POST")
+        data = b"" if body is None else json.dumps(body).encode("utf-8")
+        if body is not None:
+            headers = {**headers, "Content-Type": "application/json"}
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(100_000)
             status = resp.status

@@ -43,6 +43,7 @@ def test_the_route_set_is_pinned(tmp_path):
         ("GET", "/v1/voice/{voice_id}"), ("POST", "/v1/voice"),  # v4.6: her voice — a line's audio, the switch
         ("WS", "/v1/dictation"),  # v4.7: dictation — the owner's audio in, the words out
         ("POST", "/v1/probe"),  # v5.2: the admin panel's model probe — owner only, one call
+        ("GET", "/v1/models"),  # v5.5: the model each role runs now — owner only, read-only
     }
 
 
@@ -1485,3 +1486,79 @@ def test_v52_state_agora_is_pinned_and_absent_with_the_space_off(tmp_path):
     state = agora_client(tmp_path / "on").get("/v1/state", headers=OWNER_AUTH).json()
     assert set(state["agora"]) == {"last_observe", "last_poll"}
     assert AGORA_API == 2  # the room's API is unchanged by v5.2
+
+
+# --- v5.5 LUMI-362: the model each role runs now — owner only, read-only, never the turn lock, no key -----------------
+
+
+MODEL_ROLES_PINNED = ["reply", "think", "mood", "housekeeping", "voice_register", "tool_step", "room", "web_lookup",
+                      "pictures", "embeddings", "voice", "recognition"]
+
+
+def _models_core(tmp_path, **kw):
+    return Core(llm=MockLLMClient(states={"reply": "так", "emotion": "calm", "intensity": 0.5}),
+                repository=JsonRepository(tmp_path / "s.json"), canon="C", model="m", **kw)
+
+
+def _models_config(**kw):
+    from core.config import Config
+
+    return Config(provider="anthropic", model="m", api_key="sk-ant-CONTRACT-KEY", gemini_api_key="g-CONTRACT-KEY",
+                  elevenlabs_api_key="el-CONTRACT-KEY", deepgram_api_key="dg-CONTRACT-KEY", server_token=TOKEN, **kw)
+
+
+def test_v55_models_shape_and_the_twelve_roles(tmp_path):
+    cfg = _models_config(web_lookup=True, web_lookup_model="gemini-2.5-flash", stt_provider="deepgram")
+    client = TestClient(create_app(_models_core(tmp_path, model_think="t"), token=TOKEN, env="dev", version="5.5.0",
+                                   config=cfg))
+    out = client.get("/v1/models", headers=AUTH).json()
+    assert set(out) == {"profile", "roles"}
+    assert [r["role"] for r in out["roles"]] == MODEL_ROLES_PINNED
+    assert all(set(r) == {"role", "provider", "model", "on"} for r in out["roles"])
+    by = {r["role"]: r for r in out["roles"]}
+    assert by["reply"]["model"] == "m" and by["think"]["model"] == "t"
+    assert by["web_lookup"] == {"role": "web_lookup", "provider": "gemini", "model": "gemini-2.5-flash", "on": True}
+    assert by["recognition"]["model"] == "nova-3"  # the provider's default, named when unset
+    assert by["room"]["on"] is False  # the space is off here
+
+
+def test_v55_models_never_carry_a_key_or_a_token(tmp_path):
+    client = TestClient(create_app(_models_core(tmp_path), token=TOKEN, env="dev", version="5.5.0",
+                                   config=_models_config()))
+    raw = client.get("/v1/models", headers=AUTH).text
+    assert "CONTRACT-KEY" not in raw and TOKEN not in raw
+
+
+def test_v55_models_are_the_owners_only(tmp_path):
+    from tests._agora_world import OWNER_AUTH, ROOM_AUTH, agora_client
+
+    assert _client(tmp_path).get("/v1/models").status_code == 401
+    room = agora_client(tmp_path / "room")
+    assert room.get("/v1/models", headers=ROOM_AUTH).status_code == 403  # the room never reads her models
+    assert room.get("/v1/models", headers=OWNER_AUTH).status_code == 200
+
+
+def test_v55_models_never_wait_for_the_turn_lock(tmp_path):
+    client = _client(tmp_path)
+    service = client.app.state.service
+    assert service.lock.acquire(timeout=1)  # a turn that runs for minutes holds it
+    try:
+        assert client.get("/v1/models", headers=AUTH).status_code == 200
+    finally:
+        service.lock.release()
+
+
+def test_v55_a_runtime_switch_shows_in_the_reply_stack_at_once(tmp_path):
+    from core.config import DEFAULT_MODEL_PROFILES
+
+    def factory(provider, model):
+        return MockLLMClient(states={"reply": "так", "emotion": "calm", "intensity": 0.5})
+
+    core = _models_core(tmp_path, llm_factory=factory, model_profiles=DEFAULT_MODEL_PROFILES)
+    client = TestClient(create_app(core, token=TOKEN, env="dev", version="5.5.0"))
+    assert client.post("/v1/command", json={"line": "/model-set gemini"}, headers=AUTH).status_code == 200
+    out = client.get("/v1/models", headers=AUTH).json()
+    by = {r["role"]: r for r in out["roles"]}
+    assert out["profile"] == "gemini"
+    assert by["reply"] == {"role": "reply", "provider": "gemini", "model": "gemini-3.1-pro-preview", "on": True}
+    assert by["housekeeping"]["model"] == "gemini-2.5-flash-lite"

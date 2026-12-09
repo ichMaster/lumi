@@ -141,6 +141,10 @@ def provider_of(stt: object) -> str:
     return type(stt).__name__.lower()
 
 
+# The model each provider uses when ``dictation.stt_model`` is unset (v5.5: ``GET /v1/models`` names it).
+DEFAULT_STT_MODELS: dict[str, str] = {"deepgram": "nova-3", "elevenlabs": "scribe_v1", "whisper": "base"}
+
+
 def build_stt(provider: str, *, api_key: str = "", model: str = "") -> STT:
     """Pick an STT adapter by provider name (``deepgram`` / ``elevenlabs`` / ``whisper`` / ``mock``).
 
@@ -148,11 +152,11 @@ def build_stt(provider: str, *, api_key: str = "", model: str = "") -> STT:
     """
     name = (provider or "").strip().lower()
     if name == "deepgram":
-        return DeepgramSTT(api_key, model=model or "nova-3")
+        return DeepgramSTT(api_key, model=model or DEFAULT_STT_MODELS["deepgram"])
     if name == "elevenlabs":
-        return ElevenLabsScribeSTT(api_key, model=model or "scribe_v1")
+        return ElevenLabsScribeSTT(api_key, model=model or DEFAULT_STT_MODELS["elevenlabs"])
     if name == "whisper":
-        return WhisperSTT(model=model or "base")
+        return WhisperSTT(model=model or DEFAULT_STT_MODELS["whisper"])
     if name == "mock":
         return MockSTT()
     raise ValueError(f"unknown STT provider: {provider!r}")

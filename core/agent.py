@@ -947,6 +947,14 @@ class Core:
         reply-only ``/model`` swap."""
         return self._active_profile
 
+    def model_roles(self) -> dict[str, str | None]:
+        """v5.5 (LUMI-362): the model each role of the reply stack runs **now**, as :meth:`_model_for` resolves it
+        (its provider guard included) — ``{profile, provider, reply, think, mood, housekeeping, voice}``. Read-only:
+        no call, no lock; a ``/model-set`` or ``/model`` switch shows here at once."""
+        return {"profile": self._active_profile, "provider": self._active_provider, "reply": self._model,
+                "think": self._model_for("think"), "mood": self._model_for("mood"),
+                "housekeeping": self._model_for("housekeeping"), "voice": self._model_for("voice")}
+
     @property
     def model_profiles(self) -> dict[str, ModelProfile]:
         """A copy of the configured profiles (for the /model-set listing)."""

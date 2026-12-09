@@ -70,6 +70,7 @@ from core.llm import LLMError
 from core.thoughts import THOUGHT_PAGE_MAX, parse_directive
 from core.user import may_read_journal
 from server.dictation import DictationSetup, relay
+from server.models import models_answer
 from server.voice import (
     AUTO,
     VOICE_ID_RE,
@@ -697,7 +698,8 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
                version: str | None = None, on_new_session: Callable[[], None] | None = None,
                outbox: Outbox | None = None, space: Any = None, room_token: str | None = None,
                thumbs_dir: Path | None = None, actions_log: Path | None = None,
-               voice: VoiceSetup | None = None, dictation: DictationSetup | None = None) -> FastAPI:
+               voice: VoiceSetup | None = None, dictation: DictationSetup | None = None,
+               config: Any = None) -> FastAPI:
     """The v1 app around an injected core (a mock model in tests). ``token`` is required.
 
     ``on_new_session`` runs in the background after ``/v1/session/new`` (the ambient re-snapshot, as the
@@ -709,7 +711,10 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
     ``403`` elsewhere). Without ``space`` the app is today's, route for route.
 
     v4.2: ``thumbs_dir`` is the thumbnail cache (``<data root>/cache/thumbs``; the user's folder below it), outside her
-    sandbox. ``None`` → the thumbnail route answers 404 and ``features.gallery`` is false."""
+    sandbox. ``None`` → the thumbnail route answers 404 and ``features.gallery`` is false.
+
+    v5.5: ``config`` is the config the server started with — ``GET /v1/models`` reads the roles outside the reply stack
+    from it (``None`` → those roles unknown and off)."""
     if not token:
         raise ValueError("LUMI_SERVER_TOKEN is required to serve")
     if space is not None and (not room_token or room_token == token):
@@ -792,6 +797,18 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
                 return core.probe_model()
         finally:
             probe_lock.release()
+
+    # --- v5.5 LUMI-362: the model each role runs now — owner only, read-only, never the turn lock, no model call ---
+    @app.get("/v1/models", dependencies=guarded)
+    def models() -> JSONResponse:
+        """``{profile, roles: [{role, provider, model, on}]}`` (:func:`models_answer`): a ``/model-set`` or ``/model``
+        switch shows in the reply stack at once; the other roles are the server's start config."""
+        roles = getattr(core, "model_roles", None)
+        if not callable(roles):
+            raise HTTPException(status_code=404, detail="the models are not served")
+        voice_on = service.voice_switch is not None and service.voice_switch.view()["enabled"]
+        return JSONResponse(models_answer(roles(), config, room=space is not None, voice=voice_on,
+                                          dictation=dictation is not None), headers=FILES_JSON_HEADERS)
 
     # --- v4.1 LUMI-302: her sandbox for the window's views — read-only, never the turn lock, never a model call ---
     def _files_root() -> Path:

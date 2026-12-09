@@ -39,6 +39,7 @@ from admin import health as hl
 from admin import history as hs
 from admin import incidents as ic
 from admin import logs as lg
+from admin import models as md
 from admin import readers as rd
 from admin import rules as rl
 from admin import samples as sm
@@ -655,6 +656,97 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def agent_instance_tools(agent: str, instance: str, range: str = "30d", tool: str | None = None) -> dict:  # noqa: A002
         return us.tools_view(rollups, agent_instance_or_404(agent, instance), range_name=range_or_422(range),
                              tool=tool)
+
+    # --- v5.5: the models (LUMI-362) — what runs now beside what the settings say; a switch saved or until the restart
+
+    def models_of(inst: rd.Instance) -> dict:
+        """The Models view of one instance: its ``GET /v1/models`` (its token, read here and never returned), its
+        settings as it would boot with them, its keys (set or not), whether its settings changed since its start."""
+        running, error = None, None
+        token = rd.server_token(inst)
+        if not token:
+            error = f"{inst.name} has no server.token"
+        else:
+            status, body, _ms = http(f"{inst.url.rstrip('/')}/v1/models", {"Authorization": f"Bearer {token}"})
+            if status == 200 and isinstance(body, dict):
+                running = body
+            else:
+                error = f"HTTP {status}" if status else "unreachable"
+        conf, problem = md.settings_config(inst.root)
+        try:
+            started = (runner.list(inst.name).get("server") or {}).get("started_at")
+        except Exception:  # noqa: BLE001 — Docker unreadable: the start is unknown
+            started = None
+        return md.view(inst.name, running, conf, keys=md.keys_set(inst.root), problem=problem, error=error,
+                       saved_since_start=md.saved_since_start(inst.root, started))
+
+    def switch_args(payload: Any) -> dict[str, str | None]:
+        return {k: _str(payload, k) for k in ("profile", "role", "provider", "model")}
+
+    def switch_target(args: dict[str, str | None], alias: str | None = None) -> str:
+        if args.get("profile"):
+            return f"profile {args['profile']}"
+        if alias:
+            return f"reply {alias}"
+        return f"{args.get('role') or '?'} {args.get('provider') or ''}:{args.get('model') or ''}".strip()
+
+    @app.get("/api/agents/{agent}/{instance}/models", dependencies=guarded)
+    def agent_models(agent: str, instance: str) -> dict:
+        return scrub(models_of(agent_instance_or_404(agent, instance)[0]))
+
+    @app.post("/api/agents/{agent}/{instance}/models/save", dependencies=guarded)
+    def agent_models_save(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """A profile or one role's model saved as a v2.11 plan: prod's typed ``prod``, the history, the audit, the
+        restart the instance needs. A provider without a key, an unknown profile or a role's wrong provider → 409."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        args = switch_args(payload)
+
+        def build() -> ed.Plan:
+            conf, problem = md.settings_config(inst.root)
+            if conf is None:
+                raise ed.EditError(problem or "the settings can't be read")
+            return ed.plan_settings(inst.root, md.save_changes(conf, md.keys_set(inst.root), **args))
+
+        return write(inst, "model save", switch_target(args), _str(payload, "confirm"), build,
+                     _dict(payload, "hashes") or None)
+
+    @app.post("/api/agents/{agent}/{instance}/models/now", dependencies=guarded)
+    def agent_models_now(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """A switch until the restart: ``/model-set <profile>`` or ``/model <target>`` through the instance's ``POST
+        /v1/command`` (its token, read here). The reply stack only — another role is a 422 ("only Save changes it");
+        prod needs the typed ``prod``; a running turn's ``409 busy`` passes through. Audited as ``model now``."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        args, alias = switch_args(payload), _str(payload, "alias")
+        args["role"] = args["role"] or "reply"  # `{provider, model}` alone switches the reply
+        target = switch_target(args, alias)
+        try:
+            ed.check_confirm(inst.name, _str(payload, "confirm"), "a model switch")
+            conf, _problem = md.settings_config(inst.root)
+            line = md.now_line(conf, md.keys_set(inst.root), alias=alias, **args)
+        except md.ModelsError as exc:
+            record("model now", inst.name, target, f"refused: {exc}")
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except ed.EditError as exc:
+            record("model now", inst.name, target, f"refused: {exc}")
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        token = rd.server_token(inst)
+        if not token:
+            record("model now", inst.name, target, "refused: no server.token")
+            raise HTTPException(status_code=409, detail=f"{inst.name} has no server.token to switch with")
+        status, body, _ms = post(f"{inst.url.rstrip('/')}/v1/command",
+                                 {"Authorization": f"Bearer {token}", "X-Lumi-Client": "admin"}, body={"line": line})
+        if status == 409:
+            record("model now", inst.name, target, "refused: busy")
+            raise HTTPException(status_code=409, detail=f"{inst.name} is busy — a turn is running; try again")
+        if status != 200 or not isinstance(body, dict):
+            why = f"HTTP {status}" if status else "unreachable"
+            record("model now", inst.name, target, f"failed: {why}")
+            raise HTTPException(status_code=502, detail=f"{inst.name} didn't take the switch ({why})")
+        result = body.get("result") if isinstance(body.get("result"), dict) else {}
+        text = redact_all(str(result.get("text") or ""))[:400]
+        ok = body.get("handled") is True and result.get("kind") not in ("warning", "error")
+        record("model now", inst.name, target, "done" if ok else f"failed: {text[:120]}")
+        return {"ok": ok, "line": line, "kind": result.get("kind"), "text": text, "until": "the restart"}
 
     # --- v5.3: the log explorer (LUMI-352) — every log on the box, merged, filtered, followed ---------------------
 
