@@ -419,3 +419,22 @@ def test_v5_4_review_3_a_rollback_without_its_outcome_hides_container_changes_45
     watchers.run()
     assert [(r["action"], r["target"], r["result"]) for r in rows(audit, source="agent")] == [
         ("rollback", "v5.3.1", "failed: no outcome in the deploy log")]  # the next one still closes it
+
+
+def test_v5_4_review_4_a_shorter_actions_file_is_seeded_at_its_end_and_a_missing_one_read_from_its_start(tmp_path):
+    watchers, cfg, _runner, audit, _clock = world(tmp_path)
+    actions = cfg.instances[0].data / "actions.jsonl"
+    line = lambda minute, path: json.dumps({"ts": f"2026-11-10T14:{minute:02d}:00+02:00",  # noqa: E731
+                                            "action": "upload", "path": path})
+    watchers.run()
+    append(actions, line(40, "a.md"), line(41, "b.md"), line(42, "c.md"))
+    watchers.run()
+    actions.write_text(line(30, "old.md") + "\n", encoding="utf-8")  # her data root restored from an older archive
+    watchers.run()
+    append(actions, line(45, "d.md"))
+    watchers.run()
+    actions.unlink()  # gone, then a new file
+    watchers.run()
+    append(actions, line(50, "e.md"))
+    watchers.run()
+    assert [r["target"] for r in rows(audit, source="window")] == ["a.md", "b.md", "c.md", "d.md", "e.md"]

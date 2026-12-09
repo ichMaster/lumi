@@ -492,7 +492,10 @@ class Watchers:
             read = new_lines(path, int(cursors[inst.name] or 0))
             if read is None:
                 continue
-            lines, offset, _restarted = read
+            lines, offset, restarted = read
+            if restarted:  # shorter than its cursor: her data restored from an archive — the restore is the event,
+                cursors[inst.name] = _size(path)  # not its old actions (a missing file: 0, its new lines are new)
+                continue
             agent = self._agent_of(inst.name)
             for raw, end in lines:
                 try:
