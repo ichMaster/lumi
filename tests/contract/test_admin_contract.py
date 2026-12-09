@@ -25,6 +25,10 @@
 14. (v5.5, LUMI-362) the models: the view names a provider's key as set or not, never its value; its GET reads only
     the instance's ``GET /v1/models`` (never a POST); a model switch on prod unconfirmed, without the provider's key
     or for a tier on another provider's client never reaches a file.
+15. (v5.5, LUMI-363) the schedule: its GET reads only the instance's ``GET /v1/schedule`` (never a POST, never the
+    turn lock); a row saved, reset or copied on prod unconfirmed, or an invalid row (an unquoted time, an unknown
+    directive, a cron row in the form) never reaches a file; "run now" posts ``/v1/directive`` only from its button —
+    never a data root, so the row's ``schedule.state`` is never stamped.
 """
 
 from __future__ import annotations
@@ -38,6 +42,8 @@ from fastapi.testclient import TestClient
 from tests._admin_world import AUTH, all_secret_values, build_world
 
 SET_SECRET = "tok-SET-BY-THE-PANEL-SECRET-4321"
+# v5.5 (LUMI-363): a row the Schedule view's form adds
+NEW_ROW = {"name": "night-muse", "directive": "think", "show": False, "enabled": True, "kind": "idle", "idle": "40m"}
 CALLS = [
     ("GET", "/api/overview", None), ("GET", "/api/health", None), ("GET", "/api/services", None),
     ("POST", "/api/services/dev/server/restart", {}), ("POST", "/api/services/prod/server/restart", {}),
@@ -103,6 +109,16 @@ CALLS = [
     ("POST", "/api/agents/lili/prod/models/save", {"profile": "gemini"}),
     ("POST", "/api/agents/lili/dev/models/now", {"profile": "anthropic"}),
     ("POST", "/api/agents/lili/dev/models/now", {"role": "think", "provider": "anthropic", "model": "x"}),
+    # v5.5 (LUMI-363) — the schedule: the view, a preview, a row saved (dev; prod unconfirmed), reset, copy, run now
+    ("GET", "/api/agents/lili/dev/schedule", None), ("GET", "/api/agents/lili/prod/schedule", None),
+    ("POST", "/api/agents/lili/dev/schedule/preview", {"row": NEW_ROW}),
+    ("POST", "/api/agents/lili/dev/schedule/save", {"row": NEW_ROW, "preview": True}),
+    ("POST", "/api/agents/lili/dev/schedule/save", {"row": NEW_ROW}),
+    ("POST", "/api/agents/lili/prod/schedule/save", {"row": NEW_ROW}),
+    ("POST", "/api/agents/lili/dev/schedule/reset", {"name": NEW_ROW["name"]}),
+    ("POST", "/api/agents/lili/dev/schedule/copy", {"name": "catchup"}),
+    ("POST", "/api/agents/lili/dev/schedule/catchup/run", {}),
+    ("POST", "/api/agents/lili/prod/schedule/catchup/run", {}),
     # v5.4 (LUMI-357) — the audit: its filters, its chain, its export (last, so the writes above are in it)
     ("GET", "/api/audit?source=panel&result=done&q=secret", None), ("GET", "/api/audit?instance=dev&limit=5", None),
     ("GET", "/api/audit?source=panel,outside&result=refused,failed", None), ("GET", "/api/events?hours=24", None),
@@ -152,6 +168,12 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/{instance}/models": "/api/agents/lili/dev/models",
                  "/api/agents/{agent}/{instance}/models/save": "/api/agents/lili/dev/models/save",
                  "/api/agents/{agent}/{instance}/models/now": "/api/agents/lili/dev/models/now",
+                 "/api/agents/{agent}/{instance}/schedule": "/api/agents/lili/dev/schedule",
+                 "/api/agents/{agent}/{instance}/schedule/preview": "/api/agents/lili/dev/schedule/preview",
+                 "/api/agents/{agent}/{instance}/schedule/save": "/api/agents/lili/dev/schedule/save",
+                 "/api/agents/{agent}/{instance}/schedule/reset": "/api/agents/lili/dev/schedule/reset",
+                 "/api/agents/{agent}/{instance}/schedule/copy": "/api/agents/lili/dev/schedule/copy",
+                 "/api/agents/{agent}/{instance}/schedule/{name}/run": "/api/agents/lili/dev/schedule/catchup/run",
                  "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000",
                  "/api/containers/{group}/{service}": "/api/containers/dev/server",
                  "/api/health/{instance}/probe": "/api/health/dev/probe",
@@ -204,6 +226,14 @@ def test_3_no_secret_in_any_response_or_the_audit_log(world):
     ("/api/agents/lili/prod/models/save", {"profile": "gemini"}),  # v5.5: prod unconfirmed
     ("/api/agents/lili/dev/models/save", {"profile": "gemini"}),  # v5.5: dev has no Gemini key
     ("/api/agents/lili/dev/models/save", {"role": "think", "provider": "gemini", "model": "gemini-2.5-flash"}),
+    ("/api/agents/lili/prod/schedule/save", {"row": NEW_ROW}),  # v5.5 LUMI-363: prod unconfirmed
+    ("/api/agents/lili/prod/schedule/reset", {"name": "catchup"}),
+    ("/api/agents/lili/dev/schedule/copy", {"name": "catchup"}),  # the write is prod's: unconfirmed
+    ("/api/agents/lili/dev/schedule/save", {"row": NEW_ROW | {"kind": "at", "idle": None, "at": "25:00"}}),
+    ("/api/agents/lili/dev/schedule/save", {"row": NEW_ROW | {"directive": "dance"}}),
+    ("/api/agents/lili/dev/schedule/save", {"row": NEW_ROW | {"kind": "cron", "cron": "0 8 * * *"}}),
+    ("/api/agents/lili/dev/schedule/save", {"row": NEW_ROW, "hashes": {"settings.yaml": "stale"}}),
+    ("/api/agents/lili/prod/schedule/catchup/run", {}),  # a run on prod unconfirmed
 ])
 def test_4_an_invalid_stale_or_unconfirmed_write_never_reaches_a_file(world, path, body):
     client, _, cfg, _ = world
@@ -306,8 +336,10 @@ def test_8_v5_2_no_health_run_sample_or_get_route_calls_the_probe_or_posts_to_a_
     health.run_once()
     assert servers.posts == []
     assert not [u for u in servers.urls if "/v1/probe" in u]
-    # only the reads: the two of v2.10, and v5.5's models view (GET /v1/models — never the turn lock, no model call)
-    assert {u.rsplit("/v1/", 1)[1] for u in servers.urls} <= {"health", "state", "models"}
+    # only the reads: the two of v2.10, and v5.5's models and schedule views (GET /v1/models, GET /v1/schedule —
+    # never the turn lock, no model call)
+    assert {u.rsplit("/v1/", 1)[1] for u in servers.urls} <= {"health", "state", "models", "schedule"}
+    assert [u for u in servers.urls if u.endswith("/v1/schedule")]  # the schedule's GET really read it
 
 
 def test_9_v5_3_no_secret_in_a_log_view_a_live_tail_or_a_download(tmp_path):

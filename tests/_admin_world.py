@@ -71,6 +71,8 @@ class FakeServers:
         self.models: dict[str, dict] = {}  # v5.5: each instance's GET /v1/models answer (absent → 404)
         self.commands: list[tuple[str, dict]] = []  # v5.5: each POST /v1/command's (instance, body)
         self.busy: set[str] = set()  # v5.5: the instances whose turn holds the lock (a command → 409)
+        self.schedules: dict[str, dict] = {}  # v5.5 (LUMI-363): each GET /v1/schedule answer (absent → 404, off)
+        self.directives: list[tuple[str, dict]] = []  # v5.5 (LUMI-363): each POST /v1/directive's (instance, body)
 
     def __call__(self, url: str, headers: dict):
         self.urls.append(url)
@@ -87,11 +89,15 @@ class FakeServers:
             if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
                 return 401, None, 10.0
             return (200, self.models[name], 10.0) if name in self.models else (404, None, 10.0)
+        if url.endswith("/v1/schedule"):  # v5.5 (LUMI-363): her timetable as the running scheduler sees it
+            if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
+                return 401, None, 10.0
+            return (200, self.schedules[name], 10.0) if name in self.schedules else (404, None, 10.0)
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
 
     def post(self, url: str, headers: dict, body: dict | None = None):
         """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure); v5.5: ``POST
-        /v1/command`` (its line recorded, a busy instance → 409)."""
+        /v1/command`` and ``POST /v1/directive`` (their bodies recorded, a busy instance → 409)."""
         self.posts.append(url)
         name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
         if name in self.down:
@@ -104,6 +110,15 @@ class FakeServers:
             self.commands.append((name, dict(body or {})))
             return 200, {"handled": True, "result": {"text": f"switched by {(body or {}).get('line')}", "kind": "info",
                                                      "confirm": None, "turn": None}, "state": {}}, 20.0
+        if url.endswith("/v1/directive"):  # v5.5 (LUMI-363): a row run once — the mock model's thought
+            if name in self.busy:
+                return 409, {"detail": "busy"}, 5.0
+            self.directives.append((name, dict(body or {})))
+            line = str((body or {}).get("line") or "")
+            return 200, {"is_directive": True, "mode": "open" if line.split(" ", 1)[0].endswith("!") else "silent",
+                         "saved_to": None, "thought": {"kind": "catchup", "text": "Тиха думка про новини.",
+                                                       "emotion": "calm", "when": "2026-11-10T15:00"},
+                         "state": {}}, 900.0
         if not url.endswith("/v1/probe"):
             return 404, None, 5.0
         if name in self.probe_fails:

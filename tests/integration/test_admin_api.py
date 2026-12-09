@@ -821,3 +821,195 @@ def test_v5_5_the_models_of_an_instance_outside_the_agent_are_a_404(tmp_path):
         r = getattr(client, method)(f"/api/agents/lili/dev/models{path}", headers=AUTH, **kw)
         assert r.status_code == 404, path
     assert servers.commands == [] and "profile" not in _file(tmp_path, "dev")
+
+
+# --- v5.5 LUMI-363: the schedule — the rows, a row saved as a plan, reset, copied to prod, run once ----------------
+
+
+def _form(client, instance: str, name: str, **change) -> dict:
+    """A row of the Schedule view as its form sends it, with the owner's ``change``."""
+    view = client.get(f"/api/agents/lili/{instance}/schedule", headers=AUTH).json()
+    row = next(r for r in view["rows"] if r["name"] == name)
+    form = {"name": name, "directive": row["directive"], "seeds": row["seeds"], "topic": row["topic"],
+            "show": row["show"], "enabled": row["enabled"]} | row["form"]
+    return form | change
+
+
+def _merged(tmp_path, instance: str, name: str) -> dict:
+    """The row ``name`` as the instance would run it: its settings' ``schedule:`` over the authored file."""
+    from core import schedule as sc
+    from core import settings as st
+    from core.config import DEFAULT_SCHEDULE_PATH
+
+    sections = st.parse_mapping(_file(tmp_path, instance), "settings.yaml") or {}
+    return next(r for r in sc.merged_rows(DEFAULT_SCHEDULE_PATH, sections.get("schedule") or [])
+                if r.get("name") == name)
+
+
+def test_v5_5_the_schedule_joins_what_runs_now_and_the_firing_line(models_world):
+    from tests._admin_world import all_secret_values
+
+    client, _runner, servers, tmp_path = models_world
+    servers.schedules["dev"] = {"now": "2026-11-10T15:00", "quiet_hours": [1, 8], "day_cap": 24, "fired_today": 2,
+                                "entries": [{"name": "catchup", "last_fired": "2026-11-10T14:30",
+                                             "next_due": "2026-11-10T17:30"}]}
+    with open(tmp_path / "dev" / "data" / "lumi.log", "a", encoding="utf-8") as f:
+        f.write("2026-11-10 14:30:20,000 INFO lumi.schedule: fired catchup → shown\n")
+    r = client.get("/api/agents/lili/dev/schedule", headers=AUTH)
+    assert r.status_code == 200
+    view = r.json()
+    assert view["served"] is True and view["reachable"] is True and view["quiet_hours"] == [1, 8]
+    catchup = next(r for r in view["rows"] if r["name"] == "catchup")
+    assert catchup["mark"] == "authored" and catchup["last_fired"] == "2026-11-10T14:30"
+    assert catchup["outcome"] == {"at": "2026-11-10T14:30:20", "result": "shown"}
+    assert catchup["next_due"] == "2026-11-10T17:30" and catchup["next"][0] == "2026-11-10T17:30"
+    assert [s["key"] for s in view["settings"]] == ["scheduler.enabled", "thoughts.quiet_hours", "scheduler.day_cap",
+                                                   "thoughts.spoken_ratio"]
+    assert view["hashes"] == client.get("/api/settings/dev", headers=AUTH).json()["hashes"]
+    assert not any(v in r.text for v in all_secret_values())
+    assert servers.posts == []  # a read: GET /v1/schedule only
+    prod = client.get("/api/agents/lili/prod/schedule", headers=AUTH).json()  # its scheduler not served here
+    assert prod["served"] is False and prod["reachable"] is True and prod["rows"]
+
+
+def test_v5_5_a_row_edited_in_the_form_is_a_plan_the_scheduler_runs_after_the_restart(models_world):
+    client, _runner, _servers, tmp_path = models_world
+    form = _form(client, "dev", "catchup", every="2h", between=["09:00", "22:00"])
+    preview = client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH, json={"row": form}).json()
+    assert preview["ok"] is True and preview["words"] == "every 2 h between 09:00 and 22:00"
+    assert len(preview["next"]) == 5 and preview["next"][0] == "2026-11-10T15:00"
+    assert "+  every: 2h" in preview["diff"] and preview["changes"] == {"schedule": "(section edited)"}
+    assert "schedule:" not in _file(tmp_path, "dev")  # a preview writes nothing
+    r = client.post("/api/agents/lili/dev/schedule/save", headers=AUTH, json={"row": form, "preview": True})
+    assert r.status_code == 200 and r.json()["diff"] == preview["diff"] and "schedule:" not in _file(tmp_path, "dev")
+    r = client.post("/api/agents/lili/dev/schedule/save", headers=AUTH, json={"row": form})
+    assert r.status_code == 200, r.text
+    assert r.json()["changes"] == {"schedule": "(section edited)"}
+    assert r.json()["restarted"]["server"] == "restarted"  # the scheduler reads its rows at the start
+    merged = _merged(tmp_path, "dev", "catchup")
+    assert merged["every"] == "2h" and merged["between"] == "09:00-22:00" and merged["topic"]  # the rest authored
+    row = next(x for x in client.get("/api/agents/lili/dev/schedule", headers=AUTH).json()["rows"]
+               if x["name"] == "catchup")
+    assert row["mark"] == "changed here" and row["words"] == "every 2 h between 09:00 and 22:00"
+    assert client.get("/api/history/dev", headers=AUTH).json()["entries"][0]["changes"] == {
+        "schedule": "(section edited)"}
+    entry = _audit(client)[0]
+    assert (entry["action"], entry["instance"], entry["target"], entry["result"]) == (
+        "schedule save", "dev", "catchup", "done")
+
+
+def test_v5_5_the_preview_starts_from_the_last_firing_the_scheduler_will_start_from(models_world):
+    """schedule.state is keyed by the row's directive, trigger, topic and seeds: a row whose trigger stays keeps its
+    last firing after the save's restart; a changed trigger starts afresh — the preview says the same."""
+    import json
+
+    from admin import schedule as sd
+
+    client, _runner, _servers, tmp_path = models_world
+    catchup = _form(client, "dev", "catchup")
+    entry = sd.entry_of(sd.merged_row("catchup", sd.authored_rows(), []))
+    (tmp_path / "dev" / "data" / "schedule.state").write_text(
+        json.dumps({entry.id: "2026-11-10T14:30:00+02:00"}), encoding="utf-8")
+    kept = client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH,
+                       json={"row": catchup | {"show": not catchup["show"]}}).json()
+    assert kept["ok"] is True and kept["next"][0] == "2026-11-10T17:30"  # 14:30 + 3 h
+    changed = client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH,
+                          json={"row": catchup | {"every": "2h"}}).json()
+    assert changed["next"][0] == "2026-11-10T15:00"  # a new id: never fired, so due now
+
+
+def test_v5_5_an_invalid_row_is_refused_with_its_reason_and_nothing_is_written(models_world):
+    client, _runner, _servers, tmp_path = models_world
+    before = _file(tmp_path, "dev")
+    for change, reason in (({"every": "10x"}, "every: `10x`"), ({"directive": "dance"}, "directive `dance`"),
+                           ({"kind": "cron"}, "kind: `cron`")):
+        form = _form(client, "dev", "catchup", **change)
+        preview = client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH, json={"row": form}).json()
+        assert preview["ok"] is False and any(reason in p for p in preview["problems"]), preview
+        r = client.post("/api/agents/lili/dev/schedule/save", headers=AUTH, json={"row": form})
+        assert r.status_code == 409 and reason in r.json()["detail"]
+    assert _file(tmp_path, "dev") == before
+    assert {a["result"].split(":")[0] for a in _audit(client)} == {"refused"}
+
+
+def test_v5_5_a_prod_row_needs_prod_then_a_reset_takes_it_back_to_the_authored_one(models_world):
+    client, _runner, _servers, tmp_path = models_world
+    form = _form(client, "prod", "morning-touch", at="07:30", enabled=True)
+    before = _file(tmp_path, "prod")
+    r = client.post("/api/agents/lili/prod/schedule/save", headers=AUTH, json={"row": form})
+    assert r.status_code == 409 and "type 'prod'" in r.json()["detail"] and _file(tmp_path, "prod") == before
+    r = client.post("/api/agents/lili/prod/schedule/save", headers=AUTH, json={"row": form, "confirm": "prod"})
+    assert r.status_code == 200 and _merged(tmp_path, "prod", "morning-touch")["at"] == "07:30"
+    r = client.post("/api/agents/lili/prod/schedule/reset", headers=AUTH, json={"name": "morning-touch"})
+    assert r.status_code == 409  # prod: the typed confirmation again
+    r = client.post("/api/agents/lili/prod/schedule/reset", headers=AUTH,
+                    json={"name": "morning-touch", "preview": True})
+    assert r.status_code == 200 and "-  at: 07:30" in r.json()["diff"].replace("'", "")  # the diff, nothing written
+    r = client.post("/api/agents/lili/prod/schedule/reset", headers=AUTH,
+                    json={"name": "morning-touch", "confirm": "prod"})
+    assert r.status_code == 200
+    assert "schedule:" not in _file(tmp_path, "prod")  # gone from the instance's overrides
+    row = next(x for x in client.get("/api/agents/lili/prod/schedule", headers=AUTH).json()["rows"]
+               if x["name"] == "morning-touch")
+    assert row["mark"] == "authored"
+    r = client.post("/api/agents/lili/prod/schedule/reset", headers=AUTH,
+                    json={"name": "morning-touch", "confirm": "prod"})
+    assert r.status_code == 409 and "nothing to reset" in r.json()["detail"]
+    assert client.post("/api/agents/lili/prod/schedule/reset", headers=AUTH,
+                       json={"name": "no-such-row", "confirm": "prod"}).status_code == 404
+
+
+def test_v5_5_a_row_added_here_and_reset_is_removed_and_says_so(models_world):
+    client, _runner, _servers, _tmp_path = models_world
+    form = {"name": "night-muse", "directive": "think", "topic": "", "show": False, "enabled": True, "kind": "idle",
+            "idle": "40m"}
+    assert client.post("/api/agents/lili/dev/schedule/save", headers=AUTH, json={"row": form}).status_code == 200
+    row = next(x for x in client.get("/api/agents/lili/dev/schedule", headers=AUTH).json()["rows"]
+               if x["name"] == "night-muse")
+    assert row["mark"] == "added here" and row["words"] == "40 min after you go quiet"
+    r = client.post("/api/agents/lili/dev/schedule/reset", headers=AUTH, json={"name": "night-muse"})
+    assert r.status_code == 200 and any("removes it" in n for n in r.json()["notes"])
+    names = [x["name"] for x in client.get("/api/agents/lili/dev/schedule", headers=AUTH).json()["rows"]]
+    assert "night-muse" not in names
+
+
+def test_v5_5_a_row_copied_from_dev_puts_dev_s_change_on_prod(models_world):
+    client, _runner, _servers, tmp_path = models_world
+    form = _form(client, "dev", "catchup", every="4h")
+    assert client.post("/api/agents/lili/dev/schedule/save", headers=AUTH, json={"row": form}).status_code == 200
+    r = client.post("/api/agents/lili/dev/schedule/copy", headers=AUTH, json={"name": "catchup"})
+    assert r.status_code == 409 and "type 'prod'" in r.json()["detail"]  # the write is prod's
+    assert "schedule:" not in _file(tmp_path, "prod")
+    r = client.post("/api/agents/lili/dev/schedule/copy", headers=AUTH, json={"name": "catchup", "confirm": "prod"})
+    assert r.status_code == 200 and _merged(tmp_path, "prod", "catchup")["every"] == "4h"
+    entry = _audit(client)[0]
+    assert (entry["action"], entry["instance"], entry["target"], entry["result"]) == (
+        "schedule copy", "prod", "catchup", "done")
+    assert client.post("/api/agents/lili/prod/schedule/copy", headers=AUTH,
+                       json={"name": "catchup", "confirm": "prod"}).status_code == 422  # from dev only
+
+
+def test_v5_5_run_now_fires_the_row_once_through_its_server_and_never_stamps_its_last_firing(models_world):
+    client, _runner, servers, tmp_path = models_world
+    state = tmp_path / "dev" / "data" / "schedule.state"
+    before = state.read_bytes()
+    r = client.post("/api/agents/lili/dev/schedule/catchup/run", headers=AUTH, json={})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["ok"] is True and out["line"].startswith("%catchup! ") and out["mode"] == "open"
+    assert out["thought"] == {"kind": "catchup", "emotion": "calm", "text": "Тиха думка про новини."}
+    assert out["stamped"] is False
+    assert servers.directives == [("dev", {"line": out["line"]})]
+    assert state.read_bytes() == before
+    entry = _audit(client)[0]
+    assert (entry["action"], entry["target"], entry["result"]) == ("schedule run", "catchup", "done")
+    # prod: the typed confirmation; busy passes through; an unknown row is a 404 — none of them reaches the server
+    assert client.post("/api/agents/lili/prod/schedule/catchup/run", headers=AUTH, json={}).status_code == 409
+    servers.busy.add("dev")
+    r = client.post("/api/agents/lili/dev/schedule/catchup/run", headers=AUTH, json={})
+    assert r.status_code == 409 and "busy" in r.json()["detail"]
+    assert client.post("/api/agents/lili/dev/schedule/nope/run", headers=AUTH, json={}).status_code == 404
+    assert len(servers.directives) == 1
+    servers.busy.clear()
+    r = client.post("/api/agents/lili/prod/schedule/catchup/run", headers=AUTH, json={"confirm": "prod"})
+    assert r.status_code == 200 and servers.directives[-1][0] == "prod"

@@ -78,8 +78,8 @@ redesign.
 - **The panel never writes a data root itself.** It reads ledgers and logs through read-only mounts and talks to each
   instance's server over the API. It writes only the instance folder's settings (v2.11) and authored copies (v5.6),
   outside `data/`. Every change to her memory or her files is the **server's** own route, so the server's guards apply.
-- **No paid call** unless the owner presses a button that says it costs one (the model probe; see the open questions
-  for a schedule row's "run now").
+- **No paid call** unless the owner presses a button that says it costs one (the model probe; a schedule row's "run
+  now", v5.5).
 - **No view takes the turn lock or makes a model call.** A fact edit (v5.8) takes the lock briefly; a running turn
   answers 409.
 - **No secret** in any API response, log line, audit line or alert. The page never holds a token.
@@ -282,6 +282,14 @@ One stream, `~/lumi/admin/audit.jsonl`, with a `source` on every entry, and the 
   firing, outside the quiet hours, that did not fire. The scheduler's settings beside it, the ones that exist (on /
   off, `thoughts.quiet_hours`, `scheduler.day_cap`, `thoughts.spoken_ratio`), and the next firings across all rows. A save is a v2.11 plan. Reset a row to the
   authored one; copy a row from dev to prod. The YAML editor stays as "Advanced".
+  (Built in LUMI-361 and LUMI-363: a firing's outcome is the **firing line** the server writes after each firing —
+  `INFO lumi.schedule: fired <row> → <outcome>` in `<data root>/lumi.log`, the outcome `silent`, `shown`, `spoken`,
+  `nothing` or `failed: <type>`; the panel reads it from the log's tail at the firing's minute. The last firing and
+  the next one come from the instance's `GET /v1/schedule` (`schedule.state` when it can't be read); a row saved but
+  not yet restarted is marked pending. A save writes only the fields that differ from the authored row; a `between`
+  window can't be dropped by an override, so the form refuses that with its reason. **Run now** fires the row once
+  through `POST /v1/directive` — a paid call, its button says so, prod's typed `prod`, audited — and never stamps
+  `schedule.state`, so the row's own rhythm is unchanged.)
 - **The models.** Each role and the provider and model it runs **now** (`GET /v1/models`, owner only, read-only),
   beside what the settings say; a runtime `/model-set` or `/model` switch shows as a difference until the restart. The
   roles: reply, think, mood, housekeeping, the voice register, the tool step, the room (`agora.model`), the web lookup,
@@ -404,7 +412,10 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
    kind; off by default. **Decided (the owner, 2026-12-08): no daily digest in v5.3** — the only grouped message
    is the one that ends the quiet hours ("held overnight").
 3. **"Run now" for a schedule row** (v5.5): fires the row's directive once through `POST /v1/directive`. A paid call;
-   the button would say so, and prod would need the typed confirmation.
+   the button would say so, and prod would need the typed confirmation. **Decided (the owner, 2026-12-09): "run now"
+   is in v5.5** — built in LUMI-363 as above: one call through `POST /v1/directive`, prod's typed `prod`, audited, the
+   row's `schedule.state` untouched; the run's thought comes back in the button's answer, while a scheduled firing's
+   outcome is the new firing line (LUMI-361; the owner's choice of 2026-12-09).
 4. **"Show this to her" from the panel** (v5.10): not included, because it starts a turn. Add it only if the owner
    asks.
 5. **The tool ledger's `input` line** (v5.1): the proposal keeps the window's bounded line so the history can show

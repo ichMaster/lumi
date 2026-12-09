@@ -43,12 +43,14 @@ from admin import models as md
 from admin import readers as rd
 from admin import rules as rl
 from admin import samples as sm
+from admin import schedule as sd
 from admin import usage as us
 from admin import watchers as wt
 from admin.alerts import Alerts
 from admin.audit import AUDIT_FILE, Audit
 from admin.registry import AdminConfig
 from core import settings as st
+from core.schedule import load_state, row_problems
 
 STATIC = Path(__file__).resolve().parent / "static"
 INCIDENT_RANGES = {"30d": 30, "90d": 90}
@@ -747,6 +749,189 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         ok = body.get("handled") is True and result.get("kind") not in ("warning", "error")
         record("model now", inst.name, target, "done" if ok else f"failed: {text[:120]}")
         return {"ok": ok, "line": line, "kind": result.get("kind"), "text": text, "until": "the restart"}
+
+    # --- v5.5: the schedule (LUMI-363) — her timetable as rows; one row changed as a plan, reset, copied, run once --
+
+    def server_schedule(inst: rd.Instance) -> tuple[dict | None, str | None]:
+        """The instance's own ``GET /v1/schedule`` (its token, read here and never returned): ``(answer, None)``;
+        ``(None, None)`` when its scheduler is off (404 — reachable, nothing served); ``(None, why)`` otherwise."""
+        token = rd.server_token(inst)
+        if not token:
+            return None, f"{inst.name} has no server.token"
+        status, body, _ms = http(f"{inst.url.rstrip('/')}/v1/schedule", {"Authorization": f"Bearer {token}"})
+        if status == 200 and isinstance(body, dict):
+            return body, None
+        if status == 404:
+            return None, None
+        return None, f"HTTP {status}" if status else "unreachable"
+
+    def schedule_timing(inst: rd.Instance, running: dict | None) -> tuple[tuple[int, int] | None, int]:
+        """The quiet hours the firings are computed with — the running scheduler's, else the settings' — and the
+        grace before a due firing counts as missed: the scheduler's tick plus the minute its test reads."""
+        conf, _problem = md.settings_config(inst.root)
+        if running is not None:
+            quiet = tuple(running["quiet_hours"]) if running.get("quiet_hours") else None
+        else:
+            quiet = conf.thoughts_quiet_hours if conf is not None else None
+        tick_ms = conf.sched_tick_ms if conf is not None else 30000
+        return quiet, int(tick_ms) // 1000 + 60
+
+    def schedule_of(inst: rd.Instance) -> dict:
+        running, error = server_schedule(inst)
+        quiet, grace = schedule_timing(inst, running)
+        state = {} if running is not None else load_state(inst.data / "schedule.state")
+        return sd.view(instance=inst.name, authored=sd.authored_rows(), overrides=sd.instance_overrides(inst.root),
+                       settings=sd.settings_items(ed.view(inst.root)), running=running, error=error, state=state,
+                       lines=sd.outcomes(inst.data), now=clock(), quiet_hours=quiet, grace_s=grace, tz=sd.zone(),
+                       hashes=ed.hashes(ed.read_files(inst.root)))
+
+    def schedule_change(inst: rd.Instance, form: dict) -> tuple[dict, dict | None, list[dict], list[str]]:
+        """The form → the row, the row as it merges, the instance's new overrides, every problem."""
+        row, problems = sd.row_from_form(form)
+        name = str(row.get("name") or "")
+        authored = sd.authored_rows()
+        base = next((r for r in authored if str(r.get("name") or "").strip() == name), None)
+        overrides = sd.with_override(sd.instance_overrides(inst.root), name, sd.override_for(row, base))
+        merged = sd.merged_row(name, authored, overrides) if name else None
+        return row, merged, overrides, problems + sd.change_problems(row, merged)
+
+    def sc_problems(row: dict) -> list[str]:
+        return row_problems(row, directives=sd.directives())
+
+    def row_or_404(inst: rd.Instance, name: str) -> dict:
+        row = sd.merged_row(name, sd.authored_rows(), sd.instance_overrides(inst.root)) if name else None
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"{inst.name} has no schedule row {name!r}")
+        return row
+
+    def section_plan(root: Path, overrides: list[dict], problems: list[str], notes: list[str] = ()) -> ed.Plan:
+        plan = ed.plan_section(root, "schedule", sd.section_text(overrides))
+        plan.problems[:0] = problems
+        plan.notes += list(notes)
+        return plan
+
+    def plan_or_write(inst: rd.Instance, action: str, target: str, payload: dict,
+                      build: Callable[[], ed.Plan]) -> dict:
+        """``preview: true`` → the plan as it would be written (its diff, problems, hashes) — nothing written, nothing
+        audited; else the v2.11 write (prod's typed ``prod``, the lock, the history, the audit, the restart)."""
+        if payload.get("preview") is True:
+            return build().public()
+        return write(inst, action, target, _str(payload, "confirm"), build, _dict(payload, "hashes") or None)
+
+    @app.get("/api/agents/{agent}/{instance}/schedule", dependencies=guarded)
+    def agent_schedule(agent: str, instance: str) -> dict:
+        return scrub(schedule_of(agent_instance_or_404(agent, instance)[0]))
+
+    @app.post("/api/agents/{agent}/{instance}/schedule/preview", dependencies=guarded)
+    def agent_schedule_preview(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """The form's row checked by the core's own parser, its next five firings, and the diff a save would write —
+        nothing written."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        row, merged, overrides, problems = schedule_change(inst, _dict(payload, "row"))
+        running, _error = server_schedule(inst)
+        quiet, _grace = schedule_timing(inst, running)
+        tz = sd.zone()
+        # the last firing the scheduler starts from after the save's restart: schedule.state under the row's id as
+        # saved (directive, trigger, topic, seeds) — a changed trigger starts afresh, as the scheduler does
+        entry = sd.entry_of(merged or row)
+        last = load_state(inst.data / "schedule.state").get(entry.id) if entry is not None else None
+        out = sd.preview(merged or row, problems, last_fired=sd.aware(last, tz), now=clock(), quiet_hours=quiet,
+                         tz=tz)
+        plan = section_plan(inst.root, overrides, []).public()
+        return scrub(out | {"diff": plan["diff"], "changes": plan["changes"], "hashes": plan["hashes"]})
+
+    @app.post("/api/agents/{agent}/{instance}/schedule/save", dependencies=guarded)
+    def agent_schedule_save(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """One row saved as a v2.11 plan over the instance's ``schedule:`` section: an invalid row refused with its
+        reasons (409, nothing written), prod's typed ``prod``, the history, the audit, the restart it needs."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        form = _dict(payload, "row")
+
+        def build() -> ed.Plan:
+            _row, _merged, overrides, problems = schedule_change(inst, form)
+            return section_plan(inst.root, overrides, problems)
+
+        return plan_or_write(inst, "schedule save", str(form.get("name") or "?").strip(), payload, build)
+
+    @app.post("/api/agents/{agent}/{instance}/schedule/reset", dependencies=guarded)
+    def agent_schedule_reset(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """A row back to the authored one: its override removed (a plan). An added row has no authored one — reset
+        removes it, and says so."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        name = (_str(payload, "name") or "").strip()
+        row_or_404(inst, name)
+
+        def build() -> ed.Plan:
+            overrides = sd.instance_overrides(inst.root)
+            mine = [r for r in overrides if str(r.get("name") or "").strip() == name]
+            authored = any(str(r.get("name") or "").strip() == name for r in sd.authored_rows())
+            problems = [] if mine else [f"{name} is the authored row already — nothing to reset"]
+            notes = [] if authored or not mine else [f"{name} was added here — it has no authored row, so reset "
+                                                     "removes it"]
+            return section_plan(inst.root, sd.with_override(overrides, name, None), problems, notes)
+
+        return plan_or_write(inst, "schedule reset", name, payload, build)
+
+    @app.post("/api/agents/{agent}/{instance}/schedule/copy", dependencies=guarded)
+    def agent_schedule_copy(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """A row copied from dev (the path's instance) to prod: dev's override of the name becomes prod's (dev without
+        one → prod's removed) — a plan on prod, its typed ``prod``, audited."""
+        src = agent_instance_or_404(agent, instance)[0]
+        if src.name != "dev":
+            raise HTTPException(status_code=422, detail="a row is copied from dev to prod — open it on dev")
+        dst = agent_instance_or_404(agent, "prod")[0]
+        name = (_str(payload, "name") or "").strip()
+        row_or_404(src, name)
+
+        def build() -> ed.Plan:
+            mine = next((r for r in sd.instance_overrides(src.root) if str(r.get("name") or "").strip() == name), None)
+            overrides = sd.with_override(sd.instance_overrides(dst.root), name, mine)
+            merged = sd.merged_row(name, sd.authored_rows(), overrides)
+            problems = sc_problems(merged) if merged is not None else []
+            return section_plan(dst.root, overrides, problems)
+
+        return plan_or_write(dst, "schedule copy", name, payload, build)
+
+    @app.post("/api/agents/{agent}/{instance}/schedule/{name}/run", dependencies=guarded)
+    def agent_schedule_run(agent: str, instance: str, name: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """**One paid call**: the row's line (as the scheduler would fire it) through the instance's ``POST
+        /v1/directive`` with its token, once. Prod needs the typed ``prod``; a running turn's ``409 busy`` passes
+        through; audited as ``schedule run``. A one-off — ``schedule.state`` is not stamped."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        row = row_or_404(inst, name)
+        try:
+            ed.check_confirm(inst.name, _str(payload, "confirm"), "a run of a schedule row")
+            problems = sc_problems(row)
+            if problems:
+                raise ed.EditError("; ".join(problems))
+            line = sd.run_line(row)
+            if not line:
+                raise ed.EditError(f"{name} has nothing to fire — its seeds file is empty or missing")
+        except ed.EditError as exc:
+            record("schedule run", inst.name, name, f"refused: {exc}")
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        token = rd.server_token(inst)
+        if not token:
+            record("schedule run", inst.name, name, "refused: no server.token")
+            raise HTTPException(status_code=409, detail=f"{inst.name} has no server.token to run it with")
+        status, body, _ms = post(f"{inst.url.rstrip('/')}/v1/directive",
+                                 {"Authorization": f"Bearer {token}", "X-Lumi-Client": "admin"}, body={"line": line})
+        if status == 409:
+            record("schedule run", inst.name, name, "refused: busy")
+            raise HTTPException(status_code=409, detail=f"{inst.name} is busy — a turn is running; try again")
+        if status != 200 or not isinstance(body, dict):
+            why = f"HTTP {status}" if status else "unreachable"
+            record("schedule run", inst.name, name, f"failed: {why}")
+            raise HTTPException(status_code=502, detail=f"{inst.name} didn't run it ({why})")
+        thought = body.get("thought") if isinstance(body.get("thought"), dict) else None
+        ok = body.get("is_directive") is True
+        record("schedule run", inst.name, name, ("done" if thought else "done: no thought") if ok
+               else "failed: not a directive there")
+        return scrub({"ok": ok, "line": line, "mode": body.get("mode"),
+                      "thought": None if thought is None else {
+                          "kind": thought.get("kind"), "emotion": thought.get("emotion"),
+                          "text": str(thought.get("text") or "")[:2000]},
+                      "stamped": False, "note": "a one-off run — the row's last firing (schedule.state) is unchanged"})
 
     # --- v5.3: the log explorer (LUMI-352) — every log on the box, merged, filtered, followed ---------------------
 
