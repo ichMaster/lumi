@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fcntl
 import http.client
+from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -164,6 +165,35 @@ def test_v5_4_a_panel_apply_then_an_outside_edit_are_two_entries_in_order_and_th
         ("outside", "settings changed", "dev", {"persona.think_show": ["open", "debug"]})]
     verify = client.post("/api/audit/verify", headers=AUTH).json()
     assert verify["ok"] is True and verify["entries"] == 2 and verify["broken"] is None
+
+
+def test_v5_4_review_1_the_audit_s_time_filter_reaches_past_the_log_explorer_s_ten_days(conf):
+    """Code review #1: "30 days" answers 30 days (an entry 20 days old included), a past ``to`` answers nothing after
+    it, a naive time reads in the panel's zone, from after to is refused — never clamped to the log keep."""
+    from tests._admin_world import NOW
+
+    client, _runner, _cfg, _tmp = conf
+    audit = client.app.state.audit
+    for days in (40, 20, 2):
+        audit.record("settings", "dev", f"{days} days ago", ts=(NOW - timedelta(days=days)).isoformat(timespec="seconds"))
+
+    def targets(**q: str) -> list[str]:
+        r = client.get("/api/audit", headers=AUTH, params=q)
+        assert r.status_code == 200, r.text
+        return [e["target"] for e in r.json()["entries"]]
+
+    assert targets(**{"from": (NOW - timedelta(days=30)).isoformat()}) == ["2 days ago", "20 days ago"]
+    assert targets(to=(NOW - timedelta(days=15)).isoformat()) == ["20 days ago", "40 days ago"]
+    assert targets(**{"from": (NOW - timedelta(days=45)).isoformat(), "to": (NOW - timedelta(days=30)).isoformat()}) \
+        == ["40 days ago"]
+    assert targets(**{"from": (NOW - timedelta(days=21)).replace(tzinfo=None).isoformat()}) == ["2 days ago",
+                                                                                               "20 days ago"]
+    csv_text = client.get("/api/audit.csv", headers=AUTH,
+                          params={"from": (NOW - timedelta(days=30)).isoformat()}).text
+    assert "20 days ago" in csv_text and "40 days ago" not in csv_text
+    bad = client.get("/api/audit", headers=AUTH, params={"from": NOW.isoformat(),
+                                                         "to": (NOW - timedelta(days=1)).isoformat()})
+    assert bad.status_code == 422 and client.get("/api/audit?from=yesterday", headers=AUTH).status_code == 422
 
 
 def test_v5_4_a_key_changed_outside_is_marked_in_settings_until_the_panel_writes_it_and_the_overview_lists_both(conf):

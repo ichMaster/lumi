@@ -487,11 +487,21 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         if instance:
             instance_or_404(instance)
         now = clock()
-        try:
-            lo = lg.window("custom", start, start, now)[0] if start else None
-            hi = lg.window("custom", end, end, now)[0] if end else None
-        except lg.Refused as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from None
+
+        def when(text: str, name: str) -> datetime | None:
+            """An ISO time (a naive one in the panel's zone); never clamped — the audit keeps months, not the
+            log explorer's 10 days (code review #1)."""
+            if not text:
+                return None
+            try:
+                at = datetime.fromisoformat(text)
+            except ValueError:
+                raise HTTPException(status_code=422, detail=f"{name} is not a time: {text!r}") from None
+            return at if at.tzinfo else at.replace(tzinfo=now.tzinfo)
+
+        lo, hi = when(start, "from"), when(end, "to")
+        if lo is not None and hi is not None and lo > hi:
+            raise HTTPException(status_code=422, detail="from is after to")
         return {"source": sources or None, "instance": instance or None, "agent": agent or None,
                 "action": action or None, "result": results or None, "start": lo, "end": hi, "q": q or None}
 
