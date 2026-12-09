@@ -23,8 +23,9 @@ from __future__ import annotations
 import json
 import logging
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 from core.nudge import _in_quiet_hours
@@ -451,6 +452,216 @@ def load_schedule(path: str | Path, overrides: list[dict] | tuple = ()) -> list[
             _log.warning("%s is TOML — deprecated since v2.9; core/schedule.yaml is the format now", p)
         return _entries(merge_rows(_rows_toml(text), overrides), overrides)
     return _entries(merge_rows(_rows_yaml(text), overrides), overrides)
+
+
+# --- v5.5 LUMI-361: the panel's schedule math — a row's problems, its firings, the missed ones, its words --------
+_DURATION_HINT = "a duration above zero, like 10m, 2h or 600s"
+_CRON_FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day-of-month", 1, 31), ("month", 1, 12),
+                ("day-of-week", 0, 7))
+_DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _cron_problems(expr: str) -> list[str]:
+    """Why a cron expression never fires: not five fields (the parser skips it), or a field ``_cron_field`` can't
+    read or that is out of its range (the parser takes it, ``_cron_match`` never matches it)."""
+    parts = expr.split()
+    if len(parts) != 5:
+        return [f"cron: `{expr}` — five fields (minute hour day-of-month month day-of-week)"]
+    for raw, (name, lo, hi) in zip(parts, _CRON_FIELDS, strict=True):
+        for part in (p.strip() for p in raw.split(",")):
+            if not part:
+                continue
+            body, _, step = part.partition("/")
+            try:
+                if step:
+                    int(step)
+                if body == "*":
+                    continue
+                a, b = body.split("-", 1) if "-" in body else (body, body)
+                first, last = int(a), int(b)
+            except ValueError:
+                return [f"cron: {name} `{raw}` — not a number"]
+            if not (lo <= first <= hi and lo <= last <= hi):
+                return [f"cron: {name} `{raw}` — out of {lo}–{hi}"]
+            if first > last:
+                return [f"cron: {name} `{raw}` — a range runs from the smaller value, like {last}-{first}"]
+    return []
+
+
+def row_problems(row: dict, *, directives: Iterable[str] | None = None) -> list[str]:
+    """Why a schedule row doesn't work as written, in words that name the field and what it allows — ``[]`` when it
+    does. Every row the parser skips (:func:`_entry_from_row` → ``None``) has a problem, by the parser's own rules
+    for the trigger kind it reads; and three rows the parser takes but that never fire as meant are named too: a
+    directive not in her registry (``directives``, e.g. ``core.thoughts.REGISTRY``; ``None`` skips the check), an
+    unknown day name (the parser drops it — an ``at`` left with no day fires every day), a cron field out of range.
+    The parser itself is unchanged."""
+    problems: list[str] = []
+    directive = str(row.get("directive", "")).strip()
+    seeds = str(row.get("seeds", "")).strip()
+    if not directive and not seeds:
+        problems.append("no directive — give `directive` (one of her directives) or `seeds` (a file of %directive "
+                        "lines)")
+    elif directive and not seeds and directives is not None:
+        known = {str(d).lower() for d in directives}
+        if directive.lower().removesuffix("!") not in known:
+            problems.append(f"directive `{directive}` is not one of hers — one of: {', '.join(sorted(known))}")
+    kind = _kind(row)
+    if kind is None:
+        problems.append("no trigger — give one of: every, idle, at (with days), between (with every), cron")
+    elif kind == "cron":
+        problems += _cron_problems(str(row["cron"]).strip())
+    elif kind == "between":
+        span = str(row["between"]).strip()
+        a, sep, b = span.partition("-")
+        if not sep or _parse_hm(a) is None or _parse_hm(b) is None:
+            problems.append(f"between: `{span}` — a window HH:MM-HH:MM, like 08:00-23:00")
+        if "every" not in row:
+            problems.append("between needs every — " + _DURATION_HINT)
+        elif _parse_duration(row.get("every")) <= 0:
+            problems.append(f"every: `{row.get('every')}` — {_DURATION_HINT}")
+    elif kind == "at":
+        if _parse_hm(row["at"]) is None:
+            problems.append(f"at: `{row['at']}` — a time HH:MM from 00:00 to 23:59 (quoted in YAML)")
+        days = row.get("days") or []
+        if not isinstance(days, (list, tuple)):
+            problems.append(f"days: `{days}` — a list of day names, like [mon, wed, fri]")
+        elif unknown := [str(d).strip() for d in days if str(d).strip().lower() not in DOW]:
+            problems.append(f"days: `{', '.join(unknown)}` — each one of mon, tue, wed, thu, fri, sat, sun")
+    elif _parse_duration(row[kind]) <= 0:  # every / idle
+        problems.append(f"{kind}: `{row[kind]}` — {_DURATION_HINT}")
+    return problems
+
+
+def in_zone(moment: datetime, tz: tzinfo) -> datetime:
+    """``moment`` as the scheduler's clock shows it in the zone ``tz``: the zone's wall time with that instant's own
+    fixed offset (``core.clock.system_clock`` gives fixed offsets, so a DST change shows as an offset change and the
+    elapsed time between two stamps stays real)."""
+    local = moment.astimezone(UTC).astimezone(tz)  # through UTC: a wall time already in ``tz`` is read too
+    return local.replace(tzinfo=timezone(local.utcoffset() or timedelta(0)))
+
+
+def _next_in_zone(now: datetime, last_fired: datetime | None, trigger: Trigger, *, last_input: datetime | None,
+                  quiet_hours: tuple[int, int] | None, tz: tzinfo,
+                  horizon_days: int = NEXT_DUE_HORIZON_DAYS) -> datetime | None:
+    """:func:`next_due` over real instants seen in the zone ``tz`` (exact across a DST change): the same starts and
+    the same ``due`` + quiet-hours veto, each step one real minute; an ``at`` tries each day's wall time (both
+    readings of a time the change repeats, none of one it skips)."""
+    now = in_zone(now, tz)
+    end = now + timedelta(days=max(0, horizon_days))
+    anchor_input = last_input or now
+    k = trigger.kind
+    if k == "at":
+        if trigger.at_hm is None:
+            return None
+        h, m = trigger.at_hm
+        this_minute = _floor_minute(now)
+        for offset in range(max(0, horizon_days) + 1):
+            day = now.date() + timedelta(days=offset)
+            for fold in (0, 1):
+                moment = in_zone(datetime(day.year, day.month, day.day, h, m, tzinfo=tz, fold=fold), tz)
+                if (moment.hour, moment.minute) != (h, m) or not this_minute <= moment <= end:
+                    continue  # a wall time the change skips, or outside the span
+                when = max(moment, now)
+                if due(when, last_fired, trigger):
+                    return when
+        return None
+    start = now
+    if k in ("every", "between") and last_fired is not None:
+        start = max(now, last_fired + timedelta(seconds=trigger.interval_s))
+    elif k == "idle":
+        anchor = max(anchor_input, last_fired) if last_fired is not None else anchor_input
+        start = max(now, anchor + timedelta(seconds=trigger.interval_s))
+    when = in_zone(start, tz)
+    while when <= end:
+        if due(when, last_fired, trigger, last_input=anchor_input) and not _quiet_for(trigger, when, quiet_hours):
+            return when
+        when = in_zone(_floor_minute(when) + timedelta(minutes=1), tz)
+    return None
+
+
+def _next(now: datetime, last_fired: datetime | None, trigger: Trigger, *, last_input: datetime | None,
+          quiet_hours: tuple[int, int] | None, tz: tzinfo | None) -> datetime | None:
+    if tz is None:
+        return next_due(now, last_fired, trigger, last_input=last_input, quiet_hours=quiet_hours)
+    return _next_in_zone(now, last_fired, trigger, last_input=last_input, quiet_hours=quiet_hours, tz=tz)
+
+
+def next_firings(now: datetime, last_fired: datetime | None, trigger: Trigger, *, n: int = 5,
+                 quiet_hours: tuple[int, int] | None = None, last_input: datetime | None = None,
+                 tz: tzinfo | None = None) -> list[datetime]:
+    """The next ``n`` moments the scheduler would fire this trigger: :func:`next_due` iterated, each moment found
+    taken as the next ``last_fired`` (the day caps are the caller's). ``idle`` is "if silent" from ``last_input``.
+    ``tz`` (a zone, e.g. ``ZoneInfo("Europe/Kyiv")``; aware datetimes then) makes the moments exact across a DST
+    change; without it they keep ``now``'s offset, as :func:`next_due` does. Pure: no clock read, no state."""
+    out: list[datetime] = []
+    cursor, last = now, last_fired
+    while len(out) < max(0, n):
+        when = _next(cursor, last, trigger, last_input=last_input, quiet_hours=quiet_hours, tz=tz)
+        if when is None:
+            break
+        out.append(when)
+        cursor = last = when
+    return out
+
+
+def missed_firings(now: datetime, last_fired: datetime | None, trigger: Trigger, *, grace_s: int,
+                   quiet_hours: tuple[int, int] | None = None, lookback_h: int = 24, cap: int = 12,
+                   tz: tzinfo | None = None) -> list[datetime]:
+    """The moments this trigger was due after ``last_fired`` that did not fire: the scheduler's own firings from
+    ``last_fired`` on (:func:`next_firings`' rules — the quiet hours veto all but an ``at``), up to ``now - grace_s``
+    (a firing that is just due isn't missed yet), at most ``lookback_h`` back and ``cap`` of them. An ``idle``
+    trigger never misses (it waits for silence); a row never fired has none. The day caps aren't known here, so a
+    firing the cap stopped is listed too. Pure."""
+    if last_fired is None or trigger.kind == "idle":
+        return []
+    until = now - timedelta(seconds=max(0, grace_s))
+    since = now - timedelta(hours=max(0, lookback_h))
+    cursor = last = last_fired
+    if last_fired < since:  # start at the lookback, an interval row on its own cadence
+        cursor = since
+        if trigger.kind in ("every", "between") and trigger.interval_s > 0:
+            steps = int((since - last_fired).total_seconds() // trigger.interval_s)
+            last = last_fired + timedelta(seconds=steps * trigger.interval_s)
+    out: list[datetime] = []
+    while len(out) < max(0, cap):
+        when = _next(cursor, last, trigger, last_input=None, quiet_hours=quiet_hours, tz=tz)
+        if when is None or when > until:
+            break
+        if when >= since:
+            out.append(when)
+        cursor = last = when
+    return out
+
+
+def _duration_words(seconds: int) -> str:
+    parts = []
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "min"), (1, "s")):
+        if seconds >= size:
+            parts.append(f"{seconds // size} {unit}")
+            seconds %= size
+    return " ".join(parts) or "0 s"
+
+
+def trigger_words(trigger: Trigger) -> str:
+    """A trigger in English words for the panel: "every 20 min", "every 3 h between 08:30 and 23:30", "15 min after
+    you go quiet", "at 07:10 on Mon, Wed, Fri", "cron 0 9 * * 1"."""
+    def hm(value: tuple[int, int] | None) -> str:
+        return f"{value[0]:02d}:{value[1]:02d}" if value else "?"
+
+    k = trigger.kind
+    if k == "every":
+        return f"every {_duration_words(trigger.interval_s)}"
+    if k == "idle":
+        return f"{_duration_words(trigger.interval_s)} after you go quiet"
+    if k == "at":
+        days = f" on {', '.join(_DAY_NAMES[d] for d in sorted(set(trigger.days)))}" if trigger.days else ""
+        return f"at {hm(trigger.at_hm)}{days}"
+    if k == "between":
+        start, end = trigger.window or (None, None)
+        return f"every {_duration_words(trigger.interval_s)} between {hm(start)} and {hm(end)}"
+    if k == "cron":
+        return f"cron {trigger.cron}"
+    return k
 
 
 # --- schedule.state (last-fired per entry) ---------------------------------------------------------

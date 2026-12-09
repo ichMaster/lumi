@@ -101,6 +101,9 @@ Rules that keep it honest:
 
 - **Last-fired state.** Each entry keeps a `last_fired` stamp in `schedule.state`, so `at:` fires **once**
   at its minute (not every tick within it) and `between+every` doesn't double-fire on a tick boundary.
+- **One line per firing (v5.5).** The server writes `INFO lumi.schedule: fired <row> → <outcome>` to `lumi.log` after
+  each firing (the row's name, else its directive; `silent`, `shown`, `spoken`, `nothing` or `failed: <type>`) — no
+  topic, no thought text; the admin panel's Schedule shows it as the last firing's outcome.
 - **Quiet hours veto.** The global `LUMI_THOUGHTS_QUIET_HOURS` suppresses every trigger **except** an
   explicit `at:` the owner deliberately set inside that window (an alarm beats quiet hours; a periodic
   glance doesn't).

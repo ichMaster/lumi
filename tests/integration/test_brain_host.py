@@ -239,3 +239,57 @@ def test_start_runs_the_beat_on_a_thread_and_stop_ends_it(tmp_path, monkeypatch)
         time.sleep(0.01)
     host.stop()
     assert not host._thread.is_alive()
+
+
+# --- v5.5 LUMI-361: one line per firing — its row and its outcome, for the admin panel's Schedule -------------------
+def _fired(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "lumi.schedule" and r.levelname == "INFO"]
+
+
+NAMED = '[[schedule]]\nname = "muse"\ndirective = "think"\ntopic = "секретна тема"\nevery = "10m"\nshow = {show}\n'
+
+
+def test_each_firing_writes_one_line_with_its_row_and_outcome(tmp_path, caplog):
+    caplog.set_level("INFO", logger="lumi.schedule")
+    host, app, core, clock = _setup(tmp_path, NAMED.format(show="false"))
+    host.scheduler_tick(clock())
+    host.scheduler_tick(clock.advance(minutes=5))  # not due — no line
+    assert _fired(caplog) == ["fired muse → silent"]
+    assert all(THOUGHT not in r.getMessage() and "секретна" not in r.getMessage() for r in caplog.records
+               if r.name == "lumi.schedule")  # no thought text, no topic
+
+
+def test_a_shown_and_a_spoken_firing_say_so(tmp_path, caplog):
+    caplog.set_level("INFO", logger="lumi.schedule")
+    host, *_, clock = _setup(tmp_path, NAMED.format(show="true"))
+    host.scheduler_tick(clock())
+    spoken, *_, clock2 = _setup(tmp_path / "s", NAMED.format(show="true"), rng=lambda a, b: 0,
+                                thoughts_spoken_ratio=1.0)
+    spoken.scheduler_tick(clock2())
+    assert _fired(caplog) == ["fired muse → shown", "fired muse → spoken"]
+
+
+def test_an_unnamed_row_is_named_by_its_directive_and_a_failure_by_its_type(tmp_path, caplog):
+    caplog.set_level("INFO", logger="lumi.schedule")
+    host, app, core, clock = _setup(tmp_path, EVERY.format(show="false"))
+    real = core.run_directive
+
+    def boom(*a, **kw):
+        core.run_directive = real
+        raise RuntimeError("tool exploded")
+
+    core.run_directive = boom
+    host.scheduler_tick(clock())
+    host.scheduler_tick(clock.advance(minutes=10))
+    assert _fired(caplog) == ["fired think → failed: RuntimeError", "fired think → silent"]
+
+
+def test_an_empty_seeds_menu_fires_nothing_and_says_so(tmp_path, caplog):
+    caplog.set_level("INFO", logger="lumi.schedule")
+    seeds = tmp_path / "seeds.md"
+    seeds.write_text("# only a comment\n", encoding="utf-8")
+    (tmp_path / "s").mkdir()
+    host, app, core, clock = _setup(tmp_path / "s", f'[[schedule]]\nname = "muse"\nseeds = "{seeds}"\nevery = "10m"\n')
+    host.scheduler_tick(clock())
+    assert _fired(caplog) == ["fired muse → nothing"]
+    assert core._repo.thoughts_since("2000-01-01") == []

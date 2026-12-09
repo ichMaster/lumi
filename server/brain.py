@@ -31,6 +31,8 @@ from server.app import turn_pictures
 from state import fifo
 
 log = logging.getLogger("lumi.brain")
+# v5.5 (LUMI-361): one line per scheduled firing — "fired <row> → <outcome>" — the admin panel's Schedule reads it
+sched_log = logging.getLogger("lumi.schedule")
 
 BEAT_S = 1.0  # the host's heartbeat; each mechanism keeps its own cadence on top of it
 IDLE_EVERY_S = 30  # the legacy idle think / nudge cadence (the TUI's 30 s timers)
@@ -165,29 +167,37 @@ class BrainHost:
                 service._publish_state_quietly(None)
 
     def _run_scheduled(self, entry: Any) -> None:
+        row = getattr(entry, "name", "") or entry.directive
         text = scheduled_text(entry, self._seed_idx)
         if not text:  # a seeds row whose file is empty/missing → nothing to fire
+            sched_log.info("fired %s → nothing", row)
             return
         fired = parse_directive(text)
         name = fired.name if fired else entry.directive
+        result = "nothing"  # v5.5 (LUMI-361): no thought came of it, until one does
         # v5.1 (LUMI-340): the row (its name, else its directive) is the origin of every call it causes, the spoken
         # turn it may graduate to included
-        with self._service.background(), usage_origin.usage_origin(
-                usage_origin.schedule(getattr(entry, "name", "") or entry.directive)):
+        with self._service.background(), usage_origin.usage_origin(usage_origin.schedule(row)):
             try:
                 outcome = self._core.run_directive(text, self._service.session)
                 thought = outcome.thought if outcome.is_directive else None
+                if thought is not None:
+                    result = "silent"
                 if thought is not None and is_loud(entry, outcome.mode):
                     if graduates(name, self._rng(0, 99), self._cfg.thoughts_spoken_ratio):
                         self._spoken_turn(spoken_seed(thought.text), source="thought")
+                        result = "spoken"
                     else:
                         self._push_thought(thought)
                         if self._cfg.sched_show_to_outbox:  # a shown thought reaches Telegram / the voicer
                             self._service.her_thought(thought.text, thought.emotion)
-            except Exception:  # noqa: BLE001 — a scheduled act never takes the host down
+                        result = "shown"
+            except Exception as exc:  # noqa: BLE001 — a scheduled act never takes the host down
                 log.exception("scheduled %s failed", name)
+                result = f"failed: {type(exc).__name__}"
             finally:
                 self._service._publish_state_quietly(None)  # her acts cost tokens / may move the mood
+        sched_log.info("fired %s → %s", row, result)  # the row and its outcome only — no topic, no thought text
 
     def _maybe_nudge(self, now: datetime) -> None:
         if not self._nudges:
