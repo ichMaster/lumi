@@ -12,7 +12,7 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.5.0 — The schedule and the models** (version 5; version 4 complete, last 4.8.1).
+**5.5.1 — The schedule and the models** (version 5; version 4 complete, last 4.8.1).
 - **Schedule:** her timetable in a form in the panel — each row's trigger in words, where it comes from, its last
   firing and what came of it, the missed ones and the next five, previewed live while a row is edited; a save is a
   plan with its diff and restart, a row can be reset or copied to prod, and Run now fires one row once.

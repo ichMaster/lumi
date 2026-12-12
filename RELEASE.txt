@@ -1,6 +1,10 @@
 Lumi — Release notes
 ====================
 
+Version 5.5.1 (2026-12-12)
+---------------------------
+- The schedule preview says when a save's restart fires a row at once (code review #10, the harden sweep): the restart's start-up catch-up fires an at/cron row whose most recent minute within scheduler.catchup_h is after its last firing — a paid act the preview didn't show. The catch-up rule is now one pure function the scheduler runs and the panel asks; the live preview shows a warning line with the minute, and the save's confirm dialog carries it as a note. The scheduler's behaviour is unchanged.
+
 Version 5.5.0 (2026-12-12)
 ---------------------------
 - v5.5 — the schedule and the models: her timetable in a form and the models each role runs, switched from the panel; the fifth phase of v5, the admin panel II (the owner, 2026-11-20).
