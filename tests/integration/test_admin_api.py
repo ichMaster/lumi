@@ -966,6 +966,31 @@ def test_v5_5_an_invalid_row_is_refused_with_its_reason_and_nothing_is_written(m
     assert {a["result"].split(":")[0] for a in _audit(client)} == {"refused"}
 
 
+def test_v5_5_advanced_yaml_is_refused_a_row_the_form_would_refuse_and_writes_nothing(models_world):
+    """v5.5 review #3: the section editor (Advanced · YAML) checks every row it names, merged over the authored row
+    of its name, as the form does — a null ``days`` (which stopped the server's boot), an infinite duration, an
+    unknown directive, a cron out of range, an unnamed row (never used) are refused with their reasons."""
+    client, runner, _servers, tmp_path = models_world
+    before = _file(tmp_path, "dev")
+    for text, reason in (
+            ("- name: muse-silent\n  every: inf\n", "muse-silent: every: `inf` — at most 366 days"),
+            ("- name: night\n  directive: dance\n  every: 1h\n", "night: directive `dance` is not one of hers"),
+            ("- name: night\n  directive: think\n  cron: '99 * * * *'\n", "night: cron: minute `99` — out of 0–59"),
+            ("- directive: think\n  every: 1h\n", "schedule row 1 needs a name")):  # the settings' own check
+        pv = client.post("/api/sections/dev/schedule/preview", headers=AUTH, json={"text": text}).json()
+        assert pv["ok"] is False and any(reason in p for p in pv["problems"]), (text, pv["problems"])
+        r = client.post("/api/sections/dev/schedule/apply", headers=AUTH, json={"text": text})
+        assert r.status_code == 409 and reason in r.json()["detail"]
+    assert _file(tmp_path, "dev") == before and runner.calls == []
+    text = "- name: journal\n  days:\n"  # null days: an authored ``at`` row keeps firing every day — now fine
+    pv = client.post("/api/sections/dev/schedule/preview", headers=AUTH, json={"text": text}).json()
+    assert pv["ok"] is True, pv["problems"]
+    r = client.post("/api/sections/dev/schedule/apply", headers=AUTH, json={"text": text, "hashes": pv["hashes"]})
+    assert r.status_code == 200, r.text
+    view = client.get("/api/agents/lili/dev/schedule", headers=AUTH)
+    assert view.status_code == 200 and any(x["name"] == "journal" for x in view.json()["rows"])
+
+
 def test_v5_5_a_prod_row_needs_prod_then_a_reset_takes_it_back_to_the_authored_one(models_world):
     client, _runner, _servers, tmp_path = models_world
     form = _form(client, "prod", "morning-touch", at="07:30", enabled=True)

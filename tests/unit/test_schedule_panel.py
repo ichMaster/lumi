@@ -286,3 +286,35 @@ def test_the_longest_duration_still_has_its_firings_and_no_row_can_overflow_them
     for raw in ("inf", "1e400s", "99999999999d", "367d"):
         assert _entry_from_row({"directive": "think", "every": raw}) is None
 
+
+def test_days_left_empty_or_one_name_is_read_and_a_row_that_cant_be_read_never_stops_the_boot(monkeypatch, caplog):
+    """v5.5 review #3: ``days:`` left empty is YAML's null — ``row.get("days", [])`` gave ``None`` and iterating it
+    raised in ``load_schedule``, which the server calls at boot unguarded. Now null (or anything not a list) is no
+    day, one name is a list of one, and a row whose parse raises is skipped with a warning."""
+    import core.schedule as sc
+
+    null = _entry_from_row({"name": "journal", "directive": "journal", "at": "00:30", "days": None})
+    assert null is not None and null.trigger.days == ()  # every day
+    assert row_problems({"directive": "journal", "at": "00:30", "days": None}) == []
+    one = _entry_from_row({"directive": "brief", "at": "07:10", "days": "Mon"})
+    assert one.trigger.days == (0,) and row_problems({"directive": "brief", "at": "07:10", "days": "Mon"}) == []
+    odd = {"directive": "brief", "at": "07:10", "days": 5}
+    assert _entry_from_row(odd).trigger.days == () and row_problems(odd) == [
+        "days: `5` — a list of day names, like [mon, wed, fri]"]
+    entries = sc.parse_schedule_yaml("schedule:\n  - name: journal\n    directive: journal\n    at: '00:30'\n"
+                                     "    days:\n")
+    assert [e.name for e in entries] == ["journal"]
+
+    real = sc._entry_from_row
+
+    def flaky(row):
+        if row.get("name") == "bad":
+            raise TypeError("a row no rule foresaw")
+        return real(row)
+
+    monkeypatch.setattr(sc, "_entry_from_row", flaky)
+    with caplog.at_level("WARNING", logger="lumi.schedule"):
+        entries = sc._entries([{"name": "bad", "directive": "think", "every": "1h"},
+                               {"name": "good", "directive": "think", "every": "1h"}])
+    assert [e.name for e in entries] == ["good"]
+    assert "schedule row 'bad' can't be read (TypeError) — skipped" in caplog.text

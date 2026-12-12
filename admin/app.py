@@ -434,16 +434,23 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         return {"name": name, "text": ed.section_text(inst.root, name), "merged": ed.merged_section(inst.root, name),
                 "hashes": ed.hashes(ed.read_files(inst.root))}
 
+    def section_build(root: Path, name: str, text: str | None) -> ed.Plan:
+        """The section's plan; the schedule's rows checked as the form checks them (v5.5 review #3)."""
+        plan = ed.plan_section(root, name, text)
+        if name == "schedule" and not plan.problems:
+            plan.problems += sd.section_problems(plan.new.settings)
+        return plan
+
     @app.post("/api/sections/{instance}/{name}/preview", dependencies=guarded)
     def section_preview(instance: str, name: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
         inst, name = instance_or_404(instance), section_or_404(name)
-        return ed.plan_section(inst.root, name, _str(payload, "text")).public()
+        return section_build(inst.root, name, _str(payload, "text")).public()
 
     @app.post("/api/sections/{instance}/{name}/apply", dependencies=guarded)
     def section_apply(instance: str, name: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
         inst, name = instance_or_404(instance), section_or_404(name)
         text = _str(payload, "text")
-        return write(inst, "section", name, _str(payload, "confirm"), lambda: ed.plan_section(inst.root, name, text),
+        return write(inst, "section", name, _str(payload, "confirm"), lambda: section_build(inst.root, name, text),
                      _dict(payload, "hashes"))
 
     def pair() -> tuple[rd.Instance, rd.Instance]:

@@ -79,9 +79,7 @@ def authored_rows(path: str | Path | None = None) -> list[dict]:
 
 def instance_overrides(root: Path) -> list[dict]:
     """The instance's ``schedule:`` section rows, as written (``[]`` when it has none or it can't be read)."""
-    _, sections, _ = ed._parsed(ed.read_files(Path(root)).settings, ed.SETTINGS)
-    data = sections.get("schedule")
-    return [dict(r) for r in data if isinstance(r, dict)] if isinstance(data, list) else []
+    return _section_rows(ed.read_files(Path(root)).settings)
 
 
 def _name(row: Mapping) -> str:
@@ -218,6 +216,26 @@ def section_text(rows: list[dict]) -> str:
 def merged_row(name: str, authored: list[dict], overrides: list[dict]) -> dict | None:
     """The row ``name`` once ``overrides`` merge over the authored rows (``None`` when there is none)."""
     return next((r for r in sc.merge_rows(authored, overrides) if _name(r) == name), None)
+
+
+def section_problems(settings_text: str) -> list[str]:
+    """Why the ``schedule:`` section of ``settings_text`` wouldn't run as written: each named row merged over the
+    authored row of its name and checked as the form checks it (v5.5 review #3: Advanced · YAML wrote rows the form
+    refuses, and a null ``days`` stopped the server's boot). The settings' own check already refuses a section that
+    isn't a list of named mappings. ``[]`` when there is no section."""
+    authored, overrides = authored_rows(), [r for r in _section_rows(settings_text) if _name(r)]
+    problems = []
+    for row in overrides:
+        name = _name(row)
+        merged = merged_row(name, authored, overrides) or dict(row)
+        problems += [f"{name}: {p}" for p in sc.row_problems(merged, directives=directives())]
+    return problems
+
+
+def _section_rows(settings_text: str) -> list[dict]:
+    _, sections, _ = ed._parsed(settings_text, ed.SETTINGS)
+    data = sections.get("schedule")
+    return [dict(r) for r in data if isinstance(r, dict)] if isinstance(data, list) else []
 
 
 def change_problems(row: Mapping, merged: Mapping | None) -> list[str]:

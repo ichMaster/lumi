@@ -317,6 +317,16 @@ TRIGGER_KEYS = (*TRIGGER_KINDS, "days")
 ROW_KEYS = ("name", "directive", "seeds", "topic", "enabled", "show", *TRIGGER_KEYS)
 
 
+def _days_list(raw: object) -> list:
+    """A row's ``days`` as a list: a list as written, one day name as a list of one, nothing (``days:`` left empty —
+    YAML's null) or anything else as none (v5.5 review #3: a null ``days`` stopped the server's boot)."""
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if isinstance(raw, str):
+        return [raw]
+    return []
+
+
 def _entry_from_row(row: dict) -> ScheduleEntry | None:
     """One ``[[schedule]]`` row → a :class:`ScheduleEntry`, or ``None`` if malformed (skipped)."""
     directive = str(row.get("directive", "")).strip()
@@ -329,7 +339,8 @@ def _entry_from_row(row: dict) -> ScheduleEntry | None:
     topic = str(topic).strip() if topic is not None else None
     enabled = bool(row.get("enabled", True))
     show = bool(row.get("show", False))
-    days_raw = tuple(str(d).strip().lower() for d in row.get("days", []) if str(d).strip())
+    days_list = _days_list(row.get("days"))
+    days_raw = tuple(str(d).strip().lower() for d in days_list if str(d).strip())
     days = tuple(DOW[d] for d in days_raw if d in DOW)
 
     trig: Trigger | None = None
@@ -431,7 +442,11 @@ def _entries(rows: list[dict], overrides: list[dict] | tuple = ()) -> list[Sched
     named = {str(o.get("name") or "").strip() for o in overrides} - {""}
     out = []
     for row in rows:
-        entry = _entry_from_row(row)
+        try:
+            entry = _entry_from_row(row)
+        except Exception as exc:  # noqa: BLE001 — one row never stops the boot (v5.5 review #3)
+            _log.warning("schedule row %r can't be read (%s) — skipped", row.get("name"), type(exc).__name__)
+            continue
         if entry is not None:
             out.append(entry)
         elif str(row.get("name") or "").strip() in named:  # an instance's change made the row invalid — say so
@@ -548,6 +563,8 @@ def row_problems(row: dict, *, directives: Iterable[str] | None = None) -> list[
         if _parse_hm(row["at"]) is None:
             problems.append(f"at: `{row['at']}` — a time HH:MM from 00:00 to 23:59 (quoted in YAML)")
         days = row.get("days") or []
+        if isinstance(days, str):  # one day name: the parser reads it as a list of one
+            days = [days]
         if not isinstance(days, (list, tuple)):
             problems.append(f"days: `{days}` — a list of day names, like [mon, wed, fri]")
         elif unknown := [str(d).strip() for d in days if str(d).strip().lower() not in DOW]:
