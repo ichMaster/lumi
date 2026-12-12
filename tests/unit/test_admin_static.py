@@ -2001,7 +2001,8 @@ def _models_script(answers, body):
             + "const $ = (sel) => sel === '#models' ? SECTION\n"
               "  : sel === '#act-result' ? (SECTION.all().find((n) => n.attrs.id === 'act-result') || null) : null;\n"
             + "const calls = [], dialogs = [], toasts = [];\n"
-            + "let CONFIRM, DEV = 'runtime', PROD = 'prod', NOW_ERROR = null, SAVE_ERROR = null;\n"
+            + "let CONFIRM, DEV = 'runtime', PROD = 'prod', NOW_ERROR = null, SAVE_ERROR = null, HOLD = null,"
+              " GET_ERROR = null;\n"
             + "const showToast = (m, tone) => toasts.push([m, tone || 'ok']);\n"
             + "const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, title: o.title, body: o.body,"
               " action: o.action, typed: o.typed, diff: o.diff }); return CONFIRM; };\n"
@@ -2012,8 +2013,8 @@ def _models_script(answers, body):
 const api = async (path, opts = {}) => {
   const body = opts.body ? JSON.parse(opts.body) : null;
   calls.push({ path, method: opts.method || "GET", body });
-  if (path === "/api/agents/lili/dev/models") return A[DEV];
-  if (path === "/api/agents/lili/prod/models") return A[PROD];
+  if (path === "/api/agents/lili/dev/models") { if (GET_ERROR) throw new Error(GET_ERROR); return A[DEV]; }
+  if (path === "/api/agents/lili/prod/models") { if (HOLD) await HOLD; return A[PROD]; }
   const m = /^\\/api\\/agents\\/lili\\/(\\w+)\\/models\\/save$/.exec(path);
   if (m && body.preview && SAVE_ERROR) throw new Error(SAVE_ERROR);
   if (m && body.preview) return A.previews[`${m[1]} ${body.profile ? "profile" : body.role}`];
@@ -2301,6 +2302,28 @@ def test_v5_5_now_on_dev_sends_the_switch_without_a_dialog_and_shows_the_answer_
     assert got["leaks"] is False
 
 
+def test_v5_5_a_switch_now_whose_reload_fails_still_shows_its_answer_and_gives_the_buttons_back(tmp_path):
+    """v5.5 review #9: ``nowModels``' ``finally`` didn't redraw — only a successful reload did — so a switch that took
+    effect, followed by a failed reload, showed no answer and left every button disabled."""
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  await renderModels();
+  const off = () => all().filter((n) => n.tag === "button" && "disabled" in n.attrs).length;
+  const before = off();
+  GET_ERROR = "HTTP 502";
+  await button(card("anthropic").all(), "Now").on.click();
+  console.log(JSON.stringify({ busy: mdl.busy, msg: texts(all(), "mo-msg"), before, after: off(),
+                               act: words($("#act-result")) }));
+})();
+"""))
+    assert got["busy"] is False
+    assert got["msg"] == ["switch dev to the anthropic profile now: switched by /model-set anthropic — until the "
+                          "restart"]
+    assert got["act"].endswith("HTTP 502")  # the failed reload said on the action line
+    assert got["after"] == got["before"]  # the buttons back: only those off by design (a keyless provider's) stay off
+
+
 def test_v5_5_models_is_in_the_rail_after_the_schedule_and_its_strings_and_roles_exist():
     import re
 
@@ -2409,7 +2432,7 @@ def _schedule_script(answers, body):
             + "const $ = (sel) => sel === '#schedule' ? SECTION\n"
               "  : sel === '#act-result' ? (SECTION.all().find((n) => n.attrs.id === 'act-result') || null) : null;\n"
             + "const calls = [], dialogs = [], toasts = [];\n"
-            + "let CONFIRM, PREVIEW = 'preview_ok', RUN_ERROR = null;\n"
+            + "let CONFIRM, PREVIEW = 'preview_ok', RUN_ERROR = null, HOLD = null, RUN_HOLD = null, GATE = null;\n"
             + "const showToast = (m, tone) => toasts.push([m, tone || 'ok']);\n"
             + "const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, title: o.title,"
               " body: typeof o.body === 'string' ? o.body : o.body.textContent.replace(/\\s+/g, ' ').trim(),"
@@ -2421,10 +2444,11 @@ def _schedule_script(answers, body):
 const api = async (path, opts = {}) => {
   const body = opts.body ? JSON.parse(opts.body) : null;
   calls.push({ path, method: opts.method || "GET", body });
+  if (/\\/schedule$/.test(path) && HOLD && path.includes("/prod/")) await HOLD;  // prod's answer held back
   if (/\\/schedule$/.test(path)) return A[path.includes("/prod/") ? "prod" : "dev"];
-  if (path.endsWith("/schedule/preview")) return A[PREVIEW];
+  if (path.endsWith("/schedule/preview")) return GATE ? GATE(body) : A[PREVIEW];
   for (const r of ["save", "reset", "copy"]) if (path.endsWith(`/schedule/${r}`)) return body.preview ? A[`${r}_preview`] : A.save;
-  if (path.endsWith("/run")) { if (RUN_ERROR) throw new Error(RUN_ERROR); return A.run; }
+  if (path.endsWith("/run")) { if (RUN_HOLD) await RUN_HOLD; if (RUN_ERROR) throw new Error(RUN_ERROR); return A.run; }
   if (/^\\/api\\/settings\\/\\w+\\/preview$/.test(path)) return A.settings_preview;
   if (/^\\/api\\/settings\\/\\w+\\/apply$/.test(path)) return A.settings_apply;
   throw new Error(`unexpected ${path}`);
@@ -2445,6 +2469,82 @@ const posts = (re) => calls.filter((c) => c.method === "POST" && (!re || re.test
 const leaks = () => all().some((n) => (n.text || "").includes("TOKEN-XYZ") || "innerHTML" in n.attrs
   || Object.values(n.attrs).some((v) => v.includes("TOKEN-XYZ")));
 """ + body)
+
+
+def test_v5_5_the_yaml_card_follows_the_file_until_edited_and_applies_on_its_own_instance_with_its_load_hashes():
+    """v5.5 review #4: the card kept the text it first loaded, and its Apply sent the preview's hashes — a form's save
+    made since was silently written over. Now an unedited card takes the file as it is at each draw, and Apply sends
+    the hashes the edit began from (a change since → the server's "the settings changed", nothing written).
+    Review #5: a card previews and applies on the instance it was loaded for, never the switcher's."""
+    import json
+
+    js = _js()
+    shared = (js[js.index("const asText = "):js.index("\n", js.index("const asText = ")) + 1]
+              + js[js.index("const badge = "):js.index("\n", js.index("const badge = ")) + 1]
+              + js[js.index("const sec = "):js.index("\n", js.index("const sec = ")) + 1]
+              + js[js.index("const restartedText = "):js.index("function plural(")])
+    got = _node_eval(FAKE_DOM + LOG_DOM + f"\nconst STRINGS = {json.dumps(_strings())};\n" + """
+const state = { view: "schedule", instance: "dev", agent: "lili", token: "T", lastAction: null };
+const SECTION = new N("section");
+const $ = (sel) => sel === "#act-result" ? (SECTION.all().find((n) => n.attrs.id === "act-result") || null) : null;
+const calls = [], dialogs = [];
+const FILES = { dev: { text: "- name: catchup\\n  every: 2h\\n", hashes: { "settings.yaml": "h1" } },
+                prod: { text: "", hashes: { "settings.yaml": "p1" } } };
+let CONFIRM;
+const showToast = () => {};
+const refresh = () => {};
+const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, body: o.body.textContent }); return CONFIRM; };
+const api = async (path, opts = {}) => {
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  calls.push([path, body]);
+  const m = /^\\/api\\/sections\\/(\\w+)\\/schedule(\\/\\w+)?$/.exec(path);
+  if (m && !m[2]) return { text: FILES[m[1]].text, hashes: FILES[m[1]].hashes, merged: [] };
+  if (m && m[2] === "/preview") return { ok: true, problems: [], diff: "-  every: 4h\\n+  cron: 0 9 * * 1", hashes: FILES[m[1]].hashes };
+  if (m && m[2] === "/apply") {
+    if (JSON.stringify(body.hashes) !== JSON.stringify(FILES[m[1]].hashes))
+      throw new Error("the settings changed since this preview — reload and preview again; nothing was written");
+    return { ok: true, restarted: { server: "restarted" } };
+  }
+  throw new Error(`unexpected ${path}`);
+};
+""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "diffBlock", "previewBlock", "mergedView")
+        + "".join("async " + _whole(n) for n in ("sectionCard", "previewSection", "applySection")) + shared
+        + js[js.index("async function runWrite("):js.index("\n}\n", js.index("async function runWrite(")) + 3] + """
+const area = (card) => card.all().find((n) => n.tag === "textarea");
+(async () => {
+  const first = area(await sectionCard("dev", "schedule")).value;
+  FILES.dev = { text: "- name: catchup\\n  every: 4h\\n", hashes: { "settings.yaml": "h2" } };  // the form saved 4h
+  const followed = area(await sectionCard("dev", "schedule")).value;
+  const ta = area(await sectionCard("dev", "schedule"));
+  ta.on.input({ target: { value: "- name: catchup\\n  cron: 0 9 * * 1\\n" } });  // the owner edits from 4h
+  FILES.dev = { text: "- name: catchup\\n  every: 6h\\n", hashes: { "settings.yaml": "h3" } };  // a save elsewhere
+  const kept = area(await sectionCard("dev", "schedule")).value;
+  state.instance = "prod";  // switched while the dev card is on the page
+  calls.length = 0;
+  await previewSection("dev/schedule", "schedule");
+  await applySection("dev/schedule", "schedule");
+  const stale = { calls: calls.splice(0), act: $("#act-result") ? 1 : 0, text: sec.text["dev/schedule"] };
+  // the dev card reloaded from the edit's own start: Apply goes through, the card follows the file again
+  sec.loaded["dev/schedule"].hashes = FILES.dev.hashes;
+  await applySection("dev/schedule", "schedule");
+  const applied = { calls: calls.splice(0), cleared: !("dev/schedule" in sec.text) && !("dev/schedule" in sec.loaded) };
+  CONFIRM = "prod";
+  await sectionCard("prod", "schedule");
+  await previewSection("prod/schedule", "schedule");
+  await applySection("prod/schedule", "schedule");
+  console.log(JSON.stringify({ first, followed, kept, stale, applied, prodDialogs: dialogs, prod: calls.slice(-2) }));
+})();
+""")
+    assert got["first"].endswith("every: 2h\n") and got["followed"].endswith("every: 4h\n")  # unedited: follows
+    assert got["kept"].endswith("cron: 0 9 * * 1\n")  # an edit is never replaced under the owner's hands
+    stale = got["stale"]
+    assert [c[0] for c in stale["calls"]] == ["/api/sections/dev/schedule/preview", "/api/sections/dev/schedule/apply"]
+    assert stale["calls"][1][1]["hashes"] == {"settings.yaml": "h2"}  # the hashes the edit began from, refused
+    assert stale["text"].endswith("cron: 0 9 * * 1\n")  # refused: the edit stays to be redone
+    assert [c[0] for c in got["applied"]["calls"]] == ["/api/sections/dev/schedule/apply"] and got["applied"]["cleared"]
+    [d] = got["prodDialogs"]  # prod: the typed "prod", its sentence and the preview's diff
+    assert d["instance"] == "prod" and "+  cron: 0 9 * * 1" in d["body"] and "-  every: 4h" in d["body"]
+    assert got["prod"][1][0] == "/api/sections/prod/schedule/apply" and got["prod"][1][1]["confirm"] == "prod"
 
 
 def test_v5_5_the_schedule_view_draws_the_rows_their_origin_last_firings_and_the_scheduler_side(tmp_path):
@@ -2689,6 +2789,89 @@ def test_v5_5_reset_copy_the_switch_run_now_and_the_scheduler_settings_send_thei
     assert got["off"]["posts"][0] == ["/api/settings/dev/preview", {"changes": {"scheduler.enabled": "false"}}]
 
 
+def test_v5_5_while_a_paid_run_goes_on_no_other_action_starts_and_its_switches_are_off(tmp_path):
+    """v5.5 review #6: a plan's ``finally`` cleared the busy flag of a Run now still running, so a second confirmed
+    run could overlap the first — two paid calls. Now each action returns at once while another runs, and the row
+    switches and the scheduler's switch are disabled meanwhile."""
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  let release;
+  RUN_HOLD = new Promise((r) => { release = r; });
+  calls.length = 0;
+  const run = button(all(), "Run now").on.click();  // the paid run, held
+  await new Promise((r) => setTimeout(r, 0));
+  const switches = all().filter((n) => n.attrs.role === "switch").map((n) => "disabled" in n.attrs);
+  CONFIRM = null;
+  await toggleRow(schedRow("night-note"), false);  // a plan meanwhile: nothing asked, nothing sent
+  await runRow(schedRow("catchup"));  // a second run meanwhile: nothing sent
+  await settingsPlan("x", "dev", { "scheduler.day_cap": "3" });
+  const during = { busy: sch.busy, posts: posts(), dialogs: dialogs.length, switches,
+                   runOff: "disabled" in button(all(), "Run now").attrs };
+  release();
+  await run;
+  console.log(JSON.stringify({ during, after: { busy: sch.busy, posts: posts().length,
+    switches: all().filter((n) => n.attrs.role === "switch").some((n) => "disabled" in n.attrs) } }));
+})();
+"""))
+    d = got["during"]
+    assert d["busy"] is True and d["runOff"] is True
+    assert d["posts"] == [["/api/agents/lili/dev/schedule/catchup/run", {}]]  # only the first run
+    assert d["dialogs"] == 1  # the run's own; the plans asked nothing
+    assert d["switches"] and all(d["switches"])
+    assert got["after"] == {"busy": False, "posts": 1, "switches": False}
+
+
+def test_v5_5_a_plan_for_one_row_keeps_another_rows_open_form_and_shows_its_answer_on_its_row(tmp_path):
+    """v5.5 review #14: a switch's plan closed the open form of another row (its edits lost), and its own answer was
+    drawn only inside an open form. Now only the plan's own row's form closes, and a row without an open form shows
+    its last answer under its line."""
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  sch.form.topic = "edited, not saved";
+  await toggleRow(schedRow("night-note"), false);
+  const kept = { open: sch.open, topic: sch.form && sch.form.topic };
+  const night = texts(row("night-note").all(), "sc-msg"), inForm = texts(row("catchup").all(), "sc-msg");
+  await resetRow(schedRow("catchup"));  // its own row's plan: its form closes
+  console.log(JSON.stringify({ kept, night, inForm, closed: sch.open,
+                               catchup: texts(row("catchup").all(), "sc-msg") }));
+})();
+"""))
+    assert got["kept"] == {"open": "catchup", "topic": "edited, not saved"}
+    assert len(got["night"]) == 1 and got["night"][0].startswith("turn off night-note on dev: done")
+    assert got["inForm"] == []
+    assert got["closed"] is None and got["catchup"][0].startswith("reset catchup to the authored row on dev: done")
+
+
+def test_v5_5_a_preview_that_failed_after_a_newer_one_answered_is_dropped(tmp_path):
+    """v5.5 review #8: ``livePreview``'s ``catch`` skipped the staleness check its success branch has, so a slow 5h
+    preview failing after the 6h one answered showed "HTTP 502" under a form that says 6h."""
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  let release;
+  const held = new Promise((r) => { release = r; });
+  GATE = async (body) => { if (body.row.every === "5h") { await held; throw new Error("HTTP 502"); } return A.preview_ok; };
+  sch.form.every = "5h";
+  const slow = livePreview();
+  sch.form = { ...sch.form, every: "6h" };
+  await livePreview();
+  release();
+  await slow;
+  console.log(JSON.stringify({ preview: sch.preview, box: texts(all(), "sc-preview").join(" ") }));
+})();
+"""))
+    assert got["preview"] == answers["preview_ok"]
+    assert "HTTP 502" not in got["box"]
+
+
 def test_v5_5_the_schedule_view_says_a_minute_as_a_day_and_a_time_and_lists_the_missed_ones():
     got = _node_eval(_schedule_script({}, """
 const now = "2026-11-10T15:00";
@@ -2715,6 +2898,54 @@ console.log(JSON.stringify({
                            "directive": "think", "idle": "15m"}  # only the chosen kind's fields go
     assert got["seeds"] == {"name": "muse-silent", "topic": "", "show": False, "enabled": True, "kind": "every",
                             "seeds": "core/think_seeds.md", "every": "1h"}  # a blank window is left out
+
+
+def test_v5_5_an_action_that_ends_after_an_instance_switch_never_draws_the_old_instances_rows(tmp_path):
+    """v5.5 review #5: an instance switch kept the old ``data``, so a dev action's ``finally`` → ``drawSchedule()``
+    drew dev's rows under prod's red buttons until prod's answer came — a dev row opened there saved to prod. Now the
+    switch drops the data and the view draws nothing until the new instance's own answer."""
+    answers = _schedule_answers(tmp_path)
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  await renderSchedule();
+  const dev = byClass(all(), "sc-row").length;
+  let release;
+  HOLD = new Promise((r) => { release = r; });
+  state.instance = "prod";
+  const pending = renderSchedule();  // prod's GET held: the switch is on its way
+  SECTION.replaceChildren();
+  drawSchedule();  // what a dev action's finally does meanwhile
+  const during = { nodes: SECTION.children.length, data: sch.data, instance: sch.instance };
+  release();
+  await pending;
+  console.log(JSON.stringify({ dev, during, after: byClass(all(), "sc-row").map((r) => r.attrs["data-name"]),
+                               red: byClass(all(), "btn-confirm-prod").length > 0 }));
+})();
+"""))
+    assert got["dev"] > 0
+    assert got["during"] == {"nodes": 0, "data": None, "instance": "prod"}  # nothing drawn from dev's answer
+    assert got["after"] == [r["name"] for r in answers["prod"]["rows"]]
+
+
+def test_v5_5_a_models_action_that_ends_after_an_instance_switch_draws_nothing_of_the_old_instance(tmp_path):
+    answers = _models_answers(tmp_path)
+    got = _node_eval(_models_script(answers, """
+(async () => {
+  await renderModels();
+  let release;
+  HOLD = new Promise((r) => { release = r; });
+  state.instance = "prod";
+  const pending = renderModels();
+  SECTION.replaceChildren();
+  drawModels();  // a dev Save's or Now's finally, while prod's answer is held
+  const during = { nodes: SECTION.children.length, data: mdl.data };
+  release();
+  await pending;
+  console.log(JSON.stringify({ during, instance: mdl.data.instance, cards: byClass(all(), "mo-card").length }));
+})();
+"""))
+    assert got["during"] == {"nodes": 0, "data": None}
+    assert got["instance"] == "prod" and got["cards"] > 0
 
 
 def test_v5_5_the_schedule_view_is_in_the_rail_and_every_schedule_string_it_uses_exists():

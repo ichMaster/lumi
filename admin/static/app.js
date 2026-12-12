@@ -2797,7 +2797,7 @@ async function saveRule(remove) {
 // services restart → the audit log. The outcome stays on the page (actionLine, the v2.10 review #1 rule).
 const asText = (v) => v == null ? "" : Array.isArray(v) ? v.join(", ") : String(v);
 const cfg = { view: null, edits: {}, preview: null, filter: "", group: null };
-const sec = { text: {}, preview: {} };
+const sec = { text: {}, preview: {}, loaded: {} };  // loaded: the text and the files' hashes the card was loaded with
 const promo = { chosen: new Set(), preview: null, data: null };
 const secr = { view: null, history: [], open: null };
 const hist = { entries: [], pick: 0, instance: null };
@@ -2885,9 +2885,10 @@ async function runWrite(label, call) {  // the outcome stays on the page (the v2
   } catch (e) { setAction(t("actions.refused", { what: label, error: e.message }), true); return null; }
 }
 
-function toggleSwitch(on, label, onToggle) {
+function toggleSwitch(on, label, onToggle, disabled = false) {
   return el("button", { class: `switch ${on ? "on" : ""}`.trim(), type: "button", role: "switch",
-                        "aria-checked": on ? "true" : "false", "aria-label": label, onclick: () => onToggle(!on) },
+                        "aria-checked": on ? "true" : "false", "aria-label": label, disabled: disabled ? "" : null,
+                        onclick: () => onToggle(!on) },
     el("span", { class: "knob" }));
 }
 
@@ -3295,7 +3296,12 @@ function mergedView(s, merged) {
 async function sectionCard(name, s) {  // one section's YAML editor: the schedule's view, and the Models view's Advanced
   const data = await api(`/api/sections/${name}/${s}`);
   const k = `${name}/${s}`;
-  if (!(k in sec.text)) sec.text[k] = data.text;
+  const was = sec.loaded[k];
+  if (!was || sec.text[k] === was.text) {  // unedited: the file as it is now — a form's save shows here (review #4)
+    if (was && was.text !== data.text) sec.preview[k] = null;
+    sec.text[k] = data.text;
+    sec.loaded[k] = { text: data.text, hashes: data.hashes };
+  }
   const ta = el("textarea", { rows: "10", spellcheck: "false", placeholder: t(`sections.${s}.placeholder`),
                               "aria-label": t(`sections.${s}.title`, { instance: name }),
                               oninput: (ev) => { sec.text[k] = ev.target.value; sec.preview[k] = null; } });
@@ -3313,22 +3319,29 @@ async function sectionCard(name, s) {  // one section's YAML editor: the schedul
     el("h2", {}, t("sections.merged")), mergedView(s, data.merged));
 }
 
-async function previewSection(k, s) {
+async function previewSection(k, s) {  // on the instance the card was loaded for (review #5), never the switcher's
+  const name = k.split("/")[0];
   try {
-    sec.preview[k] = await api(`/api/sections/${state.instance}/${s}/preview`, { method: "POST",
-                                                                                body: JSON.stringify({ text: sec.text[k] }) });
+    sec.preview[k] = await api(`/api/sections/${name}/${s}/preview`, { method: "POST",
+                                                                      body: JSON.stringify({ text: sec.text[k] }) });
   } catch (e) { setAction(t("actions.previewRefused", { error: e.message }), true); }
   refresh();  // the view it was shown in: the schedule's, or the Models view's Advanced · YAML
 }
 
-async function applySection(k, s) {  // a schedule or models save on prod keeps the typed "prod" (a plan, like a setting)
-  const name = state.instance;
+// A schedule or models save on prod keeps the typed "prod" (a plan, like a setting), its diff in the dialog. It goes
+// to the instance the card was loaded for, with the hashes of the files the edit began from: a change made elsewhere
+// since (a form's save) refuses it — "the settings changed" — instead of being written over (review #4, #5).
+async function applySection(k, s) {
+  const name = k.split("/")[0];
   const what = t("actions.applySection", { section: s, instance: name });
-  const confirm = await askConfirm(name, t("sections.applyTitle", { section: s }));
+  const title = t("sections.applyTitle", { section: s });
+  const confirm = await askConfirm(name, title, { body: el("div", {},
+    el("div", {}, name === "prod" ? t("actions.restartsOnProd", { what: title }) : ""),
+    diffBlock((sec.preview[k] || {}).diff)) });
   if (confirm === null) { setAction(t("actions.cancelled", { what }), true); return; }
   const r = await runWrite(what, () => api(`/api/sections/${name}/${s}/apply`, { method: "POST",
-    body: JSON.stringify({ text: sec.text[k], hashes: sec.preview[k].hashes, confirm }) }));
-  if (r) { delete sec.text[k]; delete sec.preview[k]; }
+    body: JSON.stringify({ text: sec.text[k], hashes: (sec.loaded[k] || sec.preview[k]).hashes, confirm }) }));
+  if (r) { delete sec.text[k]; delete sec.preview[k]; delete sec.loaded[k]; }
   refresh();
 }
 
@@ -3433,7 +3446,7 @@ function schedRowEl(r, name, now) {
   return el("div", { class: `sc-row ${open ? "open" : ""} ${r.enabled ? "" : "off"}`.replace(/\s+/g, " ").trim(),
                      "data-name": r.name || "" },
     el("div", { class: "sc-grid sc-line" },
-      toggleSwitch(r.enabled, t("schedule.fields.on"), (on) => toggleRow(r, on)),
+      toggleSwitch(r.enabled, t("schedule.fields.on"), (on) => toggleRow(r, on), sch.busy),  // review #6
       el("button", { class: "sc-name", type: "button", "aria-expanded": open ? "true" : "false",
                      onclick: () => openRow(open ? null : r) },
         el("span", { class: "name" }, r.name || "—"),
@@ -3445,7 +3458,7 @@ function schedRowEl(r, name, now) {
       lastCell(r, now), nextCell(r, now)),
     (r.problems || []).length ? el("p", { class: "sc-problem" }, icon("warning", 13),
                                    t("schedule.invalid", { problem: r.problems.join("; ") })) : "",
-    open ? schedForm(r, name, now) : "");
+    open ? schedForm(r, name, now) : schedMsg(r.name));  // a switch's or a reset's answer, on its own row (review #14)
 }
 
 function field(label, control, hint) {
@@ -3569,7 +3582,7 @@ function schedulerCard(d, name, now) {
   return el("section", { class: "sc-card" },
     el("div", { class: "sc-card-head" }, el("span", { class: "sc-h" }, t("schedule.scheduler")),
       on ? toggleSwitch(on.value === true, t("schedule.scheduler"),
-                        (v) => saveSettings({ "scheduler.enabled": v ? "true" : "false" })) : ""),
+                        (v) => saveSettings({ "scheduler.enabled": v ? "true" : "false" }), sch.busy) : ""),
     (d.missed || []).map((m) => el("p", { class: "sc-warn" }, icon("warning", 13), missedWords(m.name, m.at, now))),
     d.served && d.day_cap != null ? el("p", { class: "dim" }, t("schedule.firedToday", { n: d.fired_today ?? 0, cap: d.day_cap })) : "",
     el("div", { class: "sc-settings" }, rows.filter(([k]) => by(k)).map(([k, label]) =>
@@ -3590,7 +3603,9 @@ function nextUpCard(d, now) {
 }
 
 function drawSchedule() {
-  const d = sch.data, name = sch.instance, now = d.now;
+  const d = sch.data, name = sch.instance;
+  if (!d || d.instance !== name) return;  // an action that ends after a switch: never the old instance's rows (review #5)
+  const now = d.now;
   const adding = sch.open === "+new";
   $("#schedule").replaceChildren(
     actionLine(),
@@ -3611,7 +3626,11 @@ function drawSchedule() {
 
 async function renderSchedule() {
   const name = state.instance;
-  if (sch.instance !== name) Object.assign(sch, { open: null, form: null, preview: null, msg: null, settings: {}, instance: name });
+  if (sch.instance !== name) {
+    clearTimeout(sch.timer);
+    Object.assign(sch, { open: null, form: null, preview: null, msg: null, settings: {}, data: null, adv: null,
+                         previewNode: null, instance: name });
+  }
   const [data, adv] = await Promise.all([api(`/api/agents/${state.agent}/${name}/schedule`),
                                          sectionCard(name, "schedule").catch(() => null)]);
   if (state.instance !== name) return;
@@ -3647,6 +3666,7 @@ async function livePreview() {  // the form's row through the preview route; onl
     sch.preview = p;
   } catch (e) {
     if (e.message === "401") return null;
+    if (sch.form !== f || JSON.stringify(formBody(f)) !== want) return null;  // a stale failure too (review #8)
     sch.preview = { ok: false, problems: [e.message] };
   }
   const box = previewBox(sch.data.now);
@@ -3658,6 +3678,7 @@ async function livePreview() {  // the form's row through the preview route; onl
 // A plan (save, reset, copy, the settings): its preview (the diff, the problems) → the dialog, on dev too (prod: the
 // typed "prod") → the write with the previewed files' hashes → the view again. The answer stays where it was asked.
 async function schedulePlan({ what, where, target, path, body, title, action }) {
+  if (sch.busy) return;  // one action at a time: a plan's end never frees a paid run still going (review #6)
   sch.busy = true;
   sch.msg = null;
   drawSchedule();
@@ -3688,7 +3709,7 @@ async function schedulePlan({ what, where, target, path, body, title, action }) 
     const r = await runWrite(what, () => api(path, { method: "POST", body: JSON.stringify({ ...body, hashes: p.hashes, confirm }) }));
     sch.msg = r ? { where, text: t("actions.done", { what, restarted: restartedText(r) }) }
       : { where, text: (state.lastAction && state.lastAction.text) || "", error: true };
-    if (r && where !== "settings") Object.assign(sch, { open: null, form: null, preview: null });
+    if (r && sch.open === where) Object.assign(sch, { open: null, form: null, preview: null });  // its own form only
     if (r && where === "settings") sch.settings = {};
     await renderSchedule().catch((e) => setAction(e.message, true));
   } finally {
@@ -3736,6 +3757,7 @@ function saveSettings(changes) {  // the scheduler's settings: the v2.11 setting
 }
 
 async function settingsPlan(what, name, changes) {
+  if (sch.busy) return;
   sch.busy = true;
   sch.msg = null;
   drawSchedule();
@@ -3774,6 +3796,7 @@ async function settingsPlan(what, name, changes) {
 
 // Run now: one paid call — the dialog says so on dev too (prod: the typed "prod"); her thought shown where it was asked.
 async function runRow(r) {
+  if (sch.busy) return;  // never a second paid run beside one still going
   const name = sch.instance;
   const what = t("schedule.whatRun", { row: r.name, instance: name });
   const confirm = await askConfirm(name, t("schedule.runTitle", { row: r.name, instance: name }),
@@ -3944,6 +3967,7 @@ function modelsNotes(d, name) {  // the instance's server unreachable, or its se
 
 function drawModels() {
   const d = mdl.data, name = mdl.instance;
+  if (!d || d.instance !== name) return;  // an action that ends after a switch: never the old instance's (review #5)
   const roles = MODEL_ROLES.map((role) => (d.roles || []).find((r) => r.role === role)).filter(Boolean);
   $("#models").replaceChildren(
     actionLine(),
@@ -3963,7 +3987,7 @@ function drawModels() {
 
 async function renderModels() {
   const name = state.instance;
-  if (mdl.instance !== name) Object.assign(mdl, { open: null, pick: {}, msg: null, instance: name });
+  if (mdl.instance !== name) Object.assign(mdl, { open: null, pick: {}, msg: null, data: null, adv: null, instance: name });
   const [data, adv] = await Promise.all([api(`/api/agents/${state.agent}/${name}/models`),
                                          sectionCard(name, "models").catch(() => null)]);
   if (state.instance !== name) return;
@@ -4065,6 +4089,7 @@ async function nowModels(what, where, body) {
     setAction(t("actions.refused", { what, error: e.message }), true);
   } finally {
     mdl.busy = false;
+    drawModels();  // the answer in place and the buttons back, even when the reload below fails (review #9)
   }
   await renderModels().catch((e) => setAction(e.message, true));
 }
