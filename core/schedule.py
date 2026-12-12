@@ -40,11 +40,17 @@ DOW: dict[str, int] = {
 _TRIGGER_KEYS = ("cron", "between", "at", "every", "idle")  # detection order (most specific first)
 
 
-def _parse_duration(raw: object) -> int:
-    """A duration like ``"10m"`` / ``"2h"`` / ``"600s"`` / ``"90"`` → **seconds** (0 on junk)."""
+# The longest duration a row may give (v5.5 review #2): past it the firing math overflows a datetime (``inf`` at
+# once, ``99999999999d`` in ``next_due``), so a longer one is junk to the parser and the row is skipped.
+MAX_DURATION_S = 366 * 86400
+
+
+def _duration_seconds(raw: object) -> float | None:
+    """A duration like ``"10m"`` / ``"2h"`` / ``"600s"`` / ``"90"`` → its seconds as written (``inf`` and a
+    negative one included); ``None`` when it isn't a number."""
     s = str(raw or "").strip().lower()
     if not s:
-        return 0
+        return None
     unit, mult = s[-1], 1
     if unit == "s":
         s, mult = s[:-1], 1
@@ -55,9 +61,18 @@ def _parse_duration(raw: object) -> int:
     elif unit == "d":
         s, mult = s[:-1], 86400
     try:
-        return max(0, int(float(s) * mult))
+        return float(s) * mult
     except ValueError:
+        return None
+
+
+def _parse_duration(raw: object) -> int:
+    """A duration → **seconds**, 0 on junk: not a number, not above zero (NaN too), or longer than
+    :data:`MAX_DURATION_S`."""
+    secs = _duration_seconds(raw)
+    if secs is None or not 0 < secs <= MAX_DURATION_S:
         return 0
+    return int(secs)
 
 
 def _parse_hm(raw: object) -> tuple[int, int] | None:
@@ -456,6 +471,16 @@ def load_schedule(path: str | Path, overrides: list[dict] | tuple = ()) -> list[
 
 # --- v5.5 LUMI-361: the panel's schedule math — a row's problems, its firings, the missed ones, its words --------
 _DURATION_HINT = "a duration above zero, like 10m, 2h or 600s"
+
+
+def _duration_problem(key: str, raw: object) -> str | None:
+    """Why ``raw`` isn't a duration the parser takes, naming the field — ``None`` when it is one."""
+    secs = _duration_seconds(raw)
+    if secs is not None and secs > MAX_DURATION_S:  # inf too
+        return f"{key}: `{raw}` — at most 366 days"
+    if _parse_duration(raw) <= 0:
+        return f"{key}: `{raw}` — {_DURATION_HINT}"
+    return None
 _CRON_FIELDS = (("minute", 0, 59), ("hour", 0, 23), ("day-of-month", 1, 31), ("month", 1, 12),
                 ("day-of-week", 0, 7))
 _DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -517,8 +542,8 @@ def row_problems(row: dict, *, directives: Iterable[str] | None = None) -> list[
             problems.append(f"between: `{span}` — a window HH:MM-HH:MM, like 08:00-23:00")
         if "every" not in row:
             problems.append("between needs every — " + _DURATION_HINT)
-        elif _parse_duration(row.get("every")) <= 0:
-            problems.append(f"every: `{row.get('every')}` — {_DURATION_HINT}")
+        elif problem := _duration_problem("every", row.get("every")):
+            problems.append(problem)
     elif kind == "at":
         if _parse_hm(row["at"]) is None:
             problems.append(f"at: `{row['at']}` — a time HH:MM from 00:00 to 23:59 (quoted in YAML)")
@@ -527,8 +552,8 @@ def row_problems(row: dict, *, directives: Iterable[str] | None = None) -> list[
             problems.append(f"days: `{days}` — a list of day names, like [mon, wed, fri]")
         elif unknown := [str(d).strip() for d in days if str(d).strip().lower() not in DOW]:
             problems.append(f"days: `{', '.join(unknown)}` — each one of mon, tue, wed, thu, fri, sat, sun")
-    elif _parse_duration(row[kind]) <= 0:  # every / idle
-        problems.append(f"{kind}: `{row[kind]}` — {_DURATION_HINT}")
+    elif problem := _duration_problem(kind, row[kind]):  # every / idle
+        problems.append(problem)
     return problems
 
 

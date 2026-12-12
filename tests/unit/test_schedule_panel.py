@@ -46,6 +46,7 @@ VALID = [
     {"directive": "think", "cron": "*/10 7-9 * * 1-5"},
     {"seeds": "core/think_seeds.md", "idle": "15m"},
     {"directive": "think!", "every": "1h"},
+    {"directive": "think", "every": "366d"},  # the longest a duration may be
 ]
 
 BROKEN = [  # (row, a phrase its problem names)
@@ -62,6 +63,13 @@ BROKEN = [  # (row, a phrase its problem names)
     ({"directive": "think", "between": "0830", "every": "1h"}, "between: `0830` — a window HH:MM-HH:MM"),
     ({"directive": "think", "between": "08:30-24:30", "every": "1h"}, "between: `08:30-24:30`"),
     ({"directive": "think", "cron": "* * *"}, "cron: `* * *` — five fields"),
+    # v5.5 review #2: past 366 days a duration overflowed the firing math (a 500, then a broken GET /v1/schedule)
+    ({"directive": "think", "every": "inf"}, "every: `inf` — at most 366 days"),
+    ({"directive": "think", "every": "1e400s"}, "every: `1e400s` — at most 366 days"),
+    ({"directive": "think", "idle": "99999999999d"}, "idle: `99999999999d` — at most 366 days"),
+    ({"directive": "think", "between": "08:30-23:30", "every": "367d"}, "every: `367d` — at most 366 days"),
+    ({"directive": "think", "every": "nan"}, "every: `nan` — a duration above zero"),
+    ({"directive": "think", "every": "-5m"}, "every: `-5m` — a duration above zero"),
 ]
 
 
@@ -263,3 +271,18 @@ def test_missed_firings_across_a_dst_change_are_the_schedulers_own(tmp_path):
     expected = _replay(tmp_path, last + MINUTE, last, trig, n=4, zone=True)
     assert [m.isoformat() for m in missed_firings(now, last, trig, grace_s=60, tz=KYIV)] == [
         e.isoformat() for e in expected]
+
+
+def test_the_longest_duration_still_has_its_firings_and_no_row_can_overflow_them():
+    """v5.5 review #2: ``next_due`` / ``next_firings`` / ``missed_firings`` over the longest duration allowed stay
+    datetimes (``99999999999d`` overflowed them: a permanent 500 on the server's schedule and the panel's)."""
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    trig = _entry_from_row({"directive": "think", "every": "366d"}).trigger
+    assert trig.interval_s == 366 * 86400
+    last = now - timedelta(days=1)
+    assert next_firings(now, last, trig, n=2, tz=ZoneInfo("Europe/Kyiv")) == []  # beyond the horizon: none, no error
+    assert next_due(now, last, trig) is None or next_due(now, last, trig) > now
+    assert missed_firings(now, last, trig, grace_s=600) == []
+    for raw in ("inf", "1e400s", "99999999999d", "367d"):
+        assert _entry_from_row({"directive": "think", "every": raw}) is None
+

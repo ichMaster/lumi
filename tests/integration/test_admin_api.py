@@ -953,7 +953,10 @@ def test_v5_5_an_invalid_row_is_refused_with_its_reason_and_nothing_is_written(m
     client, _runner, _servers, tmp_path = models_world
     before = _file(tmp_path, "dev")
     for change, reason in (({"every": "10x"}, "every: `10x`"), ({"directive": "dance"}, "directive `dance`"),
-                           ({"kind": "cron"}, "kind: `cron`")):
+                           ({"kind": "cron"}, "kind: `cron`"),
+                           # review #2: an infinite or a huge duration was a 500, then a broken server schedule
+                           ({"every": "inf"}, "every: `inf` — at most 366 days"),
+                           ({"every": "99999999999d"}, "every: `99999999999d` — at most 366 days")):
         form = _form(client, "dev", "catchup", **change)
         preview = client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH, json={"row": form}).json()
         assert preview["ok"] is False and any(reason in p for p in preview["problems"]), preview
