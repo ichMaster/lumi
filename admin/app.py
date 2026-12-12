@@ -59,6 +59,7 @@ LOG_STREAMS_MAX = 4  # v5.3: the live tails open at once
 LOG_BEAT_S = 15.0  # v5.3: a comment on a quiet stream, so a proxy keeps it open
 STATE_FIELDS = ("model", "provider", "profile", "mood", "theme", "session_id", "think_show", "stream_enabled")
 BROWSER_MAX = 200  # v5.4: the most characters of a request's User-Agent an audit entry keeps
+RUN_TIMEOUT_S = 300  # v5.5 review #11: a schedule row's Run now waits this long (a tool-using act runs past 90 s)
 # v5.4 (LUMI-357): the client of the request being served — its address and browser — for its audit entry
 _CLIENT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("audit_client", default=None)
 
@@ -925,11 +926,17 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         if not token:
             record("schedule run", inst.name, name, "refused: no server.token")
             raise HTTPException(status_code=409, detail=f"{inst.name} has no server.token to run it with")
-        status, body, _ms = post(f"{inst.url.rstrip('/')}/v1/directive",
-                                 {"Authorization": f"Bearer {token}", "X-Lumi-Client": "admin"}, body={"line": line})
+        status, body, ms = post(f"{inst.url.rstrip('/')}/v1/directive",
+                                {"Authorization": f"Bearer {token}", "X-Lumi-Client": "admin"}, body={"line": line},
+                                timeout=RUN_TIMEOUT_S)
         if status == 409:
             record("schedule run", inst.name, name, "refused: busy")
             raise HTTPException(status_code=409, detail=f"{inst.name} is busy — a turn is running; try again")
+        if not status and ms >= RUN_TIMEOUT_S * 1000 * 0.95:  # no answer in time: the paid run may still be going
+            record("schedule run", inst.name, name, f"failed: no answer in {RUN_TIMEOUT_S} s (may still be running)")
+            raise HTTPException(status_code=504, detail=(
+                f"{inst.name} gave no answer in {RUN_TIMEOUT_S} s — the run may still be going; wait for her thought "
+                "before running it again"))
         if status != 200 or not isinstance(body, dict):
             why = f"HTTP {status}" if status else "unreachable"
             record("schedule run", inst.name, name, f"failed: {why}")

@@ -1072,3 +1072,20 @@ def test_v5_5_run_now_fires_the_row_once_through_its_server_and_never_stamps_its
     servers.busy.clear()
     r = client.post("/api/agents/lili/prod/schedule/catchup/run", headers=AUTH, json={"confirm": "prod"})
     assert r.status_code == 200 and servers.directives[-1][0] == "prod"
+
+
+def test_v5_5_run_now_waits_300_s_and_a_run_with_no_answer_in_time_may_still_be_going(models_world):
+    """v5.5 review #11: the run used ``post``'s default 90 s; a tool-using act ran past it, the panel said "failed"
+    while the paid run went on, and a retry paid again. Now it waits 300 s and a timeout says it may still be going."""
+    client, _runner, servers, _tmp = models_world
+    servers.slow.add("dev")
+    r = client.post("/api/agents/lili/dev/schedule/catchup/run", headers=AUTH, json={})
+    assert servers.timeouts[-1] == 300
+    assert r.status_code == 504 and r.json()["detail"] == (
+        "dev gave no answer in 300 s — the run may still be going; wait for her thought before running it again")
+    entry = _audit(client)[0]
+    assert (entry["action"], entry["result"]) == ("schedule run", "failed: no answer in 300 s (may still be running)")
+    servers.slow.clear()
+    servers.down.add("dev")  # refused at once: unreachable, not a timeout
+    r = client.post("/api/agents/lili/dev/schedule/catchup/run", headers=AUTH, json={})
+    assert r.status_code == 502 and r.json()["detail"] == "dev didn't run it (unreachable)"

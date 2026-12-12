@@ -69,6 +69,8 @@ class FakeServers:
         self.down: set[str] = set()
         self.urls: list[str] = []
         self.posts: list[str] = []  # v5.2: every POST (only the probe route sends one)
+        self.timeouts: list[float] = []  # each POST's timeout (v5.5 review #11)
+        self.slow: set[str] = set()  # an instance whose POST times out
         self.probe_fails: set[str] = set()  # v5.2: the instances whose model fails a probe
         self.models: dict[str, dict] = {}  # v5.5: each instance's GET /v1/models answer (absent → 404)
         self.commands: list[tuple[str, dict]] = []  # v5.5: each POST /v1/command's (instance, body)
@@ -97,11 +99,15 @@ class FakeServers:
             return (200, self.schedules[name], 10.0) if name in self.schedules else (404, None, 10.0)
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
 
-    def post(self, url: str, headers: dict, body: dict | None = None):
+    def post(self, url: str, headers: dict, body: dict | None = None, timeout: float = 90.0):
         """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure); v5.5: ``POST
-        /v1/command`` and ``POST /v1/directive`` (their bodies recorded, a busy instance → 409)."""
+        /v1/command`` and ``POST /v1/directive`` (their bodies recorded, a busy instance → 409; ``slow``: no answer
+        within the ``timeout`` asked, as ``urllib_post`` says it — status 0 after that long)."""
         self.posts.append(url)
+        self.timeouts.append(timeout)
         name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
+        if name in self.slow:
+            return 0, None, timeout * 1000
         if name in self.down:
             return 0, None, 5000.0
         if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
