@@ -70,6 +70,11 @@ BROKEN = [  # (row, a phrase its problem names)
     ({"directive": "think", "between": "08:30-23:30", "every": "367d"}, "every: `367d` — at most 366 days"),
     ({"directive": "think", "every": "nan"}, "every: `nan` — a duration above zero"),
     ({"directive": "think", "every": "-5m"}, "every: `-5m` — a duration above zero"),
+    # v5.5 review #13: a seeds file outside the app (its lines served and sent to the model)
+    ({"seeds": "/settings/secrets.yaml", "idle": "15m"}, "seeds: `/settings/secrets.yaml` — a file inside the app"),
+    ({"seeds": "~/notes.md", "idle": "15m"}, "seeds: `~/notes.md` — a file inside the app"),
+    ({"seeds": "core/../../settings/secrets.yaml", "idle": "15m"}, "its path relative and without `..`"),
+    ({"seeds": "core\\..\\..\\x.md", "idle": "15m"}, "seeds: `core\\..\\..\\x.md`"),
 ]
 
 

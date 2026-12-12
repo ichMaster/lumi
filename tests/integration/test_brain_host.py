@@ -297,12 +297,12 @@ def test_an_unnamed_row_is_named_by_its_directive_and_a_failure_by_its_type(tmp_
     assert _fired(caplog) == ["fired think → failed: RuntimeError", "fired think → silent"]
 
 
-def test_an_empty_seeds_menu_fires_nothing_and_says_so(tmp_path, caplog):
+def test_an_empty_seeds_menu_fires_nothing_and_says_so(tmp_path, caplog, monkeypatch):
     caplog.set_level("INFO", logger="lumi.schedule")
-    seeds = tmp_path / "seeds.md"
-    seeds.write_text("# only a comment\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)  # a seeds path is relative to the app's folder (v5.5 review #13)
+    (tmp_path / "seeds.md").write_text("# only a comment\n", encoding="utf-8")
     (tmp_path / "s").mkdir()
-    host, app, core, clock = _setup(tmp_path / "s", f'[[schedule]]\nname = "muse"\nseeds = "{seeds}"\nevery = "10m"\n')
+    host, app, core, clock = _setup(tmp_path / "s", '[[schedule]]\nname = "muse"\nseeds = "seeds.md"\nevery = "10m"\n')
     host.scheduler_tick(clock())
     assert _fired(caplog) == ["fired muse → nothing"]
     assert core._repo.thoughts_since("2000-01-01") == []

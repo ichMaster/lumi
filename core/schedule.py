@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -317,6 +318,13 @@ TRIGGER_KEYS = (*TRIGGER_KINDS, "days")
 ROW_KEYS = ("name", "directive", "seeds", "topic", "enabled", "show", *TRIGGER_KEYS)
 
 
+def seeds_inside(seeds: str) -> bool:
+    """A row's ``seeds`` names a file inside the app: a relative path with no ``..`` (v5.5 review #13 — an absolute
+    path, ``~`` or ``..`` could name any file, its lines then served by ``GET /v1/schedule`` and sent to the model)."""
+    s = seeds.strip()
+    return bool(s) and not s.startswith(("/", "~", "\\")) and ".." not in re.split(r"[/\\]", s)
+
+
 def _days_list(raw: object) -> list:
     """A row's ``days`` as a list: a list as written, one day name as a list of one, nothing (``days:`` left empty —
     YAML's null) or anything else as none (v5.5 review #3: a null ``days`` stopped the server's boot)."""
@@ -332,6 +340,8 @@ def _entry_from_row(row: dict) -> ScheduleEntry | None:
     directive = str(row.get("directive", "")).strip()
     seeds = str(row.get("seeds", "")).strip()
     if not directive and not seeds:
+        return None
+    if seeds and not seeds_inside(seeds):  # a file outside the app: skipped (review #13)
         return None
     if not directive:  # a seeds-menu row: a nominal label for the id/cap bucket
         directive = "seeds"
@@ -541,6 +551,9 @@ def row_problems(row: dict, *, directives: Iterable[str] | None = None) -> list[
     if not directive and not seeds:
         problems.append("no directive — give `directive` (one of her directives) or `seeds` (a file of %directive "
                         "lines)")
+    elif seeds and not seeds_inside(seeds):
+        problems.append(f"seeds: `{seeds}` — a file inside the app, its path relative and without `..`, like "
+                        "core/think_seeds.md")
     elif directive and not seeds and directives is not None:
         known = {str(d).lower() for d in directives}
         if directive.lower().removesuffix("!") not in known:

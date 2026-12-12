@@ -293,12 +293,14 @@ def test_the_zone_is_the_container_s_tz(monkeypatch):
 # --- run now ------------------------------------------------------------------------------------------------------
 
 
-def test_run_now_sends_the_line_the_scheduler_would_a_shown_row_in_its_open_form(tmp_path):
+def test_run_now_sends_the_line_the_scheduler_would_a_shown_row_in_its_open_form(tmp_path, monkeypatch):
     assert sd.run_line(AUTHORED[1]) == "%catchup! свіжі новини"  # shown → open
     assert sd.run_line(AUTHORED[0]) == "%think"  # silent
+    monkeypatch.chdir(tmp_path)  # a seeds path is relative to the app's folder (review #13)
     seeds = tmp_path / "seeds.md"
     seeds.write_text("%wonder! про море\n", encoding="utf-8")
-    assert sd.run_line({"name": "s", "seeds": str(seeds), "idle": "1h", "show": True}) == "%wonder! про море"
+    assert sd.run_line({"name": "s", "seeds": "seeds.md", "idle": "1h", "show": True}) == "%wonder! про море"
+    assert sd.run_line({"name": "s", "seeds": str(seeds), "idle": "1h", "show": True}) == ""  # absolute: skipped
     seeds.write_text("# nothing\n", encoding="utf-8")
-    assert sd.run_line({"name": "s", "seeds": str(seeds), "idle": "1h"}) == ""
+    assert sd.run_line({"name": "s", "seeds": "seeds.md", "idle": "1h"}) == ""
     assert sd.run_line({"name": "bad", "directive": "think"}) == ""  # no trigger: the scheduler skips it
