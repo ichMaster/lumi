@@ -6,7 +6,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pytest
+
 from tests._admin_world import AUTH, PANEL_URL, alerts_world
+
+pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
 
 RULES = """rules:
   - {id: any-check-red, kind: check, scope: [prod, dev], severity: critical}

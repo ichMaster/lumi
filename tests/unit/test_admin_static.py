@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
+
 STATIC = Path(__file__).resolve().parents[2] / "admin" / "static"
 
 
@@ -192,7 +196,8 @@ def _node_eval(script: str):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed — the page's pure helpers are checked where it is")
-    out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=30)
+    # the script on stdin, never as an argument: Linux caps one argument at 128 KB (the views' real answers pass it)
+    out = subprocess.run([node, "-"], input=script, capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -2298,52 +2303,54 @@ def _schedule_answers(tmp_path):
 
     from fastapi.testclient import TestClient
 
-    from tests._admin_world import AUTH, all_secret_values, build_world
+    from tests._admin_world import AUTH, BOX_ZONE, all_secret_values, build_world
 
-    app, _cfg, _runner, servers, _health = build_world(tmp_path)
-    client = TestClient(app)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TZ", BOX_ZONE)  # the box's zone, as compose sets it: the schedule's minutes are its
+        app, _cfg, _runner, servers, _health = build_world(tmp_path)
+        client = TestClient(app)
 
-    def get(path):
-        r = client.get(path, headers=AUTH)
-        assert r.status_code == 200, r.text
-        return r.json()
+        def get(path):
+            r = client.get(path, headers=AUTH)
+            assert r.status_code == 200, r.text
+            return r.json()
 
-    def post(path, body):
-        r = client.post(path, headers=AUTH, json=body)
-        assert r.status_code == 200, r.text
-        return r.json()
+        def post(path, body):
+            r = client.post(path, headers=AUTH, json=body)
+            assert r.status_code == 200, r.text
+            return r.json()
 
-    base = "/api/agents/lili/dev/schedule"
-    authored = next(r for r in get(base)["rows"] if r["name"] == "catchup")
-    form = {"name": "catchup", "directive": "catchup", "topic": authored["topic"], "show": authored["show"],
-            "enabled": True, "kind": "every", "every": "2h", "between": ["08:30", "23:30"]}
-    post(f"{base}/save", {"row": form})
-    post(f"{base}/save", {"row": {"name": "night-note", "directive": "think", "topic": "", "show": False,
-                                  "enabled": True, "kind": "at", "at": "23:10", "days": ["fri"]}})
-    servers.schedules["dev"] = {"now": "2026-11-10T15:00", "quiet_hours": [1, 8], "day_cap": 24, "fired_today": 3,
-                                "entries": [{"name": "catchup", "last_fired": "2026-11-10T08:30",
-                                             "next_due": "2026-11-10T16:30"}]}
-    with open(tmp_path / "dev" / "data" / "lumi.log", "a", encoding="utf-8") as f:
-        f.write("2026-11-10 08:30:20,000 INFO lumi.schedule: fired catchup → shown\n")
-    out = {"dev": get(base), "prod": get("/api/agents/lili/prod/schedule")}
-    out["preview_ok"] = post(f"{base}/preview", {"row": form})
-    out["preview_at"] = post(f"{base}/preview", {"row": {k: v for k, v in form.items() if k not in ("every", "between")}
-                                                 | {"kind": "at", "at": "07:10", "days": ["mon", "fri"]}})
-    out["preview_bad"] = post(f"{base}/preview", {"row": form | {"every": "10x"}})
-    out["reset_preview"] = post(f"{base}/reset", {"name": "catchup", "preview": True})
-    out["copy_preview"] = post(f"{base}/copy", {"name": "catchup", "preview": True})
-    out["save_preview"] = post(f"{base}/save", {"row": form | {"every": "4h"}, "preview": True})
-    out["save"] = post(f"{base}/save", {"row": form | {"every": "4h"}, "hashes": out["save_preview"]["hashes"]})
-    out["run"] = post(f"{base}/catchup/run", {})
-    out["settings_preview"] = post("/api/settings/dev/preview", {"changes": {"scheduler.day_cap": "12"}})
-    out["settings_apply"] = post("/api/settings/dev/apply", {"changes": {"scheduler.day_cap": "12"},
-                                                             "hashes": out["settings_preview"]["hashes"]})
-    for key in ("preview_ok", "preview_at", "reset_preview", "copy_preview", "save_preview", "settings_preview"):
-        assert out[key]["ok"], (key, out[key]["problems"])
-    assert not out["preview_bad"]["ok"] and out["run"]["ok"] and out["run"]["thought"]
-    text = json.dumps(out)
-    assert not any(v in text for v in all_secret_values())  # the page is given no key and no token
-    return out
+        base = "/api/agents/lili/dev/schedule"
+        authored = next(r for r in get(base)["rows"] if r["name"] == "catchup")
+        form = {"name": "catchup", "directive": "catchup", "topic": authored["topic"], "show": authored["show"],
+                "enabled": True, "kind": "every", "every": "2h", "between": ["08:30", "23:30"]}
+        post(f"{base}/save", {"row": form})
+        post(f"{base}/save", {"row": {"name": "night-note", "directive": "think", "topic": "", "show": False,
+                                      "enabled": True, "kind": "at", "at": "23:10", "days": ["fri"]}})
+        servers.schedules["dev"] = {"now": "2026-11-10T15:00", "quiet_hours": [1, 8], "day_cap": 24, "fired_today": 3,
+                                    "entries": [{"name": "catchup", "last_fired": "2026-11-10T08:30",
+                                                 "next_due": "2026-11-10T16:30"}]}
+        with open(tmp_path / "dev" / "data" / "lumi.log", "a", encoding="utf-8") as f:
+            f.write("2026-11-10 08:30:20,000 INFO lumi.schedule: fired catchup → shown\n")
+        out = {"dev": get(base), "prod": get("/api/agents/lili/prod/schedule")}
+        out["preview_ok"] = post(f"{base}/preview", {"row": form})
+        out["preview_at"] = post(f"{base}/preview", {"row": {k: v for k, v in form.items() if k not in ("every", "between")}
+                                                     | {"kind": "at", "at": "07:10", "days": ["mon", "fri"]}})
+        out["preview_bad"] = post(f"{base}/preview", {"row": form | {"every": "10x"}})
+        out["reset_preview"] = post(f"{base}/reset", {"name": "catchup", "preview": True})
+        out["copy_preview"] = post(f"{base}/copy", {"name": "catchup", "preview": True})
+        out["save_preview"] = post(f"{base}/save", {"row": form | {"every": "4h"}, "preview": True})
+        out["save"] = post(f"{base}/save", {"row": form | {"every": "4h"}, "hashes": out["save_preview"]["hashes"]})
+        out["run"] = post(f"{base}/catchup/run", {})
+        out["settings_preview"] = post("/api/settings/dev/preview", {"changes": {"scheduler.day_cap": "12"}})
+        out["settings_apply"] = post("/api/settings/dev/apply", {"changes": {"scheduler.day_cap": "12"},
+                                                                 "hashes": out["settings_preview"]["hashes"]})
+        for key in ("preview_ok", "preview_at", "reset_preview", "copy_preview", "save_preview", "settings_preview"):
+            assert out[key]["ok"], (key, out[key]["problems"])
+        assert not out["preview_bad"]["ok"] and out["run"]["ok"] and out["run"]["thought"]
+        text = json.dumps(out)
+        assert not any(v in text for v in all_secret_values())  # the page is given no key and no token
+        return out
 
 
 def _schedule_section() -> str:

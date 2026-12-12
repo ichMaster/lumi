@@ -24,3 +24,21 @@ def _isolate_runtime(monkeypatch, tmp_path_factory):
     monkeypatch.setenv("LUMI_OUTBOX_PATH", str(bus / "outbox.jsonl"))
     # v2.9: no settings file of the developer's is read — tests that need one pass settings_dir= explicitly.
     monkeypatch.setenv("LUMI_SETTINGS_DIR", str(tmp_path_factory.mktemp("settings")))
+
+
+@pytest.fixture
+def roomy_admin_disk(monkeypatch):
+    """The admin panel's test world on a disk half free, whatever the host's: its health checks read the free space
+    under each data root (``admin.readers.box``, ``statvfs``), so a developer's nearly full disk turned every instance
+    red and added incidents and alerts the tests don't expect (2026-12-12: the Mac at 4 % free). The rest of the box's
+    facts stay real."""
+    from admin import readers as rd
+
+    real = rd.box
+
+    def box(paths, **kw):
+        out = real(paths, **kw)
+        out["disks"] = {str(p): {"total": 100 * 2**30, "free": 50 * 2**30} for p in paths}
+        return out
+
+    monkeypatch.setattr(rd, "box", box)

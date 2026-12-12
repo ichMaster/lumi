@@ -41,6 +41,8 @@ from fastapi.testclient import TestClient
 
 from tests._admin_world import AUTH, all_secret_values, build_world
 
+pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
+
 SET_SECRET = "tok-SET-BY-THE-PANEL-SECRET-4321"
 # v5.5 (LUMI-363): a row the Schedule view's form adds
 NEW_ROW = {"name": "night-muse", "directive": "think", "show": False, "enabled": True, "kind": "idle", "idle": "40m"}

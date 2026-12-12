@@ -46,7 +46,7 @@ def _running(rows: list[dict], fired: dict[str, str], next_due: dict[str, str] |
 
 def _view(overrides=(), running=None, error=None, state=None, lines=None, quiet=(1, 8)):
     return sd.view(instance="dev", authored=AUTHORED, overrides=list(overrides), settings=[], running=running,
-                   error=error, state=state or {}, lines=lines or {}, now=NOW, quiet_hours=quiet, grace_s=90, tz=None,
+                   error=error, state=state or {}, lines=lines or {}, now=NOW, quiet_hours=quiet, grace_s=90, tz=TZ,
                    hashes={"settings.yaml": "h"})
 
 
@@ -236,11 +236,11 @@ def test_the_preview_is_the_scheduler_s_next_five_and_an_invalid_row_has_none():
     row, _ = sd.row_from_form(_form(AUTHORED[1], every="2h"))
     merged = sd.merged_row("catchup", AUTHORED, [sd.override_for(row, AUTHORED[1])])
     last = datetime(2026, 11, 10, 14, 30, tzinfo=TZ)
-    out = sd.preview(merged, [], last_fired=last, now=NOW, quiet_hours=(1, 8), tz=None)
+    out = sd.preview(merged, [], last_fired=last, now=NOW, quiet_hours=(1, 8), tz=TZ)
     want = sc.next_firings(NOW, last, sd.entry_of(merged).trigger, n=5, quiet_hours=(1, 8))
     assert out["ok"] is True and out["next"] == [w.strftime(sd.MINUTE) for w in want]
     assert out["next"][0] == "2026-11-10T16:30" and out["words"] == "every 2 h between 08:30 and 23:30"
-    bad = sd.preview(merged, ["every: `x` — …"], last_fired=None, now=NOW, quiet_hours=None, tz=None)
+    bad = sd.preview(merged, ["every: `x` — …"], last_fired=None, now=NOW, quiet_hours=None, tz=TZ)
     assert bad == {"ok": False, "problems": ["every: `x` — …"], "words": None, "next": [], "row": merged}
 
 

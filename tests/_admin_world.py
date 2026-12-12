@@ -16,6 +16,8 @@ from admin.app import create_app
 from admin.registry import AdminConfig
 
 TZ = timezone(timedelta(hours=2))
+BOX_ZONE = "Europe/Kyiv"  # the box's TZ (compose sets it): +02:00 on NOW's date, as TZ — the panel reads a server's
+# naive minutes in it, so a test that sets it reads them the same on the Mac and on the CI's UTC runner
 NOW = datetime(2026, 11, 10, 15, 0, tzinfo=TZ)
 ADMIN_TOKEN = "admin-" + "A" * 40
 SECRETS = {

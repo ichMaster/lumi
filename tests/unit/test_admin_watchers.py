@@ -8,6 +8,8 @@ import json
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
+
 from admin import audit as au
 from admin import containers as ct
 from admin import edit as ed
@@ -21,6 +23,8 @@ from tests._admin_world import (
     build_world,
     redact_all,
 )
+
+pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
 
 
 class Clock:

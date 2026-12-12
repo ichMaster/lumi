@@ -14,6 +14,8 @@ import pytest
 from admin import health as hl
 from admin import readers as rd
 
+pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
+
 TZ = timezone(timedelta(hours=2))
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=TZ)
 

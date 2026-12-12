@@ -23,6 +23,8 @@ from admin import usage as us
 from admin.health import AMBER, GREEN, RED, CheckResult
 from admin.registry import AlertsConfig
 
+pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
+
 TZ = timezone(timedelta(hours=2))
 BOT = "123456:ADMIN-BOT-SECRET-TOKEN-xyz"
 CFG = AlertsConfig(chat_id=4242, instances=("prod",), token=BOT)

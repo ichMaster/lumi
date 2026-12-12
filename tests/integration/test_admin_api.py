@@ -11,7 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from admin import containers as ct
-from tests._admin_world import AUTH, SECRETS, build_world
+from tests._admin_world import AUTH, BOX_ZONE, SECRETS, build_world
+
+pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
 
 
 @pytest.fixture
@@ -684,7 +686,8 @@ def test_v5_3_a_fifth_live_tail_is_refused(world):
 
 
 @pytest.fixture
-def models_world(tmp_path):
+def models_world(tmp_path, monkeypatch):
+    monkeypatch.setenv("TZ", BOX_ZONE)  # the box's zone, as compose sets it: the schedule's minutes are its
     app, cfg, runner, servers, health = build_world(tmp_path)
     return TestClient(app), runner, servers, tmp_path
 
