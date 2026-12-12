@@ -308,8 +308,8 @@ def _running_matches(entry: sc.ScheduleEntry | None, running: Mapping | None) ->
 
 def row_view(row: Mapping, *, mark_: str, running: Mapping | None, served: bool, state_fired: str | None,
              lines: list[tuple[str, str]], now: datetime, quiet_hours: tuple[int, int] | None,
-             grace_s: int, tz: tzinfo | None) -> dict[str, Any]:
-    """One row for the Schedule view."""
+             grace_s: int, tz: tzinfo | None, scheduler_off: bool = False) -> dict[str, Any]:
+    """One row for the Schedule view. ``scheduler_off``: nothing fires, so nothing is missed (review #7)."""
     entry = entry_of(row)
     problems = sc.row_problems(dict(row), directives=directives())
     last = (running or {}).get("last_fired") if served else None
@@ -327,8 +327,9 @@ def row_view(row: Mapping, *, mark_: str, running: Mapping | None, served: bool,
         "pending": None if not served else not _running_matches(entry, running),
     }
     if entry is not None and entry.enabled:
-        view["missed"] = [_minute(w, tz) for w in sc.missed_firings(now, last_at, entry.trigger, grace_s=grace_s,
-                                                                    quiet_hours=quiet_hours, tz=tz)]
+        if not scheduler_off:
+            view["missed"] = [_minute(w, tz) for w in sc.missed_firings(now, last_at, entry.trigger, grace_s=grace_s,
+                                                                        quiet_hours=quiet_hours, tz=tz)]
         view["next"] = [_minute(w, tz) for w in sc.next_firings(now, last_at, entry.trigger, n=NEXT_N,
                                                                 quiet_hours=quiet_hours, tz=tz)]
     return view
@@ -344,6 +345,10 @@ def view(*, instance: str, authored: list[dict], overrides: list[dict], settings
     authored_names = [_name(r) for r in authored]
     override_names = [_name(r) for r in overrides if _name(r)]
     served = isinstance(running, Mapping)
+    # The scheduler off: the server answers it isn't served (its 404), or — unreachable — its settings say so. Then
+    # nothing fires and nothing is missed (v5.5 review #7: every row was listed as missed, each a paid Run now away).
+    enabled = next((s.get("value") for s in settings if s.get("key") == "scheduler.enabled"), None)
+    scheduler_off = not served and (error is None or enabled is False)
     by_name = {str(e.get("name")): e for e in (running or {}).get("entries", []) if isinstance(e, Mapping)
                and e.get("name")} if served else {}
     rows = []
@@ -353,7 +358,7 @@ def view(*, instance: str, authored: list[dict], overrides: list[dict], settings
         fired = state.get(entry.id) if entry is not None and not served else None
         rows.append(row_view(row, mark_=mark(name, authored_names, override_names), running=by_name.get(name),
                              served=served, state_fired=fired, lines=list(lines.get(name or "", [])), now=now,
-                             quiet_hours=quiet_hours, grace_s=grace_s, tz=tz))
+                             quiet_hours=quiet_hours, grace_s=grace_s, tz=tz, scheduler_off=scheduler_off))
     upcoming = []
     for r in rows:
         if not r["enabled"] or r["problems"]:

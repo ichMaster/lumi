@@ -119,6 +119,26 @@ def test_the_server_unreachable_reads_schedule_state_and_says_so():
     assert off["reachable"] is True and off["served"] is False
 
 
+@pytest.mark.parametrize(("error", "enabled", "missed"), [
+    (None, None, False),          # reachable, its scheduler not served: off
+    ("unreachable", False, False),  # unreachable, its settings say off
+    ("unreachable", True, True),    # unreachable, its settings say on: the missed ones, from schedule.state
+    ("unreachable", None, True),    # unreachable, no such setting shown: the scheduler's default (on)
+])
+def test_with_the_scheduler_off_no_row_is_listed_as_missed(error, enabled, missed):
+    """v5.5 review #7: with ``scheduler.enabled: false`` the view listed 11 missed firings from ``schedule.state``
+    beside "the scheduler is off" — each one a paid Run now away. Nothing fires, so nothing is missed."""
+    entry = sd.entry_of(AUTHORED[1])
+    state = {entry.id: datetime(2026, 11, 10, 8, 30, 5, tzinfo=TZ).isoformat()}
+    settings = [] if enabled is None else [{"key": "scheduler.enabled", "value": enabled}]
+    view = sd.view(instance="dev", authored=AUTHORED, overrides=[], settings=settings, running=None, error=error,
+                   state=state, lines={}, now=NOW, quiet_hours=(1, 8), grace_s=90, tz=TZ, hashes={})
+    catchup = next(r for r in view["rows"] if r["name"] == "catchup")
+    assert catchup["last_fired"] == "2026-11-10T08:30"  # the last firing is still said
+    assert bool(catchup["missed"]) is missed and bool(view["missed"]) is missed
+    assert catchup["next"]  # what would fire once it is on
+
+
 def test_the_outcome_is_the_firing_line_at_or_after_the_last_firing(tmp_path):
     (tmp_path / "lumi.log").write_text(
         "2026-11-10 08:30:41,100 INFO lumi.schedule: fired catchup → shown\n"
