@@ -1912,7 +1912,7 @@ console.log(JSON.stringify({ marked: badge(marked).map((b) => [b.textContent.tri
 
 def _models_answers(tmp_path):
     """The real answers of the models world (admin/models.py over tests/_admin_world.py): dev with its reply switched
-    by a /model after the start (``runtime``), prod unreachable and then answering, the settings' previews of the keys
+    by a /model after the start (``runtime``), prod unreachable and then answering, the route's previews of what
     a Save writes, a switch now, a busy one, a save, and dev after the save, waiting for the restart (``saved``)."""
     import json
     from datetime import UTC, datetime, timedelta
@@ -1951,12 +1951,13 @@ def _models_answers(tmp_path):
     out = {"runtime": get("dev"), "prod_down": get("prod")}
     servers.models["prod"] = configured("prod")
     out["prod"] = get("prod")
-    out["previews"] = {}
-    for name, changes in (("dev", {"model.profile": "anthropic"}), ("dev", {"model.think": "claude-sonnet-5"}),
-                          ("prod", {"model.profile": "gemini"})):
-        r = post(f"/api/settings/{name}/preview", {"changes": changes})
+    out["previews"] = {}  # the route's own plan of a Save (``preview: true``): the dialog's diff and the hashes
+    for name, what, body in (("dev", "profile", {"profile": "anthropic"}),
+                             ("dev", "think", {"role": "think", "provider": "anthropic", "model": "claude-sonnet-5"}),
+                             ("prod", "profile", {"profile": "gemini"})):
+        r = post(f"/api/agents/lili/{name}/models/save", body | {"preview": True})
         assert r.status_code == 200 and r.json()["ok"], r.text
-        out["previews"][f"{name} {','.join(sorted(changes))}"] = r.json()
+        out["previews"][f"{name} {what}"] = r.json()
     r = post("/api/agents/lili/dev/models/now", {"profile": "anthropic"})
     assert r.status_code == 200, r.text
     out["now"] = r.json()
@@ -1966,7 +1967,7 @@ def _models_answers(tmp_path):
     out["busy"] = r.json()["detail"]
     servers.busy.discard("dev")
     r = post("/api/agents/lili/dev/models/save",
-             {"profile": "anthropic", "hashes": out["previews"]["dev model.profile"]["hashes"]})
+             {"profile": "anthropic", "hashes": out["previews"]["dev profile"]["hashes"]})
     assert r.status_code == 200, r.text
     out["save"] = r.json()
     servers.models["dev"] = before
@@ -1984,7 +1985,7 @@ def _models_section() -> str:
 
 def _models_script(answers, body):
     """The Models view in node over the real answers: api answers by path (DEV / PROD pick the instance's answer, a
-    preview by its instance and keys, NOW_ERROR refuses a switch) and records every call with its body; the
+    Save's preview by its instance and what it saves, SAVE_ERROR refuses that preview, NOW_ERROR a switch) and records every call with its body; the
     confirmation dialog is recorded and resolves CONFIRM (``"prod"`` typed, ``undefined`` on dev, ``null``
     cancelled); the Advanced · YAML card is the v2.11 section editor's, stubbed."""
     import json
@@ -2000,7 +2001,7 @@ def _models_script(answers, body):
             + "const $ = (sel) => sel === '#models' ? SECTION\n"
               "  : sel === '#act-result' ? (SECTION.all().find((n) => n.attrs.id === 'act-result') || null) : null;\n"
             + "const calls = [], dialogs = [], toasts = [];\n"
-            + "let CONFIRM, DEV = 'runtime', PROD = 'prod', NOW_ERROR = null;\n"
+            + "let CONFIRM, DEV = 'runtime', PROD = 'prod', NOW_ERROR = null, SAVE_ERROR = null;\n"
             + "const showToast = (m, tone) => toasts.push([m, tone || 'ok']);\n"
             + "const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, title: o.title, body: o.body,"
               " action: o.action, typed: o.typed, diff: o.diff }); return CONFIRM; };\n"
@@ -2013,9 +2014,10 @@ const api = async (path, opts = {}) => {
   calls.push({ path, method: opts.method || "GET", body });
   if (path === "/api/agents/lili/dev/models") return A[DEV];
   if (path === "/api/agents/lili/prod/models") return A[PROD];
-  const m = /^\\/api\\/settings\\/(\\w+)\\/preview$/.exec(path);
-  if (m) return A.previews[`${m[1]} ${Object.keys(body.changes).sort().join(",")}`];
-  if (path.endsWith("/models/save")) return A.save;
+  const m = /^\\/api\\/agents\\/lili\\/(\\w+)\\/models\\/save$/.exec(path);
+  if (m && body.preview && SAVE_ERROR) throw new Error(SAVE_ERROR);
+  if (m && body.preview) return A.previews[`${m[1]} ${body.profile ? "profile" : body.role}`];
+  if (m) return A.save;
   if (path.endsWith("/models/now")) { if (NOW_ERROR) throw new Error(NOW_ERROR); return A.now; }
   throw new Error(`unexpected ${path}`);
 };
@@ -2182,9 +2184,9 @@ def test_v5_5_save_previews_the_diff_confirms_and_sends_the_plan_with_its_hashes
 })();
 """))
     p = got["profile"]
-    assert p["posts"] == [["/api/settings/dev/preview", {"changes": {"model.profile": "anthropic"}}],
+    assert p["posts"] == [["/api/agents/lili/dev/models/save", {"profile": "anthropic", "preview": True}],
                           ["/api/agents/lili/dev/models/save",
-                           {"profile": "anthropic", "hashes": answers["previews"]["dev model.profile"]["hashes"]}]]
+                           {"profile": "anthropic", "hashes": answers["previews"]["dev profile"]["hashes"]}]]
     [d] = p["dialogs"]  # asked on dev too, with the plan's diff
     assert d["instance"] == "dev" and d["typed"] is True and d["action"] == "Save and restart"
     assert d["title"] == "Save: save the anthropic profile on dev"
@@ -2193,18 +2195,48 @@ def test_v5_5_save_previews_the_diff_confirms_and_sends_the_plan_with_its_hashes
     assert p["act"].split(" — ", 1)[1].startswith("save the anthropic profile on dev: done — ")
     assert p["toasts"] == [["save the anthropic profile on dev: done", "ok"]]
     r = got["role"]
-    assert r["posts"] == [["/api/settings/dev/preview", {"changes": {"model.think": "claude-sonnet-5"}}],
+    think = {"role": "think", "provider": "anthropic", "model": "claude-sonnet-5"}
+    assert r["posts"] == [["/api/agents/lili/dev/models/save", think | {"preview": True}],
                           ["/api/agents/lili/dev/models/save",
-                           {"role": "think", "provider": "anthropic", "model": "claude-sonnet-5",
-                            "hashes": answers["previews"]["dev model.think"]["hashes"]}]]
+                           think | {"hashes": answers["previews"]["dev think"]["hashes"]}]]
     assert r["dialogs"][0]["diff"][0]["k"] == "model.think" and r["dialogs"][0]["diff"][0]["to"] == "claude-sonnet-5"
     assert r["msg"][0].startswith("save think → claude-sonnet-5 on dev: done — ")
     c = got["cancelled"]
-    assert c["posts"] == [["/api/settings/dev/preview", {"changes": {"model.profile": "anthropic"}}]]  # no save
+    assert c["posts"] == [["/api/agents/lili/dev/models/save", {"profile": "anthropic", "preview": True}]]  # no save
     assert c["msg"] == ["save the anthropic profile on dev: cancelled — nothing sent"]
     assert c["act"][0].endswith("save the anthropic profile on dev: cancelled — nothing sent") and c["act"][1] == "error"
     assert c["busy"] is False and c["saveOn"] is True  # the buttons back
     assert got["leaks"] is False
+
+
+def test_v5_5_a_save_the_route_refuses_says_why_in_place_and_asks_nothing(tmp_path):
+    """v5.5 review #1: the diff is the route's own plan, so a Save it refuses (a reply on another provider than its
+    tiers') never reaches the dialog — its reason is shown on the row; a sign-in refusal (401) adds no line."""
+    answers = _models_answers(tmp_path)
+    why = "the reply runs on anthropic with think, mood and housekeeping — save a profile to move the stack to gemini"
+    got = _node_eval(_models_script(answers, f"""
+(async () => {{
+  await renderModels();
+  SAVE_ERROR = {why!r};
+  button(row("reply").all(), "Change").on.click();
+  row("reply").all().find((n) => n.tag === "input" && n.attrs.value === "anthropic:claude-sonnet-5").on.change();
+  await button(row("reply").all(), "Save").on.click();
+  const refused = {{ posts: posts(), dialogs: dialogs.splice(0), msg: texts(row("reply").all(), "mo-msg"),
+                    act: words($("#act-result")), busy: mdl.busy }};
+  calls.length = 0;
+  SAVE_ERROR = "401";
+  await button(card("anthropic").all(), "Save").on.click();
+  console.log(JSON.stringify({{ refused, signin: {{ posts: posts(), dialogs, msg: texts(all(), "mo-msg") }} }}));
+}})();
+"""))
+    r = got["refused"]
+    assert r["posts"] == [["/api/agents/lili/dev/models/save",
+                           {"role": "reply", "provider": "anthropic", "model": "claude-sonnet-5", "preview": True}]]
+    assert r["dialogs"] == [] and r["busy"] is False
+    assert r["msg"] == [f"save reply → claude-sonnet-5 on dev refused: {why}"]
+    assert r["act"].endswith(f"save reply → claude-sonnet-5 on dev refused: {why}")
+    s = got["signin"]
+    assert len(s["posts"]) == 1 and s["dialogs"] == [] and s["msg"] == []
 
 
 def test_v5_5_prod_asks_for_the_typed_prod_before_a_save_and_before_a_switch_now(tmp_path):
@@ -2228,9 +2260,9 @@ def test_v5_5_prod_asks_for_the_typed_prod_before_a_save_and_before_a_switch_now
 """))
     assert got["red"] == ["Save", "Save", "Save"]  # the profile cards' Save in red; the reply's list is closed
     assert got["sent"] == [
-        ["/api/settings/prod/preview", {"changes": {"model.profile": "gemini"}}],
+        ["/api/agents/lili/prod/models/save", {"profile": "gemini", "preview": True}],
         ["/api/agents/lili/prod/models/save",
-         {"profile": "gemini", "hashes": answers["previews"]["prod model.profile"]["hashes"], "confirm": "prod"}],
+         {"profile": "gemini", "hashes": answers["previews"]["prod profile"]["hashes"], "confirm": "prod"}],
         ["/api/agents/lili/prod/models/now", {"profile": "gemini", "confirm": "prod"}],
         ["/api/agents/lili/prod/models/now",
          {"role": "reply", "provider": "gemini", "model": "gemini-3.1-pro-preview", "confirm": "prod"}]]

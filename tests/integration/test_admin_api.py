@@ -772,6 +772,34 @@ def test_v5_5_a_save_on_prod_needs_prod_and_a_provider_without_a_key_is_refused(
     assert "profile: gemini" in _file(tmp_path, "prod") and ("prod", "server", "restart") in runner.calls
 
 
+def test_v5_5_a_saves_preview_is_the_routes_own_plan_and_a_profile_takes_back_the_keys_that_would_win(models_world):
+    """v5.5 review #1: the dialog's diff is the route's plan (``preview: true``): a profile's Save takes back the
+    ``model.*`` keys the settings set (each would win over the profile — a mixed stack), and a reply on another
+    provider than its tiers' is refused with the reason, before anything is written or audited."""
+    client, runner, servers, tmp_path = models_world
+    path = tmp_path / "dev" / "settings.yaml"
+    path.write_text(path.read_text(encoding="utf-8") + "model:\n  provider: anthropic\n  reply: claude-opus-4-8\n"
+                    "  think: claude-haiku-4-5-20251001\n", encoding="utf-8")
+    before = {n: _file(tmp_path, n) for n in ("prod", "dev")}
+    url = "/api/agents/lili/{}/models/save"
+    r = client.post(url.format("dev"), headers=AUTH, json={"profile": "anthropic", "preview": True})
+    assert r.status_code == 200, r.text
+    plan = r.json()
+    assert plan["ok"] is True and plan["changes"] == {
+        "model.profile": [None, "anthropic"], "model.provider": ["anthropic", None],
+        "model.reply": ["claude-opus-4-8", None], "model.think": ["claude-haiku-4-5-20251001", None]}
+    r = client.post(url.format("prod"), headers=AUTH,  # a preview on prod: read-only, no typed "prod" needed
+                    json={"role": "reply", "provider": "gemini", "model": "gemini-2.5-pro", "preview": True})
+    assert r.status_code == 409 and r.json()["detail"] == (
+        "the reply runs on anthropic with think, mood and housekeeping — save a profile to move the stack to gemini")
+    assert {n: _file(tmp_path, n) for n in ("prod", "dev")} == before and runner.calls == [] and _audit(client) == []
+    r = client.post(url.format("dev"), headers=AUTH, json={"profile": "anthropic", "hashes": plan["hashes"]})
+    assert r.status_code == 200, r.text
+    text = _file(tmp_path, "dev")
+    assert "profile: anthropic" in text and not any(k in text for k in ("provider:", "reply:", "think:"))
+    assert ("dev", "server", "restart") in runner.calls
+
+
 def test_v5_5_a_switch_now_is_the_instances_own_command_until_the_restart_and_audited(models_world):
     client, runner, servers, tmp_path = models_world
     before = _file(tmp_path, "dev")

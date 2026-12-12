@@ -3972,24 +3972,21 @@ async function renderModels() {
   drawModels();
 }
 
-function saveChanges(r, o) {  // what a role's Save writes (admin/models.py save_changes) — for the diff before it
-  return r.role === "reply" ? { "model.provider": o.provider, "model.reply": o.model } : { [r.key]: o.model };
-}
-
 function saveProfile(p) {
   return saveModels(t("models.whatProfile", { profile: p.name, instance: mdl.instance }), "profiles",
-                    { "model.profile": p.name }, { profile: p.name });
+                    { profile: p.name });
 }
 
 function saveRole(r, o) {
   if (!o) return null;
   return saveModels(t("models.whatRole", { role: t(`models.roles.${r.role}`), model: o.model, instance: mdl.instance }),
-                    r.role, saveChanges(r, o), { role: r.role, provider: o.provider, model: o.model });
+                    r.role, { role: r.role, provider: o.provider, model: o.model });
 }
 
-// Save: the diff (the settings' preview of the keys it writes) → the dialog, on dev too (prod: the typed "prod") →
-// the plan (the history, the audit, the restart) with the previewed files' hashes.
-async function saveModels(what, where, changes, body) {
+// Save: the diff (the route's own plan, ``preview: true`` — every key it writes, and those it takes back so a profile
+// is what runs) → the dialog, on dev too (prod: the typed "prod") → the plan (the history, the audit, the restart)
+// with the previewed files' hashes.
+async function saveModels(what, where, body) {
   const name = mdl.instance;
   mdl.busy = true;
   mdl.msg = null;
@@ -3997,10 +3994,12 @@ async function saveModels(what, where, changes, body) {
   try {
     let p;
     try {
-      p = await api(`/api/settings/${name}/preview`, { method: "POST", body: JSON.stringify({ changes }) });
+      p = await api(`/api/agents/${state.agent}/${name}/models/save`, { method: "POST",
+                                                                         body: JSON.stringify({ ...body, preview: true }) });
     } catch (e) {
-      mdl.msg = { where, text: t("actions.previewRefused", { error: e.message }), error: true };
-      setAction(t("actions.previewRefused", { error: e.message }), true);
+      if (e.message === "401") return;
+      mdl.msg = { where, text: t("actions.refused", { what, error: e.message }), error: true };
+      setAction(t("actions.refused", { what, error: e.message }), true);
       return;
     }
     if (!p.ok) {

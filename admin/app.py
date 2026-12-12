@@ -707,10 +707,11 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
             conf, problem = md.settings_config(inst.root)
             if conf is None:
                 raise ed.EditError(problem or "the settings can't be read")
-            return ed.plan_settings(inst.root, md.save_changes(conf, md.keys_set(inst.root), **args))
+            return ed.plan_settings(inst.root, md.save_changes(conf, md.keys_set(inst.root),
+                                                               set_keys=md.profile_keys_set(inst.root), **args))
 
-        return write(inst, "model save", switch_target(args), _str(payload, "confirm"), build,
-                     _dict(payload, "hashes") or None)
+        # ``preview: true`` → the plan (every key it writes or takes back, the diff, the hashes): the dialog's diff
+        return plan_or_write(inst, "model save", switch_target(args), payload, build)
 
     @app.post("/api/agents/{agent}/{instance}/models/now", dependencies=guarded)
     def agent_models_now(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
@@ -815,7 +816,10 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         """``preview: true`` → the plan as it would be written (its diff, problems, hashes) — nothing written, nothing
         audited; else the v2.11 write (prod's typed ``prod``, the lock, the history, the audit, the restart)."""
         if payload.get("preview") is True:
-            return build().public()
+            try:
+                return build().public()
+            except ed.EditError as exc:  # a save the panel refuses (a models one): its reason, nothing written
+                raise HTTPException(status_code=409, detail=str(exc)) from None
         return write(inst, action, target, _str(payload, "confirm"), build, _dict(payload, "hashes") or None)
 
     @app.get("/api/agents/{agent}/{instance}/schedule", dependencies=guarded)

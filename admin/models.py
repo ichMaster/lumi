@@ -66,6 +66,19 @@ def settings_config(root: Path) -> tuple[Any, str | None]:
         return None, f"the settings can't be read: {exc}"
 
 
+# The keys a profile fills (core/config.py): set in settings.yaml, each one wins over the profile (v5.5 review #1).
+PROFILE_KEYS = ("model.provider", "model.reply", "model.think", "model.mood", "model.housekeeping", "model.voice")
+
+
+def profile_keys_set(root: Path) -> list[str]:
+    """The model keys the instance's ``settings.yaml`` sets itself — each one wins over the profile."""
+    try:
+        flat = st.flatten(st.parse_mapping(ed.read_files(Path(root)).settings, st.SETTINGS_FILE) or {})
+    except (st.SettingsError, OSError):
+        return []
+    return [k for k in PROFILE_KEYS if flat.get(k) not in (None, "")]
+
+
 def keys_set(root: Path) -> dict[str, bool]:
     """Per provider whether the instance's ``secrets.yaml`` holds its key — never the value."""
     try:
@@ -248,17 +261,20 @@ def _refuse_keyless(provider: str | None, keys: dict[str, bool]) -> None:
 
 
 def save_changes(cfg: Any, keys: dict[str, bool], *, profile: str | None = None, role: str | None = None,
-                 provider: str | None = None, model: str | None = None) -> dict[str, Any]:
-    """The settings a Save writes: a profile → ``model.profile``; a role → its key (the reply with
-    ``model.provider``). Refused, with the reason: an unknown profile or role, a provider without a key, a provider
-    the role can't run on."""
+                 provider: str | None = None, model: str | None = None, set_keys: list[str] | tuple = ()
+                 ) -> dict[str, Any]:
+    """The settings a Save writes: a profile → ``model.profile``, and the model keys the settings set (``set_keys``)
+    taken back, since each would win over it; a role → its key. The reply stays on the stack's provider — think,
+    mood, housekeeping and voice run on its client, so another provider is the profile's change (v5.5 review #1: a
+    reply on Anthropic beside Gemini tiers failed every call of theirs). Refused, with the reason: an unknown profile
+    or role, a provider without a key, a provider the role can't run on."""
     if profile is not None:
         name = profile.strip().lower()
         p = cfg.model_profiles.get(name)
         if p is None:
             raise ModelsError(f"unknown profile {profile!r} — one of {', '.join(sorted(cfg.model_profiles))}")
         _refuse_keyless(p.provider, keys)
-        return {"model.profile": name}
+        return {"model.profile": name} | {k: None for k in set_keys if k in PROFILE_KEYS}
     if role not in ROLE_KEYS:
         raise ModelsError(f"unknown role {role!r} — one of {', '.join(MODEL_ROLES)}")
     model = (model or "").strip()
@@ -269,7 +285,10 @@ def save_changes(cfg: Any, keys: dict[str, bool], *, profile: str | None = None,
         if not provider:
             raise ModelsError("choose the reply's provider")
         _refuse_keyless(provider, keys)
-        return {"model.provider": provider, "model.reply": model}
+        if provider != (cfg.provider or "").lower():
+            raise ModelsError(f"the reply runs on {cfg.provider} with think, mood and housekeeping — save a profile "
+                              f"to move the stack to {provider}")
+        return {"model.reply": model}
     fixed = FIXED_PROVIDER.get(role) or (cfg.provider if role in TIERS else None)
     if fixed and provider and provider != fixed:
         why = "runs on the reply's client" if role in TIERS else "has only that client"

@@ -207,8 +207,8 @@ def test_13_options_stay_on_the_client_a_role_can_run_on(tmp_path):
 def test_14_a_save_writes_the_profile_or_the_roles_own_key(tmp_path):
     cfg = _cfg(tmp_path, "model:\n  profile: anthropic\n")
     assert md.save_changes(cfg, KEYS_ALL, profile="Gemini") == {"model.profile": "gemini"}
-    assert md.save_changes(cfg, KEYS_ALL, role="reply", provider="openai", model="gpt-5.5") == {
-        "model.provider": "openai", "model.reply": "gpt-5.5"}
+    assert md.save_changes(cfg, KEYS_ALL, role="reply", provider="anthropic", model="claude-sonnet-5") == {
+        "model.reply": "claude-sonnet-5"}  # the reply's own key: the stack stays on its provider
     assert md.save_changes(cfg, KEYS_ALL, role="think", provider="anthropic", model="claude-haiku-4-5-20251001") == {
         "model.think": "claude-haiku-4-5-20251001"}
     assert md.save_changes(cfg, KEYS_ALL, role="room", model="gemini-2.5-pro") == {"agora.model": "gemini-2.5-pro"}
@@ -230,6 +230,32 @@ def test_15_a_save_the_instance_couldnt_run_is_refused_with_its_reason(tmp_path,
     cfg = _cfg(tmp_path, "model:\n  profile: anthropic\n")
     with pytest.raises(md.ModelsError, match=reason):
         md.save_changes(cfg, {"anthropic": True}, **kw)
+
+
+def test_15b_a_reply_on_another_provider_is_refused_since_its_tiers_would_run_on_the_wrong_client(tmp_path):
+    """v5.5 review #1: a Save of the reply on Anthropic beside a Gemini profile wrote ``model.provider: anthropic``
+    while think, mood and housekeeping kept their Gemini models — every call of theirs failed on Anthropic's client.
+    Moving the stack is a profile's Save."""
+    cfg = _cfg(tmp_path, "model:\n  profile: gemini\n")
+    with pytest.raises(md.ModelsError, match="the reply runs on gemini with think, mood and housekeeping — save a "
+                                             "profile to move the stack to anthropic"):
+        md.save_changes(cfg, KEYS_ALL, role="reply", provider="anthropic", model="claude-opus-4-8")
+    assert md.save_changes(cfg, KEYS_ALL, role="reply", provider="Gemini", model="gemini-2.5-pro") == {
+        "model.reply": "gemini-2.5-pro"}
+
+
+def test_15c_a_profile_save_takes_back_the_model_keys_the_settings_set_since_each_would_win_over_it(tmp_path):
+    """v5.5 review #1: a ``model.provider`` / ``model.reply`` / tier key in settings.yaml wins over the profile, so a
+    profile's Save that left them would run a mixed stack; the Save removes them (``None`` = the key taken out)."""
+    root = _folder(tmp_path, "model:\n  profile: gemini\n  provider: anthropic\n  reply: claude-opus-4-8\n"
+                             "  think: ''\nagora:\n  model: gemini-2.5-pro\n")
+    assert md.profile_keys_set(root) == ["model.provider", "model.reply"]  # the empty think is unset; agora isn't one
+    cfg, _ = md.settings_config(root)
+    assert md.save_changes(cfg, KEYS_ALL, profile="anthropic", set_keys=md.profile_keys_set(root)) == {
+        "model.profile": "anthropic", "model.provider": None, "model.reply": None}
+    assert md.save_changes(cfg, KEYS_ALL, profile="anthropic", set_keys=["agora.model"]) == {
+        "model.profile": "anthropic"}  # only the profile's keys are ever taken back
+    assert md.profile_keys_set(tmp_path / "missing") == []  # no settings file: nothing set
 
 
 def test_16_a_switch_now_is_the_command_the_instance_already_has(tmp_path):
