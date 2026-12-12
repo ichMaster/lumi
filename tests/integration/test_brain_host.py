@@ -205,6 +205,19 @@ def test_a_client_turn_resets_the_idle_anchor(tmp_path):
     assert app.state.service.last_input == clock()
 
 
+def test_a_directive_from_the_panel_is_not_the_owners_input(tmp_path):
+    """v5.5 review #12: the panel's Run now (``X-Lumi-Client: admin``) set ``last_input`` like a typed directive, so
+    the "after you go quiet" rows moved later as if the owner had spoken. His own directive still counts."""
+    host, app, core, clock = _setup(tmp_path)
+    before = app.state.service.last_input
+    clock.advance(minutes=5)
+    res = TestClient(app).post("/v1/directive", json={"line": "%think"}, headers=AUTH | {"X-Lumi-Client": "admin"})
+    assert res.status_code == 200 and app.state.service.last_input == before
+    clock.advance(minutes=5)
+    TestClient(app).post("/v1/directive", json={"line": "%think"}, headers=AUTH | {"X-Lumi-Client": "desktop-1"})
+    assert app.state.service.last_input == clock()
+
+
 def test_with_every_proactive_flag_off_nothing_is_hosted(tmp_path):
     host, app, core, clock = _setup(tmp_path)
     assert host.active is False and host.start() is False

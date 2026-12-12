@@ -193,6 +193,9 @@ class _Item(tuple):
         return item
 
 
+ADMIN_CLIENT = "admin"  # the admin panel's X-Lumi-Client (v5.5: Run now, the models' switch now)
+
+
 def origin_of(header: str | None) -> str | None:
     """The requesting client's id (``X-Lumi-Client``) as events carry it — ``None`` when not given."""
     return (header or "").strip()[:ORIGIN_MAX] or None
@@ -1245,7 +1248,8 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
         parsed = parse_directive(req.line)
         service.acquire()
         try:
-            service.last_input = service.core.clock()  # a typed directive is real input too
+            if origin != ADMIN_CLIENT:  # a typed directive is real input too; the panel's Run now is not his (v5.5
+                service.last_input = service.core.clock()  # review #12: it moved the "after you go quiet" rows)
             # v5.1 (LUMI-340): a directive the owner typed is its calls' origin (an unknown %name makes none)
             with usage_origin.usage_origin(usage_origin.directive(parsed.name) if parsed else "",
                                            usage_origin.channel_of(origin)):
