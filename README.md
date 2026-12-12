@@ -12,7 +12,14 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.4.0 — The audit** (version 5; version 4 complete, last 4.8.1).
+**5.5.0 — The schedule and the models** (version 5; version 4 complete, last 4.8.1).
+- **Schedule:** her timetable in a form in the panel — each row's trigger in words, where it comes from, its last
+  firing and what came of it, the missed ones and the next five, previewed live while a row is edited; a save is a
+  plan with its diff and restart, a row can be reset or copied to prod, and Run now fires one row once.
+- **Models:** for each of the twelve roles, the model it runs now beside what the settings say, with prices and keys
+  named as set or not; a profile or a role saved as a plan, or switched until the restart.
+
+**5.4.0 — The audit** (version 5).
 - **Audit:** one record of every change to either instance, wherever it came from — the panel, the deploy agent, a
   file edited outside the panel, the window's actions, a container stopped or started outside the panel — with its
   diff (a secret by its name only), searchable and exportable, each line chained to the one before it so an edit is

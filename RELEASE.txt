@@ -1,6 +1,16 @@
 Lumi — Release notes
 ====================
 
+Version 5.5.0 (2026-12-12)
+---------------------------
+- v5.5 — the schedule and the models: her timetable in a form and the models each role runs, switched from the panel; the fifth phase of v5, the admin panel II (the owner, 2026-11-20).
+- The schedule's core: a row's problems in words that name the field and what it allows (every row the parser skips has one), the next five firings and the missed ones exactly as the scheduler fires them (quiet hours, days, a window past midnight, DST in the box's zone), the trigger in words, and one log line after each firing — "fired <row> → silent / shown / spoken / nothing / failed: <type>" (LUMI-361).
+- GET /v1/models (owner only, no turn lock) and the panel's models: for each of the twelve roles what runs now beside what the settings say, the difference marked as a switch until the restart or a saved change; the profiles; each provider's key named as set or not, never shown; each option's price from core/pricing.yaml; Save as a v2.11 plan, and "Now, until the restart" through the instance's own /model-set or /model (LUMI-362).
+- The panel's schedule routes: the rows merged and marked authored / changed here / added here with their last firing, its outcome line, the missed and the next five; the live preview; a save, reset or copy to prod as a v2.11 plan of the smallest override (prod's typed "prod", the history, the audit, the restart); Run now — one paid call through POST /v1/directive, audited, never stamping schedule.state (LUMI-363).
+- The Models view from the v5 design: the profile cards with the running one ringed, the role table with the switch badges, the options with their prices, a keyless provider that can't be chosen, Save and Now with their answers in place, and the models YAML as Advanced · YAML (LUMI-364).
+- The Schedule view from the v5 design: the table with each row's switch, trigger in words, origin, last firing and outcome and next firing; the row form with the next five firings previewed live; Run now · one paid call; the scheduler's switch and settings, the missed-firing warnings and the next firings across the rows; Advanced · YAML for cron rows (LUMI-365).
+- Code review: thirteen findings fixed — a model Save keeps one provider's stack and its diff is the route's own plan, a duration is at most 366 days, Advanced · YAML refuses what the form refuses and an empty days: no longer stops the boot, the YAML card follows the file and never writes over a form's save, an instance switch never draws the old instance's rows (HIGH); one action at a time beside a paid run, no missed firings while the scheduler is off, a stale failed preview dropped, Models "Now" redraws after a failed reload (MEDIUM); Run now waits 300 s and says a run may still be going, the panel's run is not the owner's input, a seeds file must be inside the app, a plan closes only its own row's form (LOW). One MEDIUM (the catch-up preview) and four LOW findings go to the backlog and cleanup.
+
 Version 5.4.0 (2026-12-09)
 ---------------------------
 - v5.4 — the audit: every change to an instance, wherever it came from; the fourth phase of v5, the admin panel II (the owner, 2026-11-20).
