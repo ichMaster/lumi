@@ -98,6 +98,26 @@ def test_catch_up_excludes_live_triggers(tmp_path):
     assert s.catch_up(_dt(h=9, mi=0), catchup_h=6) == []  # idle/every handled by the live tick
 
 
+def test_catch_up_occurrence_is_the_rule_the_panel_previews():
+    """Review #10: the catch-up rule as a pure function — the scheduler's start-up pass and the admin panel's
+    schedule preview ask the same one."""
+    from core.scheduler import catch_up_occurrence
+
+    at8 = ScheduleEntry("brief", Trigger("at", at_hm=(8, 0)))
+    now = _dt(h=9, mi=30)
+    assert catch_up_occurrence(at8, now, None, catchup_h=6, quiet_hours=None) == _dt(h=8, mi=0)  # never fired
+    assert catch_up_occurrence(at8, now, _dt(d=5, h=8), catchup_h=6, quiet_hours=None) == _dt(h=8, mi=0)
+    assert catch_up_occurrence(at8, now, _dt(h=8, mi=0), catchup_h=6, quiet_hours=None) is None  # fired already
+    assert catch_up_occurrence(at8, now, None, catchup_h=1, quiet_hours=None) is None  # beyond the window
+    assert catch_up_occurrence(at8, now, None, catchup_h=0, quiet_hours=None) is None  # no catch-up at all
+    assert catch_up_occurrence(at8, now, None, catchup_h=6, quiet_hours=(9, 10)) == _dt(h=8, mi=0)  # an alarm
+    cron8 = ScheduleEntry("brief", Trigger("cron", cron="0 8 * * *"))
+    assert catch_up_occurrence(cron8, now, None, catchup_h=6, quiet_hours=None) == _dt(h=8, mi=0)
+    assert catch_up_occurrence(cron8, now, None, catchup_h=6, quiet_hours=(9, 10)) is None  # vetoed now
+    every = ScheduleEntry("catchup", Trigger("every", interval_s=600))
+    assert catch_up_occurrence(every, now, None, catchup_h=6, quiet_hours=None) is None  # the live tick's
+
+
 # --- the run_directive seam (integration; mock model, injected clock) ------------------------------
 def test_scheduled_entry_runs_through_run_directive_and_records_a_thought(tmp_path):
     clock = fixed_clock(_dt(h=8, mi=0))

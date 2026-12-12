@@ -50,7 +50,8 @@ from admin.alerts import Alerts
 from admin.audit import AUDIT_FILE, Audit
 from admin.registry import AdminConfig
 from core import settings as st
-from core.schedule import load_state, row_problems
+from core.schedule import in_zone, load_state, row_problems
+from core.scheduler import catch_up_occurrence
 
 STATIC = Path(__file__).resolve().parent / "static"
 INCIDENT_RANGES = {"30d": 30, "90d": 90}
@@ -794,6 +795,28 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                        lines=sd.outcomes(inst.data), now=clock(), quiet_hours=quiet, grace_s=grace, tz=sd.zone(),
                        hashes=ed.hashes(ed.read_files(inst.root)))
 
+    def restart_catch_up(inst: rd.Instance, row: dict | None) -> str | None:
+        """v5.5 review #10: the missed minute a save's restart fires ``row`` for at once — the scheduler's own
+        catch-up rule (``catch_up_occurrence``) with the settings the restart boots with (on, its window, its quiet
+        hours) and the last firing it starts from (``schedule.state`` under the row's id as saved) — as the box's
+        minute; ``None`` when the restart wouldn't fire it."""
+        entry = sd.entry_of(row) if row else None
+        conf, _problem = md.settings_config(inst.root)
+        if entry is None or not entry.enabled or conf is None or not conf.scheduler:
+            return None
+        tz = sd.zone()
+        now = in_zone(clock(), tz) if tz else clock()
+        last = sd.aware(load_state(inst.data / "schedule.state").get(entry.id), tz)
+        occ = catch_up_occurrence(entry, now, last, catchup_h=conf.sched_catchup_h,
+                                  quiet_hours=conf.thoughts_quiet_hours)
+        return sd._minute(occ, tz) if occ else None
+
+    def catch_up_note(name: str, minute: str | None) -> list[str]:
+        if not minute:
+            return []
+        return [f"{name} fires once at the restart this save makes — the scheduler's catch-up for its missed "
+                f"{minute[-5:]} (one paid act)"]
+
     def schedule_change(inst: rd.Instance, form: dict) -> tuple[dict, dict | None, list[dict], list[str]]:
         """The form → the row, the row as it merges, the instance's new overrides, every problem."""
         row, problems = sd.row_from_form(form)
@@ -849,6 +872,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         last = load_state(inst.data / "schedule.state").get(entry.id) if entry is not None else None
         out = sd.preview(merged or row, problems, last_fired=sd.aware(last, tz), now=clock(), quiet_hours=quiet,
                          tz=tz)
+        out["at_restart"] = None if problems else restart_catch_up(inst, merged or row)  # review #10
         plan = section_plan(inst.root, overrides, []).public()
         return scrub(out | {"diff": plan["diff"], "changes": plan["changes"], "hashes": plan["hashes"]})
 
@@ -860,8 +884,9 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         form = _dict(payload, "row")
 
         def build() -> ed.Plan:
-            _row, _merged, overrides, problems = schedule_change(inst, form)
-            return section_plan(inst.root, overrides, problems)
+            row, merged, overrides, problems = schedule_change(inst, form)
+            fires = None if problems else restart_catch_up(inst, merged or row)  # the dialog says it (review #10)
+            return section_plan(inst.root, overrides, problems, catch_up_note(str(row.get("name") or "?"), fires))
 
         return plan_or_write(inst, "schedule save", str(form.get("name") or "?").strip(), payload, build)
 

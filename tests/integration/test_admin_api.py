@@ -949,6 +949,30 @@ def test_v5_5_the_preview_starts_from_the_last_firing_the_scheduler_will_start_f
     assert changed["next"][0] == "2026-11-10T15:00"  # a new id: never fired, so due now
 
 
+def test_v5_5_the_preview_and_the_save_say_the_restart_fires_a_row_whose_minute_it_missed(models_world):
+    """Review #10: a save restarts the server and the scheduler's start-up catch-up fires an ``at`` row's most recent
+    missed minute within ``scheduler.catchup_h`` — a paid act. The preview and the save's plan say so, by the
+    scheduler's own rule; a minute still ahead, a window of 0 h or the scheduler off say nothing."""
+    client, _runner, _servers, tmp_path = models_world  # NOW is 15:00 at the box; scheduler.enabled is true
+    earlier = _form(client, "dev", "morning-brief", at="14:30")  # a new trigger, a new id: never fired
+    preview = client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH, json={"row": earlier}).json()
+    assert preview["ok"] is True and preview["at_restart"] == "2026-11-10T14:30"
+    plan = client.post("/api/agents/lili/dev/schedule/save", headers=AUTH,
+                       json={"row": earlier, "preview": True}).json()
+    assert any("morning-brief fires once at the restart" in n and "14:30" in n and "paid" in n
+               for n in plan["notes"]), plan["notes"]
+    later = _form(client, "dev", "morning-brief", at="16:00")  # its next minute is ahead: the live tick has it
+    assert client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH,
+                       json={"row": later}).json()["at_restart"] is None
+    plan = client.post("/api/agents/lili/dev/schedule/save", headers=AUTH, json={"row": later, "preview": True}).json()
+    assert not any("fires once at the restart" in n for n in plan["notes"])
+    for settings in ("scheduler:\n  enabled: true\n  catchup_h: 0\n", "scheduler:\n  enabled: false\n"):
+        (tmp_path / "dev" / "settings.yaml").write_text(f"instance:\n  env: dev\nbridge:\n  enabled: true\n{settings}",
+                                                       encoding="utf-8")
+        assert client.post("/api/agents/lili/dev/schedule/preview", headers=AUTH,
+                           json={"row": earlier}).json()["at_restart"] is None, settings
+
+
 def test_v5_5_an_invalid_row_is_refused_with_its_reason_and_nothing_is_written(models_world):
     client, _runner, _servers, tmp_path = models_world
     before = _file(tmp_path, "dev")

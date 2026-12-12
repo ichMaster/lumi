@@ -1053,6 +1053,7 @@
     "next5": "Next five firings · live",
     "previewing": "computing…",
     "noNext": "nothing in the next eight days",
+    "atRestart": "Saving restarts her, and the restart fires this row right away — the catch-up for its missed {time} (one paid act).",
     "resetAuthored": "Reset to authored",
     "removeAdded": "Remove (added here)",
     "copyProd": "Copy to prod",

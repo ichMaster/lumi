@@ -2392,6 +2392,9 @@ def _schedule_answers(tmp_path):
         out["preview_at"] = post(f"{base}/preview", {"row": {k: v for k, v in form.items() if k not in ("every", "between")}
                                                      | {"kind": "at", "at": "07:10", "days": ["mon", "fri"]}})
         out["preview_bad"] = post(f"{base}/preview", {"row": form | {"every": "10x"}})
+        out["preview_restart"] = post(f"{base}/preview", {"row": {k: v for k, v in form.items()  # review #10
+                                                                  if k not in ("every", "between")}
+                                                          | {"kind": "at", "at": "14:30", "days": []}})
         out["reset_preview"] = post(f"{base}/reset", {"name": "catchup", "preview": True})
         out["copy_preview"] = post(f"{base}/copy", {"name": "catchup", "preview": True})
         out["save_preview"] = post(f"{base}/save", {"row": form | {"every": "4h"}, "preview": True})
@@ -2675,6 +2678,32 @@ def test_v5_5_a_row_form_previews_live_as_its_fields_change_and_shows_why_a_row_
     assert got["bad"]["problems"] == ["every: `10x` — a duration above zero, like 10m, 2h or 600s"]
     assert got["bad"]["live"] == [] and got["forms"] == 1
     assert got["adv"] == [[True, "Advanced · YAML the schedule editor of dev"]]  # the v2.11 section editor, opened
+
+
+def test_v5_5_the_live_preview_says_the_saves_restart_fires_the_row_at_once(tmp_path):
+    """Review #10: a row moved to a minute that already passed today (within scheduler.catchup_h) fires once at the
+    save's restart — the scheduler's catch-up — and the live preview says so; a row whose minute is ahead doesn't."""
+    answers = _schedule_answers(tmp_path)
+    assert answers["preview_restart"]["at_restart"] == "2026-11-10T14:30" and answers["preview_at"]["at_restart"] is None
+    got = _node_eval(_schedule_script(answers, """
+(async () => {
+  await renderSchedule();
+  await openRow(schedRow("catchup"));
+  const before = texts(all(), "sc-restart");
+  PREVIEW = "preview_restart";
+  button(all(), "at a time").on.click();
+  type("07:10", "14:30");
+  await pause();
+  const restart = texts(all(), "sc-restart");
+  PREVIEW = "preview_at";
+  type("07:10", "07:10");
+  await pause();
+  console.log(JSON.stringify({ before, restart, after: texts(all(), "sc-restart") }));
+})();
+"""))
+    assert got["before"] == [] and got["after"] == []
+    assert got["restart"] == ["Saving restarts her, and the restart fires this row right away — the catch-up for its missed today "
+                              "14:30 (one paid act)."]
 
 
 def test_v5_5_a_schedule_save_is_a_plan_with_its_diff_the_typed_prod_and_a_cancel_that_sends_nothing(tmp_path):

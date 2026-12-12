@@ -3507,7 +3507,10 @@ function previewBox(now) {  // "Next five firings · live": the trigger in words
     : !p.ok ? [el("ul", { class: "sc-problems" }, (p.problems || []).map((x) => el("li", {}, x)))]
     : [el("p", { class: "sc-words-live" }, p.words || ""),
        (p.next || []).length ? el("ol", { class: "sc-next5" }, p.next.map((m) => el("li", {}, minuteText(m, now))))
-         : el("p", { class: "dim" }, t("schedule.noNext"))];
+         : el("p", { class: "dim" }, t("schedule.noNext")),
+       // review #10: the save's restart runs the scheduler's catch-up, which fires this row's missed minute at once
+       p.at_restart ? el("p", { class: "sc-note warn sc-restart" }, icon("warning-circle", 14),
+         t("schedule.atRestart", { time: minuteText(p.at_restart, now) })) : ""];
   return el("div", { class: "sc-preview", "aria-live": "polite" }, ...body);
 }
 

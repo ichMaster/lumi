@@ -130,6 +130,32 @@ def _at_matches(entry: ScheduleEntry, minute: datetime) -> bool:
     return False
 
 
+def _most_recent_occurrence(entry: ScheduleEntry, now: datetime, window_start: datetime) -> datetime | None:
+    """Scan minutes back from ``now`` to ``window_start``; the most-recent matching minute, or None."""
+    minute = now.replace(second=0, microsecond=0)
+    while minute >= window_start:
+        if _at_matches(entry, minute):
+            return minute
+        minute -= timedelta(minutes=1)
+    return None
+
+
+def catch_up_occurrence(entry: ScheduleEntry, now: datetime, last_fired: datetime | None, *, catchup_h: int,
+                        quiet_hours: tuple[int, int] | None) -> datetime | None:
+    """The missed minute the startup catch-up fires ``entry`` for at ``now`` — a fixed-time (``at``/``cron``) entry's
+    most recent scheduled minute within the last ``catchup_h`` hours, not fired at or after it, and not vetoed by the
+    quiet hours — else ``None``. Pure; the day caps are the caller's. :meth:`Scheduler.catch_up` fires by it, and the
+    admin panel's preview says by it that a save's restart fires a row at once (v5.5 review #10)."""
+    if entry.trigger.kind not in ("at", "cron"):
+        return None
+    occ = _most_recent_occurrence(entry, now, now - timedelta(hours=max(0, catchup_h)))
+    if occ is None or (last_fired is not None and occ <= last_fired):
+        return None  # nothing due in the window, or already fired at/after it
+    if _quiet_vetoed(now, entry, quiet_hours):
+        return None
+    return occ
+
+
 SEED_LINES_MAX = 50  # v4.4: a seeds row's menu, as the window shows it
 SEED_LINE_CHARS = 300
 
@@ -257,31 +283,16 @@ class Scheduler:
         """Fire fixed-time (``at``/``cron``) entries whose most-recent scheduled minute within the last
         ``catchup_h`` was **missed** while the TUI was closed. Only the most-recent occurrence fires
         (never a backlog); older-than-window is skipped. Live triggers (``every``/``idle``/``between``)
-        are handled by the normal tick, so they're excluded here."""
+        are handled by the normal tick, so they're excluded here. The rule is :func:`catch_up_occurrence`'s
+        (the admin panel's preview asks it too); the day caps are this scheduler's."""
         self._roll_day(now)
         fires: list[ScheduleEntry] = []
-        window_start = now - timedelta(hours=max(0, catchup_h))
         for entry in self._entries:
-            if entry.trigger.kind not in ("at", "cron"):
-                continue
-            last = last_fired_of(self._state, entry)
-            occ = self._most_recent_occurrence(entry, now, window_start)
-            if occ is None or (last is not None and occ <= last):
-                continue  # nothing due in the window, or already fired at/after it
-            if _quiet_vetoed(now, entry, self._quiet_hours) or self._capped(entry):
+            occ = catch_up_occurrence(entry, now, last_fired_of(self._state, entry), catchup_h=catchup_h,
+                                      quiet_hours=self._quiet_hours)
+            if occ is None or self._capped(entry):
                 continue
             self._stamp(entry, now)  # fire once, now (stamped so the live tick won't re-fire this minute)
             fires.append(entry)
         return fires
 
-    @staticmethod
-    def _most_recent_occurrence(
-        entry: ScheduleEntry, now: datetime, window_start: datetime
-    ) -> datetime | None:
-        """Scan minutes back from ``now`` to ``window_start``; the most-recent matching minute, or None."""
-        minute = now.replace(second=0, microsecond=0)
-        while minute >= window_start:
-            if _at_matches(entry, minute):
-                return minute
-            minute -= timedelta(minutes=1)
-        return None
