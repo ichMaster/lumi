@@ -47,7 +47,13 @@ _HEADER = {SETTINGS: "# Lumi settings — edited in the admin panel. Every setti
            SECRETS: "# Lumi secrets — edited in the admin panel (write-only). Keep this file 0600.\n"}
 _TS = re.compile(r"^(\d{8}-\d{6}Z)(?:-(\d+))?$")
 _HASH_KEY = os.urandom(32)  # the hashes a preview hands out are keyed per process: they identify, never reveal
-_LOCK = threading.Lock()
+LOCK = threading.Lock()
+TEXT_PREFIX = "authored__"  # v5.6: a history copy of one of her texts (admin/texts.py)
+# Every action of the panel's one write path (admin/app.py write()): the audit's outside watcher and the change alerts
+# know the panel's own writes, and the container restarts they cause, by these names.
+WRITE_ACTIONS = ("settings", "secret set", "secret clear", "section", "rollback", "promote", "model save",
+                 "schedule save", "schedule reset", "schedule copy", "text save", "text reset", "text copy",
+                 "text keep")
 
 
 class EditError(Exception):
@@ -237,6 +243,10 @@ class Plan:
                 "diff": diff(self.old, self.new), "changes": changes, "hashes": hashes(self.old),
                 "restart": bool(changes)}
 
+    def write(self, expect: Mapping[str, str] | None) -> dict[str, Any]:
+        """:func:`apply` it, against the hashes a preview handed out (``None``: against the files as just read)."""
+        return apply(self, expect if expect is not None else hashes(self.old))
+
 
 def _finish(plan: Plan) -> Plan:
     """Refuse what would stop the instance at start, and a plan that changes nothing."""
@@ -337,7 +347,8 @@ def _entries(hist: Path) -> list[str]:
 def _prune(hist: Path, keep: int) -> None:
     for ts in _entries(hist)[keep:]:
         for p in hist.glob(f"{ts}*"):
-            if p.name == f"{ts}.json" or p.name.startswith(f"{ts}-") and p.name[len(ts) + 1:] in FILES:
+            rest = p.name.removeprefix(f"{ts}-")
+            if p.name == f"{ts}.json" or rest != p.name and (rest in FILES or rest.startswith(TEXT_PREFIX)):
                 p.unlink(missing_ok=True)
 
 
@@ -349,25 +360,34 @@ def apply(plan: Plan, expect: Mapping[str, str], *, clock: Callable[[], datetime
     ``{ts, changes, restart, notes}``."""
     if plan.problems:
         raise EditError("; ".join(plan.public()["problems"]))
-    with _LOCK:
+    with LOCK:
         current = read_files(plan.root)
         if dict(expect) != hashes(plan.old) or current != plan.old:
             raise Stale("the settings changed since this preview — reload and preview again; nothing was written")
-        hist = plan.root / HISTORY_DIR
-        hist.mkdir(mode=0o700, exist_ok=True)
-        ts = _new_ts(hist, clock)
         names = [name for name in FILES if plan.old.text(name) != plan.new.text(name)]
         changes = plan.changes
-        for name in names:
-            st.write_private(hist / f"{ts}-{name}", plan.old.text(name))
-        manifest = {"ts": ts, "action": plan.action, "target": plan.target, "files": names, "changes": changes}
+        manifest = {"action": plan.action, "target": plan.target, "files": names, "changes": changes}
         if plan.of:
             manifest["of"] = plan.of
-        st.write_private(hist / f"{ts}.json", json.dumps(manifest, ensure_ascii=False))
+        ts = keep_history(plan.root, manifest, {name: plan.old.text(name) for name in names}, clock=clock, keep=keep)
         for name in names:
             st.write_atomic(plan.root / name, plan.new.text(name), private=name == SECRETS)
-        _prune(hist, keep)
     return {"ts": ts, "changes": changes, "restart": bool(changes), "notes": plan.notes}
+
+
+def keep_history(root: Path, manifest: Mapping[str, Any], copies: Mapping[str, str], *,
+                 clock: Callable[[], datetime] = utc_now, keep: int = HISTORY_KEEP) -> str:
+    """Put a change into ``config-history/`` before it is written: each of ``copies`` (the text as it was) as
+    ``<ts>-<name>`` and the ``<ts>.json`` manifest, all ``0600``; the oldest entries past ``keep`` go. Returns ``ts``.
+    The caller holds :data:`LOCK`."""
+    hist = Path(root) / HISTORY_DIR
+    hist.mkdir(mode=0o700, exist_ok=True)
+    ts = _new_ts(hist, clock)
+    for name, text in copies.items():
+        st.write_private(hist / f"{ts}-{name}", text)
+    st.write_private(hist / f"{ts}.json", json.dumps({"ts": ts, **manifest}, ensure_ascii=False))
+    _prune(hist, keep)
+    return ts
 
 
 def history(root: Path, limit: int = 50) -> list[dict[str, Any]]:
@@ -385,17 +405,35 @@ def history(root: Path, limit: int = 50) -> list[dict[str, Any]]:
     return out
 
 
+def history_entry(root: Path, ts: str) -> dict[str, Any]:
+    """The manifest of history entry ``ts``; an unknown one is an :class:`EditError`."""
+    try:
+        manifest = json.loads((Path(root) / HISTORY_DIR / f"{ts}.json").read_text(encoding="utf-8")) if _TS.match(
+            ts or "") else None
+    except (OSError, ValueError):
+        manifest = None
+    if not isinstance(manifest, dict):
+        raise EditError(f"no history entry {ts!r}")
+    return manifest
+
+
+def later_changes(root: Path, ts: str, names: list[str], what: str) -> list[str]:
+    """A rollback puts a file back whole, so every later change to it goes too (code review #1): the note that says
+    which, ``[]`` when there is none."""
+    later = [e for e in history(root, HISTORY_KEEP)
+             if _ts_key(e["ts"]) > _ts_key(ts) and set(e.get("files") or []) & set(names)]
+    if not later:
+        return []
+    return [f"this also undoes the later changes to the same {what} — " + "; ".join(
+        f"{e['ts']} {e.get('action')} ({', '.join(e.get('changes') or {}) or 'no change'})" for e in reversed(later))]
+
+
 def plan_rollback(root: Path, ts: str) -> Plan:
     """A plan that restores the files as they were before history entry ``ts`` (the files it changed). Applied like
     any plan, so the current files go to history first and a rollback can itself be rolled back."""
     root = Path(root)
-    if not _TS.match(ts or ""):
-        raise EditError(f"no history entry {ts!r}")
+    manifest = history_entry(root, ts)
     hist = root / HISTORY_DIR
-    try:
-        manifest = json.loads((hist / f"{ts}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        raise EditError(f"no history entry {ts!r}") from None
     old = read_files(root)
     new = old
     names = [name for name in manifest.get("files") or [] if name in FILES]
@@ -405,13 +443,7 @@ def plan_rollback(root: Path, ts: str) -> Plan:
         except OSError:
             raise EditError(f"history entry {ts} is missing its copy of {name}") from None
     plan = Plan("rollback", root, old, new, target=ts, of=ts)
-    # A file goes back whole, so every later change to it goes too (code review #1): say which, before it is applied.
-    later = [e for e in history(root, HISTORY_KEEP)
-             if _ts_key(e["ts"]) > _ts_key(ts) and set(e.get("files") or []) & set(names)]
-    if later:
-        plan.notes.append("this also undoes the later changes to the same file — " + "; ".join(
-            f"{e['ts']} {e.get('action')} ({', '.join(e.get('changes') or {}) or 'no change'})"
-            for e in reversed(later)))
+    plan.notes += later_changes(root, ts, names, "file")
     return _finish(plan)
 
 

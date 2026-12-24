@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fcntl
 import http.client
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -1113,3 +1114,123 @@ def test_v5_5_run_now_waits_300_s_and_a_run_with_no_answer_in_time_may_still_be_
     servers.down.add("dev")  # refused at once: unreachable, not a timeout
     r = client.post("/api/agents/lili/dev/schedule/catchup/run", headers=AUTH, json={})
     assert r.status_code == 502 and r.json()["detail"] == "dev didn't run it (unreachable)"
+
+
+# --- v5.6 LUMI-368: her texts — an instance's own copy as a plan, rolled back, drifted, copied to prod -------------
+
+
+TEXTS = "/api/agents/lili/{}/texts"
+
+
+def _text_post(client, action: str, path: str, instance: str = "dev", **body):
+    return client.post(f"{TEXTS.format(instance)}/{action}", headers=AUTH, json={"path": path} | body)
+
+
+def _text_file(client, path: str, instance: str = "dev") -> dict:
+    r = client.get(f"{TEXTS.format(instance)}/file", headers=AUTH, params={"path": path})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_v5_6_a_text_edited_here_is_what_the_instance_loads_and_its_rollback_gives_the_releases_back(conf):
+    from core.config import load_config
+
+    client, runner, _cfg, tmp_path = conf
+    path, root = "core/closeness.md", tmp_path / "dev"
+    client.app.state.watchers.run()
+    opened = _text_file(client, path)
+    assert opened["state"] == "release" and opened["check"]["found"] == "5 levels" and opened["history"] == []
+    text = opened["text"].rstrip("\n") + "\nІ ще один рядок.\n"
+    live = _text_post(client, "check", path, text=text).json()
+    assert live["check"]["ok"] and live["size_change"] > 0 and live["same_as_release"] is False
+    plan = _text_post(client, "save", path, text=text, preview=True).json()
+    assert plan["ok"] and plan["restart"] and "+І ще один рядок." in plan["diff"]
+    assert not (root / "authored").exists() and _audit(client) == []  # a check and a preview write nothing
+    r = _text_post(client, "save", path, text=text, hashes=plan["hashes"])
+    assert r.status_code == 200, r.text
+    assert r.json()["restarted"]["server"] == "restarted" and ("dev", "server", "restart") in runner.calls
+    loaded = load_config(load_env=False, settings_dir=root, environ={})
+    assert loaded.closeness_path == root / "authored" / path
+    assert loaded.closeness_path.read_text(encoding="utf-8") == text
+    [entry] = _audit(client)
+    assert (entry["action"], entry["target"], entry["result"]) == ("text save", path, "done")
+    assert entry["changes"] == {path: "+1 −0 lines"} and "ще один" not in json.dumps(entry, ensure_ascii=False)
+    [item] = client.get("/api/history/dev", headers=AUTH).json()["entries"]
+    assert item["files"] == [f"authored/{path}"] and _text_file(client, path)["history"] == [item]
+    row = next(f for f in client.get(TEXTS.format("dev"), headers=AUTH).json()["files"] if f["path"] == path)
+    assert row["state"] == "changed" and row["tokens_change"] > 0 and not row["drifted"]
+    back = client.post(f"/api/history/dev/{item['ts']}/preview", headers=AUTH).json()
+    assert back["ok"] and "-І ще один рядок." in back["diff"]
+    r = client.post(f"/api/history/dev/{item['ts']}/rollback", headers=AUTH, json={"hashes": back["hashes"]})
+    assert r.status_code == 200, r.text
+    assert not (root / "authored" / path).exists()
+    again = load_config(load_env=False, settings_dir=root, environ={}).closeness_path
+    assert again.read_text(encoding="utf-8") == opened["text"]
+    client.app.state.watchers.run()
+    assert _audit(client, source="outside") == []  # neither the save nor the rollback was made by hand
+
+
+def test_v5_6_a_refused_text_says_why_and_is_audited(conf):
+    client, runner, cfg, tmp_path = conf
+    path = "core/closeness.md"
+    four = _text_file(client, path)["text"].split("## 5.")[0]
+    r = _text_post(client, "save", path, text=four)
+    assert r.status_code == 409 and "no level 5" in r.json()["detail"]
+    plan = _text_post(client, "save", path, text=four, preview=True)
+    assert plan.status_code == 200 and plan.json()["ok"] is False  # the dialog shows the reason, nothing raised
+    r = _text_post(client, "save", "core/nudges.md", "prod", text="Тиша.\n")
+    assert r.status_code == 409 and "prod" in r.json()["detail"]
+    runner.images["dev"]["mounted"] = False
+    r = _text_post(client, "save", "core/nudges.md", text="Тиша.\n")
+    assert r.status_code == 409 and "deploy v5.6" in r.json()["detail"]
+    assert client.get(TEXTS.format("dev"), headers=AUTH).json()["mounted"] is False
+    runner.docker_down = True
+    r = _text_post(client, "save", "core/nudges.md", text="Тиша.\n")
+    assert r.status_code == 409 and "nothing is saved without it" in r.json()["detail"]
+    listing = client.get(TEXTS.format("dev"), headers=AUTH).json()
+    assert "docker" in listing["docker"] and listing["release"] is None and len(listing["files"]) == 12
+    assert _text_file(client, path)["text"] is None  # said, not guessed from the panel's own image
+    assert client.get(f"{TEXTS.format('dev')}/patch", headers=AUTH, params={"path": path}).status_code == 409
+    assert _text_post(client, "save", path).status_code == 422  # no text at all
+    assert not any((tmp_path / i / "authored").exists() for i in ("dev", "prod")) and runner.calls == []
+    assert [e["result"].split(":")[0] for e in _audit(client)] == ["refused"] * 4
+
+
+def test_v5_6_a_release_that_moves_under_a_copy_is_drift_then_kept_merged_or_taken(conf):
+    client, runner, _cfg, _tmp = conf
+    path = "core/nudges.md"
+    assert _text_post(client, "save", path, text="Один.\nДва.\n").status_code == 200
+    n = len(runner.calls)
+    runner.images["dev"]["release"] = "v5.7.0"
+    runner.release_texts[("dev", path)] = "Новий рядок випуску.\n"
+    out = _text_file(client, path)
+    assert out["drifted"] and (out["base"], out["release"]) == ("test", "v5.7.0")
+    assert "+Новий рядок випуску." in out["release_changed"] and "+Один." in out["yours_changed"]
+    assert _text_post(client, "keep", path).json()["restarted"] == {} and len(runner.calls) == n  # nothing restarts
+    assert not _text_file(client, path)["drifted"]
+    runner.release_texts[("dev", path)] = "Ще новіший.\n"
+    assert _text_post(client, "save", path, text="Один.\nЩе новіший.\n", merge=True).status_code == 200
+    out = _text_file(client, path)
+    assert not out["drifted"] and out["state"] == "changed"
+    patch = client.get(f"{TEXTS.format('dev')}/patch", headers=AUTH, params={"path": path})
+    assert patch.text.startswith(f"--- a/{path}\n+++ b/{path}\n") and "+Один." in patch.text
+    assert 'filename="dev-nudges.md.patch"' in patch.headers["content-disposition"]
+    assert _text_post(client, "reset", path).status_code == 200
+    assert _text_file(client, path)["state"] == "release"
+    assert [e["action"] for e in reversed(_audit(client))] == ["text save", "text keep", "text save", "text reset"]
+
+
+def test_v5_6_devs_text_is_copied_to_prod_with_the_typed_prod(conf):
+    client, runner, _cfg, tmp_path = conf
+    path = "core/styles.md"
+    text = _text_file(client, path)["text"] + "\n"
+    assert _text_post(client, "save", path, text=text).status_code == 200
+    assert _text_post(client, "copy", path, "prod").status_code == 422  # it starts on dev
+    assert _text_post(client, "copy", path).status_code == 409
+    plan = _text_post(client, "copy", path, preview=True).json()
+    r = _text_post(client, "copy", path, confirm="prod", hashes=plan["hashes"])
+    assert r.status_code == 200, r.text
+    assert (tmp_path / "prod" / "authored" / path).read_text(encoding="utf-8") == text
+    assert ("prod", "server", "restart") in runner.calls
+    [entry] = _audit(client, instance="prod", result="done")
+    assert (entry["action"], entry["target"]) == ("text copy", path)

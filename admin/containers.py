@@ -17,12 +17,16 @@ module. The panel's own container is sampled, never acted on.
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import socket
 import struct
+import tarfile
 import urllib.parse
 from datetime import UTC, datetime
 from typing import Any, Protocol
+
+from core.authored import BY_PATH, REPO_ROOT
 
 SERVICES = ("server", "telegram-inbound", "telegram-outbound")
 ACTIONS = ("start", "stop", "restart")
@@ -36,6 +40,10 @@ PANEL_GROUP = "box"  # the Containers view's group for the panel itself
 STATS_TIMEOUT_S = 5.0
 EVENTS = ("start", "stop", "die", "restart")  # v5.4: the container events the audit's docker watcher reads
 EVENTS_MAX = 5000  # the most events one read keeps
+APP_ROOT = "/app"  # v5.6: where an instance's image keeps the code (Dockerfile)
+OVERLAY_MOUNT = "/settings/authored"  # v5.6: deploy/compose/compose.yaml — the instance's copies of her texts
+RELEASE_FILE_MAX = 1_000_000
+TEXTS_KEPT = 200  # the texts of past containers go once this many are kept
 
 
 class Refused(Exception):
@@ -64,6 +72,8 @@ class ContainerRunner(Protocol):
     def groups(self) -> list[str]: ...  # v5.2: the instances, then the box (the panel itself)
     def sample(self, group: str) -> dict[str, dict]: ...  # v5.2: GET only — the reduced inspect + one stats sample
     def events(self, since: int, until: int) -> list[dict]: ...  # v5.4: GET only — the reduced container events
+    def image(self, instance: str) -> dict: ...  # v5.6: the server's image name, whether it mounts the overlay
+    def release_file(self, instance: str, path: str) -> str: ...  # v5.6: GET only — one of her texts in that image
 
 
 # --- the Docker Engine API over a unix socket -------------------------------------------------------------------
@@ -244,6 +254,18 @@ def reduce_events(body: bytes) -> list[dict[str, Any]]:
     return out
 
 
+def _only_file(archive: bytes) -> str:
+    """v5.6: the one file of a container's archive answer (a tar), as text."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+            member = next((m for m in tar if m.isfile()), None)
+            if member is None or member.size > RELEASE_FILE_MAX:
+                raise OSError("the image's file can't be read")
+            return tar.extractfile(member).read().decode("utf-8")
+    except (tarfile.TarError, UnicodeDecodeError) as exc:
+        raise OSError(f"the image's file can't be read: {type(exc).__name__}") from None
+
+
 class DockerRunner:
     """The panel's runner: each instance's compose project → its three services, through :class:`DockerAPI`."""
 
@@ -253,6 +275,7 @@ class DockerRunner:
         self.api = api or DockerAPI()
         self.clock = clock
         self.panel_project = panel_project
+        self._texts: dict[tuple[str, str], str] = {}  # v5.6: (container id, path) → the image's text
 
     def _found(self, project: str, services: tuple[str, ...]) -> dict[str, dict]:
         filters = urllib.parse.quote(json.dumps({"label": [f"com.docker.compose.project={project}"]}))
@@ -372,6 +395,35 @@ class DockerRunner:
         return demux_logs(body) if status == 200 else []
 
 
+    def _server(self, instance: str) -> dict:
+        c = self._containers(instance).get("server") if instance in self.projects else None
+        if c is None:
+            raise OSError(f"{instance} has no server container")
+        return c
+
+    def image(self, instance: str) -> dict:
+        """v5.6 (LUMI-368): the instance's server container — its image's name (``v5.6.0``) and whether it mounts the
+        overlay of her texts (an older compose file doesn't). An ``OSError`` when Docker can't say."""
+        ins = self.api.json(f"/containers/{self._server(instance)['Id']}/json")
+        labels = (ins.get("Config") or {}).get("Labels") or {}
+        return {"release": str(labels.get("io.lumi.build") or "?"),
+                "mounted": any((m or {}).get("Destination") == OVERLAY_MOUNT for m in ins.get("Mounts") or [])}
+
+    def release_file(self, instance: str, path: str) -> str:
+        """v5.6 (LUMI-368): one of her authored texts as the instance's own image holds it — a GET of the container's
+        archive, for a path of the allowlist only, kept per container (an image's file never changes)."""
+        if path not in BY_PATH:
+            raise ValueError(f"{path!r} is not one of her editable texts")
+        cid = self._server(instance)["Id"]
+        if (cid, path) not in self._texts:
+            status, body = self.api.request("GET", f"/containers/{cid}/archive?path="
+                                                   f"{urllib.parse.quote(f'{APP_ROOT}/{path}')}")
+            if status != 200:
+                raise OSError(f"docker GET {path} of {instance} → {status}")
+            self._texts = {k: v for k, v in self._texts.items() if k[0] == cid or len(self._texts) < TEXTS_KEPT}
+            self._texts[(cid, path)] = _only_file(body)
+        return self._texts[(cid, path)]
+
     def events(self, since: int, until: int) -> list[dict]:
         """v5.4 (LUMI-358): the container events between ``since`` and ``until`` (unix seconds), reduced by
         :func:`reduce_events` — one GET; with ``until`` given Docker answers and closes instead of streaming. A refusal
@@ -394,7 +446,21 @@ class FakeRunner:
         self.calls: list[tuple[str, str, str]] = []
         self.log_lines: dict[tuple[str, str], list[str]] = {}
         self.samples: dict[tuple[str, str], dict] = {}  # (group, service) → fields merged into its sample
+        self.images = {i: {"release": "test", "mounted": True} for i in instances}  # v5.6
+        self.release_texts: dict[tuple[str, str], str] = {}  # v5.6: (instance, path) → its image's text (else this code's)
+        self.docker_down = False  # v5.6: image() / release_file() raise, as an unreachable daemon does
         self.docker_events: list[dict] = []  # v5.4: {time, action, project, service, exit_code}, as Docker's are kept
+
+    def image(self, instance: str) -> dict:
+        if self.docker_down or instance not in self.images:
+            raise OSError("no docker daemon")
+        return dict(self.images[instance])
+
+    def release_file(self, instance: str, path: str) -> str:
+        self.image(instance)
+        if path not in BY_PATH:
+            raise ValueError(path)
+        return self.release_texts.get((instance, path)) or (REPO_ROOT / path).read_text(encoding="utf-8")
 
     def groups(self) -> list[str]:
         return [*self.instances, PANEL_GROUP]

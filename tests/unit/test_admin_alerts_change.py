@@ -91,6 +91,17 @@ def test_a_changes_words_name_keys_tags_and_services_and_never_a_secrets_value()
     assert ev.change_text(entry("panel", "settings", "persona.think_show", **{"persona.think_show": [None, "open"]})) \
         == "settings changed in the panel: persona.think_show default → open"
     assert ev.change_text(entry("panel", "secret set", "telegram.token")) == "secrets.yaml: telegram.token set in the panel"
+    # v5.6 (LUMI-368): the text actions, and v5.5's, which no change rule told before
+    assert ev.change_text(entry("outside", "text changed", "core/canon/lili.md",
+                                **{"core/canon/lili.md": "changed by hand"})) == \
+        "her text core/canon/lili.md changed by hand, outside the panel"
+    assert ev.change_text(entry("panel", "text save", "core/styles.md", **{"core/styles.md": "+2 −1 lines"})) == \
+        "her text saved in the panel: core/styles.md +2 −1 lines"
+    assert ev.change_text(entry("panel", "rollback", "20261224-1", **{"core/styles.md": "+1 −2 lines"})) == \
+        "her text rolled back in the panel: core/styles.md +1 −2 lines"
+    for action in ("model save", "schedule save", "schedule reset", "schedule copy", "text save", "text reset",
+                   "text copy", "text keep"):
+        assert ev.is_change(entry("panel", action, "x", **{"a": "b"}), ("panel",)), action
     assert ev.change_text(entry("window", "rename", "a.md → b.md")) == "rename a.md → b.md in the window"
     assert ev.change_message("dev", ["a", "b"]) == "🔧 Lumi dev — 2 changes:\n· a\n· b"
 

@@ -29,6 +29,9 @@
     turn lock); a row saved, reset or copied on prod unconfirmed, or an invalid row (an unquoted time, an unknown
     directive, a cron row in the form) never reaches a file; "run now" posts ``/v1/directive`` only from its button —
     never a data root, so the row's ``schedule.state`` is never stamped.
+16. (v5.6, LUMI-368) her texts: a path outside the allowlist is a 404 before Docker or a file is asked; the release's
+    text is one GET of the container's archive under ``/app/``; a text its loader refuses, a stale or an unconfirmed
+    prod save never reaches a file; no text of hers in the audit.
 """
 
 from __future__ import annotations
@@ -121,6 +124,17 @@ CALLS = [
     ("POST", "/api/agents/lili/dev/schedule/copy", {"name": "catchup"}),
     ("POST", "/api/agents/lili/dev/schedule/catchup/run", {}),
     ("POST", "/api/agents/lili/prod/schedule/catchup/run", {}),
+    # v5.6 (LUMI-368) — her texts: the list, one file, the check, a save (dev; prod unconfirmed), keep, copy, patch, reset
+    ("GET", "/api/agents/lili/dev/texts", None), ("GET", "/api/agents/lili/prod/texts", None),
+    ("GET", "/api/agents/lili/dev/texts/file?path=core/closeness.md", None),
+    ("POST", "/api/agents/lili/dev/texts/check", {"path": "core/nudges.md", "text": "Просто тиша.\n"}),
+    ("POST", "/api/agents/lili/dev/texts/save", {"path": "core/nudges.md", "text": "Просто тиша.\n", "preview": True}),
+    ("POST", "/api/agents/lili/dev/texts/save", {"path": "core/nudges.md", "text": "Просто тиша.\n"}),
+    ("POST", "/api/agents/lili/prod/texts/save", {"path": "core/nudges.md", "text": "Просто тиша.\n"}),
+    ("POST", "/api/agents/lili/dev/texts/keep", {"path": "core/nudges.md"}),
+    ("POST", "/api/agents/lili/dev/texts/copy", {"path": "core/nudges.md"}),
+    ("GET", "/api/agents/lili/dev/texts/patch?path=core/nudges.md", None),
+    ("POST", "/api/agents/lili/dev/texts/reset", {"path": "core/nudges.md"}),
     # v5.4 (LUMI-357) — the audit: its filters, its chain, its export (last, so the writes above are in it)
     ("GET", "/api/audit?source=panel&result=done&q=secret", None), ("GET", "/api/audit?instance=dev&limit=5", None),
     ("GET", "/api/audit?source=panel,outside&result=refused,failed", None), ("GET", "/api/events?hours=24", None),
@@ -176,6 +190,9 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/{instance}/schedule/reset": "/api/agents/lili/dev/schedule/reset",
                  "/api/agents/{agent}/{instance}/schedule/copy": "/api/agents/lili/dev/schedule/copy",
                  "/api/agents/{agent}/{instance}/schedule/{name}/run": "/api/agents/lili/dev/schedule/catchup/run",
+                 "/api/agents/{agent}/{instance}/texts": "/api/agents/lili/dev/texts",
+                 **{f"/api/agents/{{agent}}/{{instance}}/texts/{x}": f"/api/agents/lili/dev/texts/{x}"
+                    for x in ("file", "check", "save", "reset", "keep", "copy", "patch")},
                  "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000",
                  "/api/containers/{group}/{service}": "/api/containers/dev/server",
                  "/api/health/{instance}/probe": "/api/health/dev/probe",
@@ -236,6 +253,11 @@ def test_3_no_secret_in_any_response_or_the_audit_log(world):
     ("/api/agents/lili/dev/schedule/save", {"row": NEW_ROW | {"kind": "cron", "cron": "0 8 * * *"}}),
     ("/api/agents/lili/dev/schedule/save", {"row": NEW_ROW, "hashes": {"settings.yaml": "stale"}}),
     ("/api/agents/lili/prod/schedule/catchup/run", {}),  # a run on prod unconfirmed
+    ("/api/agents/lili/prod/texts/save", {"path": "core/nudges.md", "text": "Тиша.\n"}),  # v5.6: prod unconfirmed
+    ("/api/agents/lili/dev/texts/save", {"path": "core/closeness.md", "text": "## 1. далека\nстримано\n"}),
+    ("/api/agents/lili/dev/texts/save", {"path": "core/nudges.md", "text": "Тиша.\n", "hashes": {"copy": "stale"}}),
+    ("/api/agents/lili/dev/texts/reset", {"path": "core/nudges.md"}),  # the release's already
+    ("/api/agents/lili/dev/texts/copy", {"path": "core/nudges.md", "confirm": "prod"}),  # dev has no copy
 ])
 def test_4_an_invalid_stale_or_unconfirmed_write_never_reaches_a_file(world, path, body):
     client, _, cfg, _ = world
@@ -304,6 +326,37 @@ def test_6_v5_2_the_monitoring_sends_docker_only_get_requests(tmp_path):
         assert client.get(path, headers=AUTH).status_code == 200, path
     assert docker.calls and {method for method, _ in docker.calls} == {"GET"}
     assert any("/stats?" in path for _, path in docker.calls)
+
+
+def test_16_v5_6_a_release_text_is_one_docker_get_of_an_allowlisted_path_and_the_audit_keeps_no_text(tmp_path):
+    from core.authored import BY_PATH, REPO_ROOT
+
+    client, docker, _health, cfg = _docker_world(tmp_path)
+    docker.files = {f"/app/{p}": (REPO_ROOT / p).read_bytes() for p in BY_PATH}
+    for ins in docker.inspects.values():
+        ins["Mounts"].append({"Source": "/home/ich/lumi/x/MOUNT-SECRET-0097", "Destination": "/settings/authored"})
+    base = "/api/agents/lili/dev/texts"
+    listing = client.get(base, headers=AUTH)
+    assert listing.json()["release"] == "v5.1.0" and listing.json()["mounted"] is True
+    assert "MOUNT-SECRET" not in listing.text and all(f["size"] for f in listing.json()["files"])
+    archives = [p for _, p in docker.calls if "/archive?" in p]
+    assert len(archives) == len(BY_PATH)
+    client.get(base, headers=AUTH)
+    assert [p for _, p in docker.calls if "/archive?" in p] == archives  # an image's file never changes: read once
+    assert {m for m, _ in docker.calls} == {"GET"}
+    before = len(docker.calls)
+    for path in ("core/config.py", "../secrets.yaml", "core/canon/../../secrets.yaml", "/etc/passwd",
+                 "core/inner_voice_trace.md", ""):
+        assert client.get(f"{base}/file", params={"path": path}, headers=AUTH).status_code == 404, path
+        assert client.get(f"{base}/patch", params={"path": path}, headers=AUTH).status_code == 404, path
+        for act in ("check", "save", "reset", "keep", "copy"):
+            r = client.post(f"{base}/{act}", json={"path": path, "text": "x"}, headers=AUTH)
+            assert r.status_code == 404, (act, path)
+    assert len(docker.calls) == before  # nothing was asked of Docker
+    r = client.post(f"{base}/save", json={"path": "core/nudges.md", "text": "ОСОБЛИВИЙ рядок\n"}, headers=AUTH)
+    assert r.status_code == 200, r.text
+    assert "ОСОБЛИВИЙ" not in (cfg.home / "audit.jsonl").read_text(encoding="utf-8")
+    assert "ОСОБЛИВИЙ" not in "".join(p.read_text(encoding="utf-8") for p in cfg.home.glob("audit-watch*"))
 
 
 def test_7_v5_2_no_env_mounts_or_foreign_label_of_an_inspect_reaches_a_response(tmp_path):

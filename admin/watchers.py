@@ -14,6 +14,8 @@ cursor in the panel's own folder (``audit-watch.json``, written atomically, ``06
   **The panel's own writes** update it inside the same lock as the file write (:meth:`Watchers.panel_write`), so a
   panel apply is never reported as outside; a file that can't be parsed → one ``failed: unreadable`` entry until it
   parses again.
+  v5.6: each instance's copies of her authored texts (``authored/``) the same way — ``text changed``, its path and
+  "added / changed / removed by hand"; the known state keeps each copy's SHA-256 only.
 - **window** — each instance's ``data/actions.jsonl`` from an offset: one entry per line (``source: window``, the
   instance's agent, the line's own ``ts``, its path, size and the window's id).
 - **docker** — Docker's container events (``start`` / ``stop`` / ``die`` / ``restart``) for the instances' compose
@@ -45,6 +47,7 @@ from typing import Any
 from admin import edit as ed
 from admin import logs as lg
 from admin import readers as rd
+from admin import texts as tx
 from admin.audit import Audit
 from admin.registry import AdminConfig
 from core import settings as st
@@ -64,8 +67,9 @@ GAP_S = 60.0                  # a container's events less than this apart are on
 WINDOWS_KEEP = 20             # the newest deploy / rollback windows kept per instance
 CMD_MAX = 200                 # a failed command, as an entry's result shows it
 # panel actions that restart an instance's running services (admin/app.py write())
-RESTARTING = frozenset({"settings", "secret set", "secret clear", "rollback", "section", "promote"})
+RESTARTING = frozenset(ed.WRITE_ACTIONS)
 FILE_ACTION = {ed.SETTINGS: "settings changed", ed.SECRETS: "secrets changed"}
+TEXT_ACTION = "text changed"  # v5.6: a copy of one of her texts added, changed or removed by hand
 
 _DEPLOYING = re.compile(r"^(\S+): deploying (\S+) as (\S+) \(was (.*), (\w+)\)$")
 _ARCHIVED = re.compile(r"^(\S+): her data is archived → (.+)$")
@@ -177,7 +181,7 @@ def snapshot_diff(old: dict[str, list], new: dict[str, list], name: str) -> dict
     return out
 
 
-PANEL_WRITES = ("settings", "secret set", "secret clear", "section", "rollback", "promote")  # admin/app.py write()
+PANEL_WRITES = ed.WRITE_ACTIONS  # admin/app.py write()
 
 
 def outside_marks(entries: list[dict]) -> dict[str, str]:
@@ -420,9 +424,10 @@ class Watchers:
         known = self.state().setdefault("outside", {})
         files = ed.read_files(inst.root)
         if inst.name not in known:
-            known[inst.name] = self._known_of(files)
+            known[inst.name] = self._known_of(inst, files)
             return
         now = _iso(self.clock())
+        self._check_texts(inst, known[inst.name], now)
         for name in ed.FILES:
             text = files.text(name)
             was = known[inst.name].get(name) or {}
@@ -442,9 +447,19 @@ class Watchers:
             known[inst.name][name] = {"sha": digest, "snap": snap}
             self._save()
 
+    def _check_texts(self, inst: rd.Instance, known: dict[str, Any], now: str) -> None:
+        """v5.6: the instance's copies of her texts (``authored/``), one entry per file touched by hand. A state kept
+        by an older panel has none: the copies as they are now become the known ones."""
+        found = tx.copies(inst.root)
+        for path, what in tx.outside_changes(known.setdefault("texts", found), found).items():
+            self._record(TEXT_ACTION, inst.name, path, source="outside", ts=now, changes={path: what},
+                         agent=self._agent_of(inst.name))
+            known["texts"] = {k: v for k, v in {**known["texts"], path: found.get(path)}.items() if v}
+            self._save()
+
     @staticmethod
-    def _known_of(files: ed.Files) -> dict[str, Any]:
-        out: dict[str, Any] = {}
+    def _known_of(inst: rd.Instance, files: ed.Files) -> dict[str, Any]:
+        out: dict[str, Any] = {"texts": tx.copies(inst.root)}
         for name in ed.FILES:
             text = files.text(name)
             snap = snapshot(text, name)
@@ -454,7 +469,7 @@ class Watchers:
     def learn(self, inst: rd.Instance) -> None:
         """The files as the panel itself just wrote them become the known state."""
         with self.lock:
-            self.state().setdefault("outside", {})[inst.name] = self._known_of(ed.read_files(inst.root))
+            self.state().setdefault("outside", {})[inst.name] = self._known_of(inst, ed.read_files(inst.root))
             self._save()
 
     @contextlib.contextmanager

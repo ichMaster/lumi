@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 import pytest
 
 from admin import containers as ct
+from tests._admin_world import tar_of
 
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
 
@@ -77,6 +78,12 @@ class _Daemon(http.server.BaseHTTPRequestHandler):
         if len(parts) == 3 and parts[2] == "logs":
             return self._send(200, _frame(1, "line one\nline two\n") + _frame(2, "an error line\n"),
                               "application/vnd.docker.raw-stream")
+        if len(parts) == 3 and parts[2] == "archive":  # v5.6: a tar with the file, as Docker answers
+            path = urllib.parse.parse_qs(url.query)["path"][0]
+            if path == "/app/core/emoji.md":
+                return self._send(404, b'{"message":"no such file"}')
+            body = b"\xff\xfe" if path == "/app/core/natal.md" else f"{parts[1]}: рядок".encode()
+            return self._send(200, tar_of(path.rsplit("/", 1)[-1], body), "application/x-tar")
         self._send(404)
 
     def do_POST(self):  # noqa: N802
@@ -151,6 +158,41 @@ def test_logs_are_demultiplexed(docker):
     assert runner.logs("dev", "server", tail=50) == ["line one", "line two", "an error line"]
     assert ("GET", "/containers/aaa/logs?stdout=1&stderr=1&tail=50") in requests
     assert runner.logs("dev", "nope") == [] and runner.logs("x", "server") == []
+
+
+def test_v5_6_a_release_text_is_read_once_from_the_instances_own_image(docker):
+    runner, requests = docker
+    assert runner.release_file("dev", "core/closeness.md") == "aaa: рядок"
+    assert runner.release_file("prod", "core/closeness.md") == "ppp: рядок"  # prod's own image, not dev's
+    assert runner.release_file("dev", "core/closeness.md") == "aaa: рядок"
+    asked = [p for _, p in requests if "/archive?" in p]
+    assert asked == ["/containers/aaa/archive?path=/app/core/closeness.md",
+                     "/containers/ppp/archive?path=/app/core/closeness.md"]
+    assert {m for m, _ in requests} == {"GET"}
+
+
+def test_v5_6_a_release_text_outside_the_allowlist_is_refused_before_docker(docker):
+    runner, requests = docker
+    for path in ("core/config.py", "../x", "core/closeness.md/../config.py"):
+        with pytest.raises(ValueError):
+            runner.release_file("dev", path)
+    assert requests == []
+
+
+@pytest.mark.parametrize("instance, path", [("dev", "core/emoji.md"), ("dev", "core/natal.md"),
+                                            ("box", "core/emoji.md")])
+def test_v5_6_a_file_docker_cant_give_is_an_oserror(docker, instance, path):
+    runner, _ = docker
+    with pytest.raises(OSError):
+        runner.release_file(instance, path)
+
+
+def test_v5_6_the_image_names_its_release_and_says_whether_the_overlay_is_mounted(docker, monkeypatch):
+    runner, _ = docker
+    assert runner.image("dev") == {"release": "sha-1234567", "mounted": False}
+    monkeypatch.setitem(INSPECT, "ppp", INSPECT["ppp"] | {"Mounts": [
+        {"Source": "/x", "Destination": "/data"}, {"Source": "/y", "Destination": "/settings/authored"}]})
+    assert runner.image("prod") == {"release": "v2.10.0", "mounted": True}
 
 
 def test_docker_unreachable_is_unknown_never_an_exception():

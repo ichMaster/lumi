@@ -53,6 +53,7 @@ from admin import logs as lg
 from admin import readers as rd
 from admin import rules as rl
 from admin import usage as us
+from admin.edit import WRITE_ACTIONS
 from admin.health import AMBER, GREEN, RED, CheckResult
 from core.ledgers import MEDIA_LEDGER
 from core.usage import media_cost
@@ -745,7 +746,7 @@ def _bt_usage(rule: rl.Rule, scope: str, st: Stores, start: datetime, now: datet
 
 # --- v5.4 (LUMI-359): the change rules — the audit's entries that change an instance ----------------------------------
 
-PANEL_WRITES = ("settings", "secret set", "secret clear", "section", "rollback", "promote")  # admin/app.py write()
+PANEL_WRITES = WRITE_ACTIONS  # admin/app.py write()
 AGENT_STEPS = ("deploy", "confirm", "rollback")
 DOCKER_ACTIONS = ("start", "stop", "restart")
 CHANGES_MAX = 20  # the most changes one message lists (then "… and N more")
@@ -809,12 +810,21 @@ def change_text(entry: dict) -> str:
             return f"{target} changed outside the panel and can't be read"
         if target == "secrets.yaml":
             return f"secrets.yaml: {', '.join(changes) or 'its text'} changed outside the panel"
+        if action == "text changed":  # v5.6: a copy of one of her texts
+            return f"her text {diff_words(changes) or target}, outside the panel"
         return f"settings changed outside the panel: {diff_words(changes) or 'a comment or the layout only'}"
     if source == "panel":
         if action in ("secret set", "secret clear"):
             return f"secrets.yaml: {target} {'set' if action == 'secret set' else 'cleared'} in the panel"
         what = {"settings": "settings changed", "section": f"the {target} section changed",
-                "rollback": "settings rolled back", "promote": "settings promoted from dev"}.get(action, action)
+                "rollback": "settings rolled back", "promote": "settings promoted from dev",
+                "model save": "the models saved", "schedule save": f"the schedule row {target} saved",
+                "schedule reset": f"the schedule row {target} reset",
+                "schedule copy": f"the schedule row {target} copied from dev", "text save": "her text saved",
+                "text reset": "her text reset", "text copy": "her text copied from dev",
+                "text keep": "her text kept"}.get(action, action)
+        if action == "rollback" and any(str(k).startswith("core/") for k in changes):
+            what = "her text rolled back"
         diff = diff_words(changes)
         return f"{what} in the panel" + (f": {diff}" if diff else "")
     if source == "agent":

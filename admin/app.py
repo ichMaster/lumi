@@ -44,14 +44,18 @@ from admin import readers as rd
 from admin import rules as rl
 from admin import samples as sm
 from admin import schedule as sd
+from admin import texts as tx
 from admin import usage as us
 from admin import watchers as wt
 from admin.alerts import Alerts
 from admin.audit import AUDIT_FILE, Audit
 from admin.registry import AdminConfig
 from core import settings as st
+from core.authored import BY_PATH as TEXTS
 from core.authored import FOLDER as AUTHORED_FOLDER
-from core.schedule import in_zone, load_state, row_problems
+from core.authored import normalize
+from core.config import DEFAULT_SCHEDULE_PATH
+from core.schedule import in_zone, load_state, merged_rows, row_problems
 from core.scheduler import catch_up_occurrence
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -320,8 +324,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                 out[service] = f"failed: {exc}"
         return out
 
-    def write(inst: rd.Instance, action: str, target: str, confirm: str | None, build: Callable[[], ed.Plan],
-              expect: dict | None) -> dict:
+    def write(inst: rd.Instance, action: str, target: str, confirm: str | None,
+              build: Callable[[], ed.Plan | tx.TextPlan], expect: dict | None) -> dict:
         """Confirm (prod) → the agent lock → plan → apply (history first) → restart → audit; a refusal is a 409."""
         try:
             ed.check_confirm(inst.name, confirm, f"this {action}")
@@ -330,7 +334,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                 if not plan.ok:
                     raise ed.EditError("; ".join(plan.public()["problems"]))
                 with watchers.panel_write(inst):  # v5.4: an outside change first, then this write as known
-                    result = ed.apply(plan, expect if expect is not None else ed.hashes(plan.old))
+                    result = plan.write(expect)
                 restarted = restart_running(inst.name, confirm) if result["restart"] else {}
         except (ed.EditError, gd.Busy) as exc:
             record(action, inst.name, target, f"refused: {exc}")
@@ -408,22 +412,31 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def history(instance: str, limit: int = Query(default=50, ge=1, le=200)) -> dict:
         return {"entries": ed.history(instance_or_404(instance).root, limit)}
 
-    def rollback_plan_or_404(inst: rd.Instance, ts: str) -> ed.Plan:
+    def rollback_or_404(inst: rd.Instance, ts: str) -> Callable[[], ed.Plan | tx.TextPlan]:
+        """What builds the rollback's plan: the settings files' — or, v5.6, one of her texts'."""
         try:
-            return ed.plan_rollback(inst.root, ts)
+            path = tx.entry_path(inst.root, ts)
+            if path is None:
+                ed.plan_rollback(inst.root, ts)
         except ed.EditError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from None
+        if path is None:
+            return lambda: ed.plan_rollback(inst.root, ts)
+        return text_build(inst, path, lambda release: tx.plan_rollback(inst.root, ts, release))
 
     @app.post("/api/history/{instance}/{ts}/preview", dependencies=guarded)
     def rollback_preview(instance: str, ts: str) -> dict:
         """What a rollback would do — the diff, and the later changes it also undoes (code review #1)."""
-        return rollback_plan_or_404(instance_or_404(instance), ts).public()
+        build = rollback_or_404(instance_or_404(instance), ts)
+        try:
+            return scrub(build().public())
+        except ed.EditError as exc:  # a text's: Docker can't give the release's
+            raise HTTPException(status_code=409, detail=str(exc)) from None
 
     @app.post("/api/history/{instance}/{ts}/rollback", dependencies=guarded)
     def rollback(instance: str, ts: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
         inst = instance_or_404(instance)
-        rollback_plan_or_404(inst, ts)
-        return write(inst, "rollback", ts, _str(payload, "confirm"), lambda: ed.plan_rollback(inst.root, ts),
+        return write(inst, "rollback", ts, _str(payload, "confirm"), rollback_or_404(inst, ts),
                      _dict(payload, "hashes") or None)
 
     def section_or_404(name: str) -> str:
@@ -844,7 +857,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         return plan
 
     def plan_or_write(inst: rd.Instance, action: str, target: str, payload: dict,
-                      build: Callable[[], ed.Plan]) -> dict:
+                      build: Callable[[], ed.Plan | tx.TextPlan]) -> dict:
         """``preview: true`` → the plan as it would be written (its diff, problems, hashes) — nothing written, nothing
         audited; else the v2.11 write (prod's typed ``prod``, the lock, the history, the audit, the restart)."""
         if payload.get("preview") is True:
@@ -976,6 +989,135 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                           "kind": thought.get("kind"), "emotion": thought.get("emotion"),
                           "text": str(thought.get("text") or "")[:2000]},
                       "stamped": False, "note": "a one-off run — the row's last firing (schedule.state) is unchanged"})
+
+    # --- v5.6: her authored texts (LUMI-368) — an instance's own copy of an allowlisted file, never her data root ----
+
+    def text_or_404(path: str | None) -> str:
+        if path not in TEXTS:
+            raise HTTPException(status_code=404, detail=f"{path!r} is not one of her editable texts")
+        return path
+
+    def image_of(inst: rd.Instance) -> tuple[dict | None, str | None]:
+        """The instance's image — its name, whether its containers mount the overlay — or why Docker can't say."""
+        try:
+            return runner.image(inst.name), None
+        except (OSError, ValueError, DockerProtocolError) as exc:
+            return None, f"docker: {exc}"
+
+    def release_of(inst: rd.Instance, path: str, image: dict | None) -> tx.Release | None:
+        """The release's own text of ``path``, from the instance's image; ``None`` when Docker can't give it."""
+        if image is None:
+            return None
+        try:
+            return tx.Release(image["release"], runner.release_file(inst.name, path))
+        except (OSError, ValueError, DockerProtocolError):
+            return None
+
+    def text_context(inst: rd.Instance) -> tuple[Any, str | None, list[dict]]:
+        """The instance's configuration (or why it can't be read) and its merged schedule rows."""
+        conf, problem = md.settings_config(inst.root)
+        return conf, problem, merged_rows(DEFAULT_SCHEDULE_PATH, sd.instance_overrides(inst.root))
+
+    def text_build(inst: rd.Instance, path: str, plan: Callable[[tx.Release], tx.TextPlan]
+                   ) -> Callable[[], tx.TextPlan]:
+        """A text's plan over the release's text, which Docker must give, settled for this instance."""
+        def build() -> tx.TextPlan:
+            image, _why = image_of(inst)
+            release = release_of(inst, path, image)
+            if release is None:
+                raise ed.EditError(f"Docker can't give the release's {path} of {inst.name} — nothing is saved "
+                                   "without it")
+            conf, problem, rows = text_context(inst)
+            return tx.settle(plan(release), conf, problem, rows, mounted=image["mounted"])
+        return build
+
+    @app.get("/api/agents/{agent}/{instance}/texts", dependencies=guarded)
+    def agent_texts(agent: str, instance: str) -> dict:
+        """Her editable texts on this instance: the release's or changed here, drifted, the size and its change since
+        the release, whether the instance reads each now."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        image, why = image_of(inst)
+        conf, problem, rows = text_context(inst)
+        return scrub({"instance": inst.name, "release": image and image["release"], "docker": why,
+                      "mounted": image["mounted"] if image else None, "settings_problem": problem,
+                      "deploy_busy": gd.agent_busy(cfg.agent_lock),
+                      "files": [tx.row(inst.root, path, release_of(inst, path, image), conf, rows)
+                                for path in TEXTS]})
+
+    @app.get("/api/agents/{agent}/{instance}/texts/file", dependencies=guarded)
+    def agent_text(agent: str, instance: str, path: str = "") -> dict:
+        """One text: what the instance reads, its check, the differences (since the release; a drifted copy's two),
+        its own history."""
+        inst, path = agent_instance_or_404(agent, instance)[0], text_or_404(path)
+        image, why = image_of(inst)
+        conf, _problem, rows = text_context(inst)
+        return scrub(tx.opened(inst.root, path, release_of(inst, path, image), conf, rows)
+                     | {"instance": inst.name, "docker": why, "mounted": image["mounted"] if image else None})
+
+    @app.post("/api/agents/{agent}/{instance}/texts/check", dependencies=guarded)
+    def agent_text_check(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """The editor's live check: the file's own loader over a text not yet saved, its size and tokens — nothing
+        written, nothing audited."""
+        inst, path = agent_instance_or_404(agent, instance)[0], text_or_404(_str(payload, "path"))
+        text = text_of(payload)
+        release = release_of(inst, path, image_of(inst)[0])
+        return scrub({"path": path, "check": tx.check(path, text).public(),
+                      "same_as_release": None if release is None else text == release.text}
+                     | tx.figures(text, release))
+
+    def text_of(payload: dict) -> str:
+        text = _str(payload, "text")
+        if text is None:
+            raise HTTPException(status_code=422, detail="give the text")
+        return normalize(text)
+
+    @app.post("/api/agents/{agent}/{instance}/texts/save", dependencies=guarded)
+    def agent_text_save(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """A new text for the instance, as a plan (``preview: true`` → the plan). ``merge: true`` — a drifted copy
+        merged by hand: from now on compared with the release's text as it is now."""
+        inst, path = agent_instance_or_404(agent, instance)[0], text_or_404(_str(payload, "path"))
+        text, merged = text_of(payload), payload.get("merge") is True
+        return scrub(plan_or_write(inst, "text save", path, payload, text_build(
+            inst, path, lambda release: tx.plan_save(inst.root, path, text, release, merged=merged))))
+
+    @app.post("/api/agents/{agent}/{instance}/texts/reset", dependencies=guarded)
+    def agent_text_reset(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """Back to the release's text — also a drifted copy's "take the release"."""
+        inst, path = agent_instance_or_404(agent, instance)[0], text_or_404(_str(payload, "path"))
+        return scrub(plan_or_write(inst, "text reset", path, payload, text_build(
+            inst, path, lambda release: tx.plan_reset(inst.root, path, release))))
+
+    @app.post("/api/agents/{agent}/{instance}/texts/keep", dependencies=guarded)
+    def agent_text_keep(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """A drifted copy kept: the text stays, nothing restarts, the drift mark goes."""
+        inst, path = agent_instance_or_404(agent, instance)[0], text_or_404(_str(payload, "path"))
+        return scrub(plan_or_write(inst, "text keep", path, payload, text_build(
+            inst, path, lambda release: tx.plan_keep(inst.root, path, release))))
+
+    @app.post("/api/agents/{agent}/{instance}/texts/copy", dependencies=guarded)
+    def agent_text_copy(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """Dev's copy (the path's instance) to prod, with what it was made from — a plan on prod, its typed ``prod``."""
+        src = agent_instance_or_404(agent, instance)[0]
+        if src.name != "dev":
+            raise HTTPException(status_code=422, detail="a text is copied from dev to prod — open it on dev")
+        dst, path = agent_instance_or_404(agent, "prod")[0], text_or_404(_str(payload, "path"))
+        return scrub(plan_or_write(dst, "text copy", path, payload, text_build(
+            dst, path, lambda release: tx.plan_copy(src.root, dst.root, path, release))))
+
+    @app.get("/api/agents/{agent}/{instance}/texts/patch", dependencies=guarded)
+    def agent_text_patch(agent: str, instance: str, path: str = "") -> PlainTextResponse:
+        """The release's text → the instance's copy, as a patch ``git apply`` takes in the repository."""
+        inst, path = agent_instance_or_404(agent, instance)[0], text_or_404(path)
+        release = release_of(inst, path, image_of(inst)[0])
+        try:
+            if release is None:
+                raise ed.EditError(f"Docker can't give the release's {path} of {inst.name}")
+            text = tx.patch(inst.root, path, release)
+        except ed.EditError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        name = path.removeprefix("core/").replace("/", "-")
+        return PlainTextResponse(redact_logs(text), media_type="text/x-diff", headers={
+            "Content-Disposition": f'attachment; filename="{inst.name}-{name}.patch"'})
 
     # --- v5.3: the log explorer (LUMI-352) — every log on the box, merged, filtered, followed ---------------------
 

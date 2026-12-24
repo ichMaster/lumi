@@ -5,6 +5,7 @@ restart, nothing the panel did itself is reported again, and no secret value is 
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -249,6 +250,68 @@ def test_outside_the_panels_own_write_is_never_outside_and_an_earlier_outside_ed
     watchers.run()
     got = rows(audit)
     assert [(r["source"], r["changes"]) for r in got] == [("outside", {"scheduler.enabled": [True, False]})]
+
+
+def test_v5_6_outside_a_text_added_changed_or_removed_by_hand_is_one_entry_each_and_the_panels_save_none(tmp_path):
+    from admin import texts as tx
+
+    watchers, cfg, _runner, audit, _clock = world(tmp_path)
+    dev = cfg.instances[1]
+    copy = dev.root / "authored" / "core" / "nudges.md"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("перша\n", encoding="utf-8")
+    watchers.run()  # the first run seeds: the copies already there are known
+    release = tx.Release("test", "випуск\n")
+    with watchers.panel_write(dev):
+        tx.plan_save(dev.root, "core/nudges.md", "панель\n", release).write(None)
+    watchers.run()
+    assert rows(audit) == []
+    copy.write_text("рукою\n", encoding="utf-8")
+    (dev.root / "authored" / "core" / "emoji.md").write_text("x\n", encoding="utf-8")
+    (dev.root / "authored" / "core" / "config.py").write_text("x\n", encoding="utf-8")  # not one of her texts
+    watchers.run()
+    watchers.run()
+    copy.unlink()
+    watchers.run()
+    got = [(r["source"], r["action"], r["target"], r["agent"], r["changes"]) for r in rows(audit)]
+    assert got == [
+        ("outside", "text changed", "core/emoji.md", "lili", {"core/emoji.md": "added by hand"}),
+        ("outside", "text changed", "core/nudges.md", "lili", {"core/nudges.md": "changed by hand"}),
+        ("outside", "text changed", "core/nudges.md", "lili", {"core/nudges.md": "removed by hand"})]
+    assert "рукою" not in (cfg.home / "audit-watch.json").read_text(encoding="utf-8")
+
+
+def test_v5_6_outside_a_state_kept_by_an_older_panel_takes_the_copies_as_known(tmp_path):
+    watchers, cfg, _runner, audit, _clock = world(tmp_path)
+    dev = cfg.instances[1]
+    watchers.run()
+    del watchers.state()["outside"]["dev"]["texts"]  # as v5.5 wrote it
+    copy = dev.root / "authored" / "core" / "nudges.md"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("перша\n", encoding="utf-8")
+    watchers.run()
+    assert rows(audit) == []
+    copy.write_text("друга\n", encoding="utf-8")
+    watchers.run()
+    assert [r["changes"] for r in rows(audit)] == [{"core/nudges.md": "changed by hand"}]
+
+
+@pytest.mark.parametrize("action", ed.WRITE_ACTIONS)
+def test_v5_6_a_restart_after_any_write_of_the_panel_is_not_an_outside_one(tmp_path, action):
+    """v5.5's model and schedule saves were missing: their restarts were recorded as made outside the panel."""
+    watchers, _cfg, runner, audit, clock = world(tmp_path)
+    watchers.run()
+    runner.docker_events = [ev(40, "restart", "dev", "server")]
+    audit.record(action, "dev", "x", source="panel", ts=(NOW + timedelta(seconds=45)).isoformat())
+    clock.when = NOW + timedelta(seconds=300)
+    watchers.run()
+    assert rows(audit, source="docker") == []
+
+
+def test_v5_6_every_action_of_the_panels_write_path_is_a_known_write():
+    source = (Path(wt.__file__).parent / "app.py").read_text(encoding="utf-8")
+    used = set(re.findall(r'(?:\bwrite|plan_or_write)\(\w+, "([^"]+)"', source))
+    assert {"settings", "model save", "schedule save", "text save", "text keep"} <= used <= set(ed.WRITE_ACTIONS)
 
 
 def test_outside_a_refused_write_teaches_nothing(tmp_path):

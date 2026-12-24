@@ -3,7 +3,9 @@ a fake HTTP client for their servers, the admin config. No network, no Docker, n
 
 from __future__ import annotations
 
+import io
 import json
+import tarfile
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -208,6 +210,16 @@ def docker_stats(cpu: int, system: int, *, mem: int = 200_000_000, inactive: int
                                                            {"major": 8, "op": "write", "value": wr}]}}
 
 
+def tar_of(name: str, body: bytes) -> bytes:
+    """A container's archive answer: a tar with one file."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as tar:
+        member = tarfile.TarInfo(name)
+        member.size = len(body)
+        tar.addfile(member, io.BytesIO(body))
+    return out.getvalue()
+
+
 class FakeDocker:
     """The Docker Engine API in memory: the containers (by id → inspect) and their stats; every request's method and
     path is recorded; ``down`` takes the daemon away."""
@@ -219,6 +231,7 @@ class FakeDocker:
         self.down = False
         self.broken: set[str] = set()  # ids whose inspect fails (a 500)
         self.logs: dict[str, bytes] = {}  # v5.3: a container's raw log answer (plain text; no frames)
+        self.files: dict[str, bytes] = {}  # v5.6: a path inside every container's image → its bytes (the archive GET)
         self.events: list[dict] = []  # v5.4: Docker's /events objects (Type, Action, Actor, time, timeNano)
 
     def add(self, cid: str, project: str, service: str, stats: dict | None = None, **kw) -> None:
@@ -250,6 +263,9 @@ class FakeDocker:
                 return 200, json.dumps(self.stats[parts[1]]).encode()
             if parts[2] == "logs":
                 return 200, self.logs.get(parts[1], b"")
+            if parts[2] == "archive":
+                body = self.files.get(urllib.parse.parse_qs(url.query)["path"][0])
+                return (404, b"{}") if body is None else (200, tar_of(url.query.rsplit("%2F", 1)[-1], body))
         return 404, b"{}"
 
     def json(self, path: str):
