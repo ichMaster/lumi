@@ -373,6 +373,12 @@ class Agent:
                 return False
             side["runs"] = "containers"
             self.log(f"{instance}: the v2.6 units are stopped and disabled — the containers take over")
+        return self._up(instance, ref)
+
+    def _up(self, instance: str, ref: str) -> bool:
+        """``up -d`` on ``ref``'s image. v5.6: compose mounts ``~/lumi/<instance>/authored`` and refuses a missing
+        source, so the folder is made first (empty: the instance reads the image's own texts)."""
+        (self.home / instance / "authored").mkdir(exist_ok=True)
         return self._do(instance, self._compose(instance, ref, "up", "-d", "--remove-orphans"))
 
     def _to_units(self, instance: str, side: dict, leaving: str) -> bool:

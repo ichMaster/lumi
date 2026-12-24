@@ -328,7 +328,7 @@ def agora_space_of(cfg, core):
     if not getattr(cfg, "agora", False):
         return None
     from core.embedder import LockedEmbedder
-    from core.space import AgoraSpace, build_space_llm
+    from core.space import AgoraSpace, build_space_llm, load_room_rule
     from state.space_store import SqliteSpaceStore
 
     embedder = getattr(core, "_embedder", None)
@@ -347,7 +347,9 @@ def agora_space_of(cfg, core):
         recall_k=cfg.rag_k, recall_floor=cfg.rag_floor, recall_max_chars=cfg.rag_max_chars,
         max_turns_per_hour=cfg.agora_max_turns_per_hour,  # v3.3: the hourly cap → 429 (0 → no cap)
         # v3.4: her initiative — composed on a client of its own (never the turn's, never housekeeping's)
-        initiative=cfg.agora_initiative, initiative_llm=build_space_llm(cfg))
+        initiative=cfg.agora_initiative, initiative_llm=build_space_llm(cfg),
+        # v5.6: the room's two authored texts, the instance's own copies when it has them
+        room_rule=load_room_rule(cfg.agora_room_path), initiative_rule=load_room_rule(cfg.agora_initiative_path))
     core.attach_space(space)  # v3.2: with him she knows the room (the owner's core — the space's one member)
     return space
 

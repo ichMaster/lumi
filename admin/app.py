@@ -50,6 +50,7 @@ from admin.alerts import Alerts
 from admin.audit import AUDIT_FILE, Audit
 from admin.registry import AdminConfig
 from core import settings as st
+from core.authored import FOLDER as AUTHORED_FOLDER
 from core.schedule import in_zone, load_state, row_problems
 from core.scheduler import catch_up_occurrence
 
@@ -941,7 +942,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
             problems = sc_problems(row)
             if problems:
                 raise ed.EditError("; ".join(problems))
-            line = sd.run_line(row)
+            line = sd.run_line(row, authored=inst.root / AUTHORED_FOLDER)
             if not line:
                 raise ed.EditError(f"{name} has nothing to fire — its seeds file is empty or missing")
         except ed.EditError as exc:

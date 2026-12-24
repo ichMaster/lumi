@@ -227,6 +227,8 @@ class World:
         if verb[:2] == ["up", "-d"]:
             if tag not in self.images:
                 return 1, f"pull access denied for ghcr.io/ichmaster/lumi:{tag}"
+            if not (self.home / inst / "authored").is_dir():  # v5.6: compose never creates a missing source
+                return 1, f"invalid mount config: bind source path does not exist: {inst}/authored"
             if self.enabled[inst] or self.runs[inst] and self.runs[inst][0] == "units" and self.server_up[inst]:
                 return 1, f"Bind for 192.168.1.197:{_PORT[inst]} failed: port is already allocated"
             self.runs[inst], self.server_up[inst] = ("containers", tag), True

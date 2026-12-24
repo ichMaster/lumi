@@ -20,14 +20,17 @@ DEFAULT_STYLE = "normal"
 
 
 def _sections(path: str | Path) -> dict[str, str]:
-    """Parse ``## name`` sections into ``{name: body}`` (``normal``/empty dropped)."""
+    """The ``## name`` sections of the file (``{}`` when it is missing)."""
     p = Path(path)
-    if not p.is_file():
-        return {}
+    return _parse_sections(p.read_text(encoding="utf-8")) if p.is_file() else {}
+
+
+def _parse_sections(text: str) -> dict[str, str]:
+    """Parse ``## name`` sections into ``{name: body}`` (``normal``/empty dropped)."""
     sections: dict[str, str] = {}
     name: str | None = None
     buf: list[str] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         if line.startswith("## "):
             if name is not None:
                 sections[name] = "\n".join(buf).strip()
@@ -48,14 +51,32 @@ def load_styles(path: str | Path) -> dict[str, str]:
     A missing file yields ``{}`` (styles are optional); only ``normal`` is then
     available.
     """
-    return {n: b for n, b in _sections(path).items() if not b.startswith("=")}
+    return _base(_sections(path))
+
+
+def parse_styles(text: str) -> dict[str, str]:
+    """The base styles in a file's text (v5.6: the panel checks a text before it is a file)."""
+    return _base(_parse_sections(text))
+
+
+def _base(sections: dict[str, str]) -> dict[str, str]:
+    return {n: b for n, b in sections.items() if not b.startswith("=")}
 
 
 def load_meta_styles(path: str | Path) -> dict[str, list[str]]:
     """Meta-styles ``{name: [base style names]}`` — the **first** ``= a, b, c`` line of each
     alias section (a following description line, if any, is ignored here)."""
+    return _metas(_sections(path))
+
+
+def parse_meta_styles(text: str) -> dict[str, list[str]]:
+    """The meta-styles in a file's text (v5.6)."""
+    return _metas(_parse_sections(text))
+
+
+def _metas(sections: dict[str, str]) -> dict[str, list[str]]:
     metas: dict[str, list[str]] = {}
-    for name, body in _sections(path).items():
+    for name, body in sections.items():
         if body.startswith("="):
             alias = body.splitlines()[0]
             metas[name] = [n for n in re.split(r"[\s,+]+", alias[1:].strip()) if n]

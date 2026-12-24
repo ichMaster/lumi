@@ -84,6 +84,13 @@ def test_on_with_telegram_voice_on_a_tag_model(tmp_path):
     assert "[starts laughing]" in system and core.last_speech == SPEECH
 
 
+def test_the_palette_is_the_instances_own_copy(tmp_path):
+    """v5.6 (LUMI-366): the palette is read from the path the settings resolved."""
+    (tmp_path / "tags.md").write_text("Лише [whispers].\n", encoding="utf-8")
+    _, system = _built(tmp_path, telegram_voice=True, voice_model="eleven_v4_turbo", voice_tags_path=tmp_path / "tags.md")
+    assert "Лише [whispers]." in system and "[starts laughing]" not in system
+
+
 def test_on_with_the_voicer_on_a_tag_model(tmp_path):
     core, system = _built(tmp_path, voice=True, voice_model="eleven_v3")
     assert "[starts laughing]" in system

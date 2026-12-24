@@ -322,6 +322,7 @@ class LumiApp(App[None]):
         self._sched_busy: bool = False  # scheduled acts serialize (they share the model)
         self._tick_service = None  # v0.42 fast ephemeral-handler tick (LUMI-168); on when scheduler on
         self._sched_seed_idx: dict[str, int] = {}  # v0.42: per-entry last-picked index for `seeds` rows
+        self._authored = None  # v5.6: the instance's own copies of her texts (set in on_mount)
         self._thoughts_spoken_ratio = 0.0  # set in on_mount; the fraction of LOUD idle thinks that speak
         # v0.13 bridge state (configured in on_mount; off by default). The TUI reads inbox / writes outbox.
         self._bridge: bool = False
@@ -401,6 +402,7 @@ class LumiApp(App[None]):
             cfg, self._not_yet = client_mode_config(cfg)
         self._app_cfg = cfg  # v1.6.2: voice mode reads keys/tuning from the loaded config
         self._env_badge = env_badge(cfg.env, cfg.app_version)  # v2.1: which Лілі is this (prod/dev)
+        self._authored = getattr(cfg, "authored_dir", None)  # v5.6: the instance's own copies of her texts
         self._emoji = EmojiRenderer(load_emoji_map(cfg.emoji_path))  # authored map (v0.5)
         self._nudge_enabled = cfg.idle_nudge
         self._idle_seconds = cfg.idle_seconds
@@ -441,7 +443,7 @@ class LumiApp(App[None]):
 
             self._scheduler = Scheduler(
                 load_schedule(cfg.schedule_path, getattr(cfg, "schedule_overrides", ())), cfg.schedule_state_path,
-                day_cap=cfg.sched_day_cap, quiet_hours=cfg.thoughts_quiet_hours,
+                day_cap=cfg.sched_day_cap, quiet_hours=cfg.thoughts_quiet_hours, authored=self._authored,
             )
             for entry in self._scheduler.catch_up(now, catchup_h=cfg.sched_catchup_h):
                 self.run_worker(self._run_scheduled([entry]), exclusive=False)  # startup catch-up
@@ -1167,7 +1169,7 @@ class LumiApp(App[None]):
         edits to the file take effect live); otherwise `%{directive} {topic}`."""
         from core.scheduler import scheduled_text
 
-        return scheduled_text(entry, self._sched_seed_idx)
+        return scheduled_text(entry, self._sched_seed_idx, authored=self._authored)
 
     async def _run_scheduled(self, entries: list) -> None:
         """Run scheduled directives one at a time off-thread through the `%`-router. A directive records

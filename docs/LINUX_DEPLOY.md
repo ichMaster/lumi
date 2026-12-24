@@ -261,6 +261,11 @@ python3 ~/lumi/deploy/deploy_agent.py status        # dev: <sha> (image sha-…)
 **When a release changes `scripts/deploy_agent.py`, `deploy/compose/` or the deploy units, run `install` again** (the
 three lines above) — the agent never updates itself.
 
+**v5.6 is such a release:** its compose file mounts `~/lumi/<instance>/authored` (an instance's own copies of her
+authored texts, written by the admin panel) read-only at `/settings/authored`, and its agent creates that folder before
+every `up`. Install it before the first v5.6 deploy; an older agent with the new compose file would fail the `up`
+("bind source path does not exist"). An older image ignores the mount, so a rollback needs nothing.
+
 ---
 
 ## Check it

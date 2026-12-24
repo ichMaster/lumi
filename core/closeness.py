@@ -209,13 +209,16 @@ def load_levels(path: str | Path) -> dict[int, tuple[str, str]]:
     A missing/empty file yields ``{}`` (the closeness block is then simply not injected).
     """
     p = Path(path)
-    if not p.is_file():
-        return {}
+    return parse_levels(p.read_text(encoding="utf-8")) if p.is_file() else {}
+
+
+def parse_levels(text: str) -> dict[int, tuple[str, str]]:
+    """The levels in a file's text (v5.6: the panel checks a text before it is a file)."""
     levels: dict[int, tuple[str, str]] = {}
     level: int | None = None
     name = ""
     buf: list[str] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         match = _LEVEL_RE.match(line)
         if match:
             if level is not None:

@@ -49,11 +49,13 @@ class BrainHost:
         self._clock = clock or self._core.clock
         self._rng = rng
         now = self._clock()
+        self._authored = getattr(cfg, "authored_dir", None)  # v5.6: the instance's own copies of her texts
         self._scheduler: Scheduler | None = None
         self._ticks: TickService | None = None
         if cfg.scheduler:
             self._scheduler = Scheduler(load_schedule(cfg.schedule_path, getattr(cfg, "schedule_overrides", ())), cfg.schedule_state_path,
-                                        day_cap=cfg.sched_day_cap, quiet_hours=cfg.thoughts_quiet_hours)
+                                        day_cap=cfg.sched_day_cap, quiet_hours=cfg.thoughts_quiet_hours,
+                                        authored=self._authored)
             self._ticks = TickService()  # the v3 needs register their %update_state here
             service.schedule_view = self.schedule_view  # v4.4: the window's Schedule reads it (GET /v1/schedule)
         # When the scheduler is on it owns the idle rule (as in-process); off → the legacy timers run.
@@ -168,7 +170,7 @@ class BrainHost:
 
     def _run_scheduled(self, entry: Any) -> None:
         row = getattr(entry, "name", "") or entry.directive
-        text = scheduled_text(entry, self._seed_idx)
+        text = scheduled_text(entry, self._seed_idx, authored=self._authored)
         if not text:  # a seeds row whose file is empty/missing → nothing to fire
             sched_log.info("fired %s → nothing", row)
             return

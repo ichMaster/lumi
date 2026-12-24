@@ -247,6 +247,8 @@ viewer/faces/raw/
 
 # Local canon backups (never tracked)
 core/canon/*_bak*
+# v5.6: this tree's own copies of her authored texts (core/authored.py) — an instance's, never the release's
+/authored/
 core/*_bak*
 
 # Claude Code agent worktrees (the parallel waves of /execute-issues)

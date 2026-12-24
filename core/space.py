@@ -212,7 +212,11 @@ OWNER_IN_ROOM = "Ich"  # his name in the room — the only one her room prompt e
 
 def load_room_rule(path: str | Path = ROOM_RULE_PATH) -> str:
     """The room's framing and rule (``core/agora_room.md``) without its ``#`` comment lines."""
-    text = Path(path).read_text(encoding="utf-8")
+    return parse_room_rule(Path(path).read_text(encoding="utf-8"))
+
+
+def parse_room_rule(text: str) -> str:
+    """The rule in a file's text (v5.6: the panel checks a text before it is a file)."""
     return "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#")).strip()
 
 

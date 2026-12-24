@@ -49,6 +49,7 @@ def test_every_service_shares_the_data_root_and_the_settings(name):
     assert [(f["source"], f["target"]) for f in files] == [
         ("${LUMI_INSTANCE_DIR}/settings.yaml", "/settings/settings.yaml"),
         ("${LUMI_INSTANCE_DIR}/secrets.yaml", "/settings/secrets.yaml"),
+        ("${LUMI_INSTANCE_DIR}/authored", "/settings/authored"),  # v5.6: her authored texts' own copies
         ("${LUMI_INSTANCE_DIR}/.env.migrated", "/app/.env"),  # only a pre-v2.9 image reads it (the way back)
     ]
     assert all(f["type"] == "bind" and f["read_only"] is True and f["bind"]["create_host_path"] is False

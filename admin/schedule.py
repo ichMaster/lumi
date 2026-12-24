@@ -399,14 +399,14 @@ def preview(row: Mapping, problems: list[str], *, last_fired: datetime | None, n
 # --- run now -----------------------------------------------------------------------------------------------------
 
 
-def run_line(row: Mapping) -> str:
+def run_line(row: Mapping, *, authored: Path | None = None) -> str:
     """The line the scheduler would fire for ``row`` (``scheduled_text``: a seeds row picks one of its lines); a shown
     row in its open ``%name!`` form, so its thought reaches the chat as the scheduler's would. ``""`` when there is
-    nothing to fire (an empty seeds file)."""
+    nothing to fire (an empty seeds file). ``authored`` (v5.6) — the instance's own copies of her texts."""
     entry = entry_of(row)
     if entry is None:
         return ""
-    line = scheduled_text(entry, {})
+    line = scheduled_text(entry, {}, authored=authored)
     if line and entry.show:
         line = _OPEN.sub(lambda m: f"%{m.group(1)}!", line, count=1)
     return line

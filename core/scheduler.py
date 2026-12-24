@@ -20,6 +20,7 @@ from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
+from core.authored import resolve_seeds
 from core.nudge import _in_quiet_hours, load_nudges, pick_nudge_index
 from core.schedule import (
     ScheduleEntry,
@@ -46,13 +47,13 @@ def graduates(directive: str, seed_n: int, ratio: float) -> bool:
     return directive in _SPOKEN_DIRECTIVES and should_graduate(seed_n, ratio)
 
 
-def scheduled_text(entry: ScheduleEntry, seed_idx: dict[str, int]) -> str:
+def scheduled_text(entry: ScheduleEntry, seed_idx: dict[str, int], *, authored: Path | None = None) -> str:
     """The ``%directive`` text to fire for a schedule entry. A ``seeds`` row picks a **random** line from its
     file (a %directive menu, no immediate repeat — ``seed_idx`` remembers each row's last pick; the file is
     re-read each fire so edits take effect live); otherwise ``%{directive} {topic}``. ``""`` when a seeds
-    file is empty or missing (nothing to fire)."""
+    file is empty or missing (nothing to fire). ``authored`` (v5.6) — the instance's own copies of her texts."""
     if entry.seeds:
-        lines = load_nudges(entry.seeds)  # skips comments/blanks; each line is a %directive
+        lines = load_nudges(resolve_seeds(entry.seeds, authored))  # skips comments/blanks; each line is a %directive
         if not lines:
             return ""
         idx = pick_nudge_index(len(lines), seed_idx.get(entry.id, -1))
@@ -168,12 +169,12 @@ SEED_LINES_MAX = 50  # v4.4: a seeds row's menu, as the window shows it
 SEED_LINE_CHARS = 300
 
 
-def _seed_lines(entry: ScheduleEntry) -> list[str] | None:
+def _seed_lines(entry: ScheduleEntry, authored: Path | None = None) -> list[str] | None:
     """v4.4 LUMI-320: a seeds row's ``%directive`` lines, read the way a fire reads them (``load_nudges``) — at most
     :data:`SEED_LINES_MAX`, each cut at :data:`SEED_LINE_CHARS`; ``[]`` for a missing file, ``None`` for a plain row."""
     if not entry.seeds:
         return None
-    lines = load_nudges(entry.seeds)[:SEED_LINES_MAX]
+    lines = load_nudges(resolve_seeds(entry.seeds, authored))[:SEED_LINES_MAX]
     return [line if len(line) <= SEED_LINE_CHARS else line[: SEED_LINE_CHARS - 1] + "…" for line in lines]
 
 
@@ -202,7 +203,9 @@ class Scheduler:
         day_cap: int = 24,
         per_dir_cap: int | None = None,
         quiet_hours: tuple[int, int] | None = None,
+        authored: Path | None = None,
     ) -> None:
+        self._authored = authored  # v5.6: the instance's own copies of her texts (the seeds files a row names)
         self._all = list(entries)  # v4.4: every entry, enabled or not, for the window's view
         self._entries = [e for e in entries if e.enabled]
         self._state_path = Path(state_path)
@@ -278,7 +281,7 @@ class Scheduler:
                                     quiet_hours=self._quiet_hours)
             entries.append({
                 "name": entry.name or None, "directive": entry.directive, "seeds": entry.seeds or None,
-                "topic": entry.topic or None, "seed_lines": _seed_lines(entry),
+                "topic": entry.topic or None, "seed_lines": _seed_lines(entry, self._authored),
                 "show": entry.show, "enabled": entry.enabled, "trigger": trigger_view(entry.trigger),
                 "last_fired": _minute(last, now), "next_due": _minute(when, now),
                 "if_silent": entry.trigger.kind == "idle",

@@ -219,6 +219,10 @@ DEFAULT_INNER_VOICE_PATH = _REPO_ROOT / "core" / "inner_voice.md"
 # v2.7.1: her voice-tag palette — in her prompt only while a voice speaks her replies on a model that performs tags
 DEFAULT_VOICE_TAGS_PATH = _REPO_ROOT / "core" / "voice_tags.md"
 
+# v5.6: the Agora room's rule and her initiative there (v3.2 / v3.4) — read by the server's space
+DEFAULT_AGORA_ROOM_PATH = _REPO_ROOT / "core" / "agora_room.md"
+DEFAULT_AGORA_INITIATIVE_PATH = _REPO_ROOT / "core" / "agora_initiative.md"
+
 # Answer styles (overlays); editable like the canon. Optional.
 DEFAULT_STYLES_PATH = _REPO_ROOT / "core" / "styles.md"
 
@@ -394,6 +398,12 @@ class Config:
     inner_voice: bool = False
     inner_voice_path: Path = DEFAULT_INNER_VOICE_PATH
     styles_path: Path = DEFAULT_STYLES_PATH
+    # v5.6: the instance's own copies of her authored texts (`authored/` beside its settings files; None → none is
+    # looked for). The paths here and below already point at a copy when there is one (core/authored.py).
+    authored_dir: Path | None = None
+    voice_tags_path: Path = DEFAULT_VOICE_TAGS_PATH
+    agora_room_path: Path = DEFAULT_AGORA_ROOM_PATH
+    agora_initiative_path: Path = DEFAULT_AGORA_INITIATIVE_PATH
     data_root: Path = DEFAULT_DATA_ROOT  # v2.1 LUMI_HOME — where every mutable-state default lives
     env: str | None = None               # v2.1 LUMI_ENV — prod | dev | … (None → no status badge)
     log_level: str = "INFO"              # v2.9 LUMI_LOG_LEVEL — the Telegram daemons' log level
@@ -691,6 +701,7 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
     ``environ`` (v5.5) stands in for the process environment — ``{}`` with ``load_env=False`` and a ``settings_dir``
     reads an instance's files alone (the admin panel: what an instance's settings say, never the panel's own env).
     """
+    from core import authored as _authored
     from core import settings as _settings
 
     _res = _settings.resolve(os.environ if environ is None else environ, folder=settings_dir,
@@ -700,14 +711,17 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
         _settings.warn_once(_res)
     _get = _res.get
 
-    canon_env = _get("LUMI_CANON_PATH")
-    canon_path = Path(canon_env) if canon_env else DEFAULT_CANON_PATH
+    # v5.6: her authored texts — a path setting, else the instance's own copy, else the file of this code
+    authored_dir = _res.folder / _authored.FOLDER if _res.folder is not None else None
+    if authored_dir is not None and not authored_dir.is_dir():
+        authored_dir = None  # no folder — no copies
 
-    inner_voice_env = _get("LUMI_INNER_VOICE_FILE")
-    inner_voice_path = Path(inner_voice_env) if inner_voice_env else DEFAULT_INNER_VOICE_PATH
+    def _text_path(path: str, named: str | None = None) -> Path:
+        return Path(named) if named else _authored.resolve(path, authored_dir)
 
-    styles_env = _get("LUMI_STYLES_PATH")
-    styles_path = Path(styles_env) if styles_env else DEFAULT_STYLES_PATH
+    canon_path = _text_path("core/canon/lili.md", _get("LUMI_CANON_PATH"))
+    inner_voice_path = _text_path("core/inner_voice.md", _get("LUMI_INNER_VOICE_FILE"))
+    styles_path = _text_path("core/styles.md", _get("LUMI_STYLES_PATH"))
 
     # v2.1 the data root: LUMI_HOME → every mutable default below derives from it; unset → the in-repo
     # .lumi (the DEFAULT_* constants, byte-identical). A per-path env still wins over the root.
@@ -780,7 +794,6 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
     news_cap_env = _get("LUMI_NEWS_CAP")
 
     idle_seconds_env = _get("LUMI_IDLE_SECONDS")
-    nudge_path_env = _get("LUMI_NUDGE_PATH")
     # Quiet hours: the nudge's (LUMI_QUIET_HOURS) and the proactive-think's
     # (LUMI_THOUGHTS_QUIET_HOURS) are independent. The think inherits the nudge's when its own
     # var is UNSET; set it to "off" (or any non-range) to give the think no quiet hours at all.
@@ -892,8 +905,8 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
         sound=_parse_bool(_get("LUMI_SOUND")),
         input_buffer=_parse_bool(_get("LUMI_INPUT_BUFFER")),  # v1.2, off by default
         idle_seconds=int(idle_seconds_env) if idle_seconds_env else 240,
-        nudge_path=Path(nudge_path_env) if nudge_path_env else DEFAULT_NUDGE_PATH,
-        think_seeds_path=Path(ts) if (ts := _get("LUMI_THINK_SEEDS_PATH")) else DEFAULT_THINK_SEEDS_PATH,
+        nudge_path=_text_path("core/nudges.md", _get("LUMI_NUDGE_PATH")),
+        think_seeds_path=_text_path("core/think_seeds.md", _get("LUMI_THINK_SEEDS_PATH")),
         scheduler=_parse_bool(_get("LUMI_SCHEDULER")),
         schedule_path=Path(sp) if (sp := _get("LUMI_SCHEDULE_PATH")) else DEFAULT_SCHEDULE_PATH,
         schedule_state_path=data_root / "schedule.state",  # v2.1: follows the data root (no per-path env)
@@ -905,14 +918,16 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
         sched_show_to_outbox=_parse_bool(_get("LUMI_SCHED_SHOW_TO_OUTBOX")),
         quiet_hours=quiet_hours,
         thoughts_quiet_hours=thoughts_quiet_hours,
-        emoji_path=Path(emoji_env) if (emoji_env := _get("LUMI_EMOJI_PATH")) else DEFAULT_EMOJI_PATH,
+        emoji_path=_text_path("core/emoji.md", _get("LUMI_EMOJI_PATH")),
         mood=(_get("LUMI_MOOD") or "on").strip().lower() in _TRUTHY,  # on by default
         biorhythms=(_get("LUMI_BIORHYTHMS") or "on").strip().lower() in _TRUTHY,  # on by default
         cycle=(_get("LUMI_CYCLE") or "on").strip().lower() in _TRUTHY,  # on by default
-        natal_path=Path(natal_env) if (natal_env := _get("LUMI_NATAL_PATH")) else DEFAULT_NATAL_PATH,
-        closeness_path=(
-            Path(cl_env) if (cl_env := _get("LUMI_CLOSENESS_PATH")) else DEFAULT_CLOSENESS_PATH
-        ),
+        natal_path=_text_path("core/natal.md", _get("LUMI_NATAL_PATH")),
+        closeness_path=_text_path("core/closeness.md", _get("LUMI_CLOSENESS_PATH")),
+        authored_dir=authored_dir,
+        voice_tags_path=_text_path("core/voice_tags.md"),
+        agora_room_path=_text_path("core/agora_room.md"),
+        agora_initiative_path=_text_path("core/agora_initiative.md"),
         faces_dir=Path(fd) if (fd := _get("LUMI_FACES_DIR")) else DEFAULT_FACES_DIR,
         closeness=(_get("LUMI_CLOSENESS") or "on").strip().lower() in _TRUTHY,  # on by default
         intent=_parse_bool(_get("LUMI_INTENT")),  # v1.1, off by default

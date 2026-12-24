@@ -26,6 +26,11 @@ PLACEHOLDER_NAMES = frozenset({
 _TOKEN_RE = re.compile(r"\{([a-z_]+)\}")
 
 
+def placeholders_in(text: str) -> set[str]:
+    """v5.6: every ``{name}`` token in ``text``, known or not."""
+    return set(_TOKEN_RE.findall(text))
+
+
 def resolve_placeholders(text: str, resolvers: dict[str, Callable[[], str]]) -> str:
     """Expand ``{name}`` tokens via ``resolvers`` (name → zero-arg getter).
 

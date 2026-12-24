@@ -16,11 +16,14 @@ from pathlib import Path
 def load_nudges(path: str | Path) -> list[str]:
     """Read the authored openers (one per line; ``#`` lines are comments)."""
     p = Path(path)
-    if not p.is_file():
-        return []
+    return parse_nudges(p.read_text(encoding="utf-8")) if p.is_file() else []
+
+
+def parse_nudges(text: str) -> list[str]:
+    """The openers in a file's text (v5.6: the panel checks a text before it is a file)."""
     return [
         line.strip()
-        for line in p.read_text(encoding="utf-8").splitlines()
+        for line in text.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
 

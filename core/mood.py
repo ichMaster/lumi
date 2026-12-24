@@ -60,12 +60,12 @@ _MOOD_LOG_HEADER_RE = re.compile(r"(?m)^===== (\d{4}-\d{2}-\d{2}) =====[ \t]*$")
 def load_natal(path: str | Path) -> str:
     """Read the fixed natal snapshot (``#`` lines are comments). Empty if missing."""
     p = Path(path)
-    if not p.is_file():
-        return ""
-    lines = [
-        line for line in p.read_text(encoding="utf-8").splitlines()
-        if not line.lstrip().startswith("#")
-    ]
+    return parse_natal(p.read_text(encoding="utf-8")) if p.is_file() else ""
+
+
+def parse_natal(text: str) -> str:
+    """The snapshot in a file's text (v5.6: the panel checks a text before it is a file)."""
+    lines = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
     return "\n".join(lines).strip()
 
 

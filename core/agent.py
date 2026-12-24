@@ -55,7 +55,6 @@ from core.closeness import (
 from core.config import (
     DEFAULT_COMPACTION_BATCH,
     DEFAULT_MEMORY_WINDOW,
-    DEFAULT_VOICE_TAGS_PATH,
     Config,
     ModelProfile,
     load_config,
@@ -3693,7 +3692,7 @@ def build_core(
     # on a model that performs tags (LUMI_VOICE_MODEL=eleven_v4_turbo …); else off, byte-identical.
     voice_tags = None
     if (cfg.telegram_voice or cfg.voice) and renders_tags(cfg.voice_model):
-        voice_tags = load_inner_voice(DEFAULT_VOICE_TAGS_PATH)
+        voice_tags = load_inner_voice(cfg.voice_tags_path)
     # v0.38 Inner Voice: load the authored think instruction when on; a missing/empty file degrades to
     # the generic REASONING_DIRECTIVE (logged, never a crash). Off → the directive, byte-identical.
     reasoning_directive = REASONING_DIRECTIVE

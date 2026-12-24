@@ -31,6 +31,12 @@ x-lumi: &lumi
       read_only: true
       bind:
         create_host_path: false
+    - type: bind                                 # v5.6: the instance's own copies of her authored texts — written
+      source: ${LUMI_INSTANCE_DIR}/authored      # by the admin panel only; the deploy agent makes the folder before
+      target: /settings/authored                 # an `up`, so Docker never creates it (it would be root's)
+      read_only: true
+      bind:
+        create_host_path: false
     - type: bind                                 # v2.9: the way back — a pre-v2.9 image's settings
       source: ${LUMI_INSTANCE_DIR}/.env.migrated
       target: /app/.env

@@ -27,6 +27,11 @@ import settings_examples  # noqa: E402
 
 # Config fields no single setting feeds on its own.
 DERIVED = {
+    # v5.6 (LUMI-366): files an instance may carry its own copy of, not settings (core/authored.py)
+    "authored_dir": "the authored/ folder beside the settings files, when there is one",
+    "voice_tags_path": "core/voice_tags.md, or the instance's own copy",
+    "agora_room_path": "core/agora_room.md, or the instance's own copy",
+    "agora_initiative_path": "core/agora_initiative.md, or the instance's own copy",
     "app_version": "the checkout's VERSION file",
     "embed_api_key": "VOYAGE_API_KEY or OPENAI_API_KEY, picked by recall.embed_provider",
     "schedule_overrides": "the settings.yaml schedule: section (LUMI-246), not a flat setting",

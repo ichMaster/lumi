@@ -339,6 +339,23 @@ def test_the_server_wires_the_initiative_from_settings(tmp_path):
         off.close(wait_s=0.1)
 
 
+def test_the_rooms_two_texts_are_the_instances_own_copies(tmp_path):
+    """v5.6 (LUMI-366): the room's rule and her initiative come from the paths the settings resolved."""
+    from core.config import Config
+    from server.__main__ import agora_space_of
+
+    (tmp_path / "room.md").write_text("# коментар\nПравило цього екземпляра.\n", encoding="utf-8")
+    (tmp_path / "ini.md").write_text("Ініціатива цього екземпляра.\n", encoding="utf-8")
+    space = agora_space_of(Config(agora=True, agora_token="room", gemini_api_key="k",
+                                  agora_store_path=tmp_path / "c.sqlite", store_path=tmp_path / "store.json",
+                                  agora_room_path=tmp_path / "room.md", agora_initiative_path=tmp_path / "ini.md"),
+                           make_core(tmp_path))
+    try:
+        assert space._room_rule == "Правило цього екземпляра." and space._ini_rule == "Ініціатива цього екземпляра."
+    finally:
+        space.close(wait_s=0.1)
+
+
 def test_a_failing_ack_is_a_200_nothing_stored(tmp_path, caplog):
     # v3.4 code review #3: the contract's ack is always a 200 — a store error is {stored: false}, logged
     import logging

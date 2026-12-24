@@ -58,11 +58,14 @@ def load_emoji_map(path: str | Path) -> EmojiMap:
     Format: ``emotion = low | mid | high`` (one glyph → all bands; ``#`` comments).
     A missing file, blank/unknown row, or unknown emotion name keeps the default.
     """
-    resolved: EmojiMap = dict(BUILTIN)
     p = Path(path)
-    if not p.is_file():
-        return resolved
-    for raw in p.read_text(encoding="utf-8").splitlines():
+    return dict(BUILTIN) | (parse_emoji_rows(p.read_text(encoding="utf-8")) if p.is_file() else {})
+
+
+def parse_emoji_rows(text: str) -> EmojiMap:
+    """The rows a file's text gives by itself, without the defaults (v5.6: the panel checks that all nine are there)."""
+    rows: EmojiMap = {}
+    for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -73,8 +76,8 @@ def load_emoji_map(path: str | Path) -> EmojiMap:
             continue  # unknown emotion name → skip (keep default)
         parts = [g.strip() for g in value.split("|") if g.strip()]
         if parts:  # a blank row keeps the default
-            resolved[emotion] = _row(parts)
-    return resolved
+            rows[emotion] = _row(parts)
+    return rows
 
 
 def emoji_for(state: EmotionState, emoji_map: EmojiMap | None = None) -> str:

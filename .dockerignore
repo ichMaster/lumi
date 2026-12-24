@@ -6,6 +6,7 @@
 # v2.9: an instance's settings + secrets never enter an image (the examples do)
 settings.yaml
 secrets.yaml
+authored
 .lumi
 .venv
 **/__pycache__
