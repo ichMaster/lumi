@@ -179,8 +179,9 @@ missed lines under "While offline". The interface is English; her words stay Ukr
 by intensity from **this client's own face pack** (`viewer.faces_dir`, default `viewer/faces`; the window's proxy
 serves it on `127.0.0.1`, no face crosses the network) — with the caption, the theme of the day, the closeness meter
 and the mood of the day. While she thinks, her inner voice streams into a block above her reply (Details → Inner
-voice: show / collapse / hide). Her quiet thoughts gather in a strip under the mood, never in the chat. Below 760 px
-the panel becomes a strip at the top. Voice, dictation and `/image` from a file stay in the TUI (her pictures reach
+voice: show / collapse / hide). The thoughts she shows gather in a strip under the mood and, since v5.5.2, stand in
+the chat too (Telegram gets the same ones only while `scheduler.show_to_outbox` is on); her silent ones are in Thoughts
+only. Every chat line says its date and time. Below 760 px the panel becomes a strip at the top. Voice, dictation and `/image` from a file stay in the TUI (her pictures reach
 the window since v4.2).
 
 **v4.1 (the window's views: Files and the reader).** A row of views sits over the chat: **Chat · Files** (⌘1 / ⌘2;
@@ -225,7 +226,8 @@ the day: the stamp of the day (mood, biorhythms, forecast) as its own block, the
 day written before she kept a stamp says so. ← → step through the days, and the narrow layout (a pinned panel, a
 phone) shows the list as its own screen. **Thoughts** (⌘5) is her whole thought stream, newest first, a hundred at a
 time as you scroll, back to her first thought, with a header ("5,589 · about 34 a day · 6% spoken") and three filters:
-the kinds (several at once), spoken or silent, and a date to jump to. Each day's divider carries the day's count. The
+the kinds (several at once), spoken or silent, and a date to jump to. "Latest day" (v5.5.2, on by default) keeps the
+view on the newest day: it asks again every minute while the list is at its top. Each day's divider carries the day's count. The
 strip of quiet thoughts beside the portrait stays as it was, and its header gains "Thoughts →".
 
 **v4.3 (her journal and thoughts — the server's side).** Three more read-only routes:

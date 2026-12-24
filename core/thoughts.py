@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from datetime import date as _date
 from datetime import timedelta
 
+from core.voice_tags import split_tags
+
 # The feedback window: the prompt injects thoughts from the last N hours (config-overridable),
 # capped by a hard line backstop for a busy day (ARCHITECTURE / THOUGHT_STREAM.md).
 THOUGHTS_WINDOW_H = 24
@@ -298,16 +300,63 @@ def thought_request(
     return system, [{"role": "user", "content": "\n\n".join(parts)}]
 
 
+# The reply's own tags. A full-context thought is asked over the reply's backdrop, which tells her to end with
+# <emotion>…</emotion>, <intent>…</intent> and <style>…</style> — so she writes them in a thought too. A thought is
+# prose, so every tag goes, also the shapes the models really write: `< стиль>допитлива</style>`, a garbled name
+# (`<вища>лірична</вища>`), a tool call spelled out as text, a tag cut at the end.
+def _tag_patterns() -> tuple[re.Pattern[str], ...]:
+    ours = r"(?:emotion|intent|style|емоція|намір|стиль)"
+    name = r"[^\W\d][\w.]*"
+    return (
+        re.compile(rf"<\s*{ours}\b[^<>\n]*>[^<>\n]{{0,60}}<\s*/\s*{name}\s*>", re.IGNORECASE),
+        re.compile(rf"<\s*{name}[^<>\n]*>\s*(?:[^<>\s]+\s+){{0,2}}[^<>\s]*\s*<\s*/\s*{name}\s*>"),  # ≤ 3 words in it
+        re.compile(r"<\s*(\w+[_.]\w+)\s*>[^<>]{0,400}<\s*/\s*\1\s*>"),  # <news_search>query: …</news_search>
+        re.compile(rf"<\s*{ours}\b[^<>\n]*(?:>[^<>\n]{{0,60}}(?:<[^<>\n]*)?)?\Z", re.IGNORECASE),  # cut at the end
+        re.compile(r"<\s*/?\s*\w+…\Z"),
+        re.compile(rf"<\s*/?\s*{ours}\b[^<>\n]*>", re.IGNORECASE),  # one marker alone: the words around it stay
+        re.compile(rf"</?{name}(?:\s[^<>\n]*)?/?>"),  # any other — glued to its "<", so `a < b, c > d` is prose
+    )
+
+
+_TAG_RES = _tag_patterns()
+_INLINE_EMOTION_RE = re.compile(r"<\s*emotion\s*>\s*([A-Za-z]+)", re.IGNORECASE)
+
+
+def strip_reply_tags(text: str) -> str:
+    """``text`` without ``<…>`` tags (the reply's ``<emotion>`` / ``<intent>`` / ``<style>`` with what they hold) and
+    the blank lines they leave. A text without them comes back unchanged."""
+    clean = text
+    for pattern in _TAG_RES:
+        clean = pattern.sub("", clean)
+    if clean == text:
+        return text
+    clean = "\n".join(line.rstrip() for line in clean.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", clean).strip()
+
+
+def clean_thought(text: str, *, voice_tags: bool = False) -> str:
+    """A stored thought's text as it is read: the thoughts written before v5.5.2 still hold the reply's tags and —
+    with ``voice_tags``, while her voice performs them — the ``[sighs]`` ones. One that was tags alone reads ``…``.
+    The stored record is never changed."""
+    clean = strip_reply_tags(text)
+    if voice_tags:
+        clean = split_tags(clean)[0]
+    return clean or (text and "…")
+
+
 def parse_thought(raw: str) -> tuple[str, str] | None:
     """Parse a generated thought into ``(text, emotion_word)``, or ``None`` if empty/malformed.
 
-    The trailing «ЕМОЦІЯ: …» tag is stripped from the text; a missing tag defaults to ``calm``.
-    An empty thought (or a reply that is *only* the tag) → ``None`` (the engine records nothing).
+    The trailing «ЕМОЦІЯ: …» tag is stripped from the text, and so are the reply's own tags
+    (:func:`strip_reply_tags`). Without the «ЕМОЦІЯ» line the emotion is the ``<emotion>`` tag's; with neither, ``calm``.
+    An empty thought (or a reply that is *only* tags) → ``None`` (the engine records nothing).
     """
     text = (raw or "").strip()
     if not text:
         return None
-    emotion = "calm"
+    inline = _INLINE_EMOTION_RE.search(text)
+    emotion = inline.group(1).lower() if inline else "calm"
+    text = strip_reply_tags(text)
     match = _EMOTION_RE.search(text)
     if match:
         emotion = match.group(1).strip().lower()
@@ -401,7 +450,8 @@ def directive_mode(parsed: ParsedDirective, *, is_owner: bool) -> str:
     return "silent" if is_owner else "open"
 
 
-def thoughts_diary_block(thoughts: Sequence, *, max_lines: int = THOUGHTS_MAX_LINES) -> str | None:
+def thoughts_diary_block(thoughts: Sequence, *, max_lines: int = THOUGHTS_MAX_LINES,
+                         voice_tags: bool = False) -> str | None:
     """Format dated thoughts into the «за останню добу» block — ``HH:MM — text`` lines, capped.
 
     ``None`` when empty. Items are taken in time order; a hard ``max_lines`` cap keeps a busy
@@ -410,7 +460,7 @@ def thoughts_diary_block(thoughts: Sequence, *, max_lines: int = THOUGHTS_MAX_LI
     if not thoughts:
         return None
     kept = list(thoughts)[-max_lines:]  # newest within the window (the window itself is the filter)
-    return "\n".join(f"- {t.when[11:16]} — {t.text}" for t in kept)
+    return "\n".join(f"- {t.when[11:16]} — {clean_thought(t.text, voice_tags=voice_tags)}" for t in kept)
 
 
 # --- v4.3 LUMI-310: one page of the stream for the window's Thoughts view ----------------------------------------
@@ -450,14 +500,16 @@ def _is_day(value: str) -> bool:
 
 
 def thought_page(thoughts: Sequence, *, before: str | None = None, limit: int = THOUGHT_PAGE_MAX,
-                 kinds: Sequence[str] = (), spoken: bool | None = None, date: str | None = None) -> dict:
+                 kinds: Sequence[str] = (), spoken: bool | None = None, date: str | None = None,
+                 voice_tags: bool = False) -> dict:
     """One page of the stream, newest first: ``{items, next, stats, days, kinds}``.
 
     ``thoughts`` is the list the surfacing filter returns (``Repository.thoughts_for``), oldest first; it is never
     changed. The page:
 
     - ``items`` — ``[{when, kind, text, emotion, spoken}]``, at most ``limit`` (1..100); ``seeds`` and ``user_id``
-      never leave; a text over :data:`THOUGHT_PAGE_TEXT` characters is cut with ``…``;
+      never leave; the text is read through :func:`clean_thought` (``voice_tags``), and one over
+      :data:`THOUGHT_PAGE_TEXT` characters is cut with ``…``;
     - ``next`` — an opaque cursor for the older page (``before``), ``None`` when nothing older matches. It names a
       thought by its ``when`` and its place among the thoughts with that ``when``, so thoughts written meanwhile never
       shift it;
@@ -515,7 +567,8 @@ def thought_page(thoughts: Sequence, *, before: str | None = None, limit: int = 
     items = []
     for idx in picked:
         t = stream[idx]
-        text = t.text if len(t.text) <= THOUGHT_PAGE_TEXT else t.text[:THOUGHT_PAGE_TEXT].rstrip() + "…"
+        text = clean_thought(t.text, voice_tags=voice_tags)
+        text = text if len(text) <= THOUGHT_PAGE_TEXT else text[:THOUGHT_PAGE_TEXT].rstrip() + "…"
         items.append({"when": t.when, "kind": t.kind, "text": text, "emotion": t.emotion, "spoken": bool(t.spoken)})
     kind_counts = Counter(t.kind for t in stream)
     return {

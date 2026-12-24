@@ -190,7 +190,8 @@ class BrainHost:
                     else:
                         self._push_thought(thought)
                         if self._cfg.sched_show_to_outbox:  # a shown thought reaches Telegram / the voicer
-                            self._service.her_thought(thought.text, thought.emotion)
+                            self._service.her_thought(thought.text, thought.emotion,
+                                                      getattr(self._core, "last_speech", None))
                         result = "shown"
             except Exception as exc:  # noqa: BLE001 — a scheduled act never takes the host down
                 log.exception("scheduled %s failed", name)

@@ -32,6 +32,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -165,6 +166,7 @@ HEARTBEAT_S = 15.0  # a ':' comment after this much silence keeps the stream hon
 ORIGIN_MAX = 64  # an X-Lumi-Client id longer than this is cut
 BG_WAIT_S = 300.0  # v2.5: how long a client request waits for the server's own act (a scheduled thought…)
 REPLAY_MAX = 50  # v2.5: the conversation events a fresh listener gets first — what happened meanwhile
+WHEN_FORMAT = "%Y-%m-%dT%H:%M"  # v5.5.2: a message event's moment, as a thought's: her local time
 _REPLAYABLE = ("message", "thought", "voice")  # v4.6: a replayed line that names a voice gets its readiness too
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
@@ -525,17 +527,21 @@ class _Service:
         return self.voicer.line(mirror_reply, state, speech, text=speech or state.reply,
                                 emotion=state.emotion.value, voice_id=voice_id)
 
-    def her_thought(self, text: str, emotion: str) -> str | None:
-        """v4.6: a shown thought to the outbox (``scheduler.show_to_outbox``), voiced like her lines while on."""
-        return self.voicer.line(mirror_thought, text, emotion, text=text, emotion=emotion)
+    def her_thought(self, text: str, emotion: str, speech: str | None = None) -> str | None:
+        """v4.6: a shown thought to the outbox (``scheduler.show_to_outbox``), voiced like her lines while on.
+        v5.5.2: ``speech`` — the thought with her voice tags (``Core.last_speech``), for the voice only."""
+        return self.voicer.line(mirror_thought, text, emotion, 0.5, speech, text=speech or text, emotion=emotion)
 
     def publish_message(self, role: str, text: str, source: str, *, state: Any = None,
                         origin: str | None = None, pictures: list[str] | None = None,
-                        voice: str | None = None) -> None:
+                        voice: str | None = None, when: datetime | None = None) -> None:
         """v2.5: one conversation line as a ``message`` event (a hidden seed is never one). v4.2: her line carries
         ``pictures`` — the sandbox paths of what she made or sent in that turn — only when there are any. v4.6: and
-        ``voice`` — its voice id — while the switch is on; a ``voice`` push follows when the audio is ready."""
-        data: dict[str, Any] = {"role": role, "text": text, "source": source}
+        ``voice`` — its voice id — while the switch is on; a ``voice`` push follows when the audio is ready.
+        v5.5.2: ``when`` — the line's moment on her clock (now, unless given), stamped as a thought's, so a replayed
+        line still says when it was."""
+        data: dict[str, Any] = {"role": role, "text": text, "source": source,
+                                "when": (when or self.core.clock()).strftime(WHEN_FORMAT)}
         if state is not None:
             data.update(emotion=state.emotion.value, intensity=state.intensity)
         if pictures:
@@ -590,6 +596,7 @@ class _Service:
     def _run_turn(self, record: _TurnRecord, req: TurnRequest, stream: bool, origin: str | None) -> None:
         """The runner: owns the lock for the whole turn — a disconnecting client can't stop it midway.
         Before letting go it pushes the turn's face state and the new snapshot (v2.4)."""
+        asked = self.core.clock()  # v5.5.2: your line's moment — it is pushed after her reply
         try:
             hooks: dict[str, Any] = {}
             if stream:
@@ -606,7 +613,7 @@ class _Service:
                 voice_id = self.voicer.new_id()  # v4.6: taken now — the message names it, the voice push follows
                 self.bus.publish("turn", {"emotion": result.emotion.value, "intensity": result.intensity,
                                           "theme": self.core.theme, "origin": origin})
-                self.publish_message("user", req.text, "client", origin=origin,
+                self.publish_message("user", req.text, "client", origin=origin, when=asked,
                                      pictures=req.sandbox_images)  # v4.5: the pictures you showed her
                 self.publish_message("lili", result.reply, "client", state=result, origin=origin,
                                      pictures=turn_pictures(self.core), voice=voice_id)

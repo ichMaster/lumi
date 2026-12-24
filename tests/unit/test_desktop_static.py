@@ -141,19 +141,41 @@ def test_lumi_273_the_think_frames_fill_the_block_in_three_modes():
     assert "block.override = null" in js and "localStorage.setItem(THINK_STORE" in js
 
 
-def test_lumi_273_thoughts_go_to_the_strip_never_the_chat():
+def test_lumi_273_a_pushed_thought_goes_to_the_strip_and_from_v552_to_the_chat():
     js = _js()
     body = js[js.index("function onThought("):js.index("function thoughtTime(")]
     assert "unread: !data.replay || st.collectMissed" in body  # review #2: missed while offline = new
-    for chat in ("addHers(", "addMine(", "addCommand(", "append("):
-        assert chat not in body
     assert 'event === "thought"' in js and "onThought(data)" in js
+    # v5.5.2 (the owner, 2026-12-24): the thoughts she shows are lines of the chat too
+    own = body.index("if (data.origin && data.origin === CLIENT_ID) return;")  # its own %directive: shown already
+    assert own < body.index("countMissed(data)") < body.index("addHers(")
+    assert "time: pushedStamp(data)" in body and 't("her.thought", { kind:' in body
+    assert _strings()["her.thought"] == "thought · {kind}"
 
 
 def test_lumi_273_the_replay_flag_decides_times_and_the_missed_count():
     js = _js()
     push = js[js.index("function onPush("):js.index("/* ---------- turns, commands, directives")]
-    assert "st.collectMissed && data.replay" in push and "data.replay ? undefined : clock()" in push
+    assert "countMissed(data)" in push and "const time = pushedStamp(data)" in push
+    assert "if (!st.collectMissed || !data.replay) return;" in _fn("countMissed")
+
+
+def test_v552_a_chat_line_says_its_date_and_time():
+    js = _js()
+    stamp = js.split("const lineStamp = ", 1)[1].split(";  //", 1)[0]
+    months = js.split("const MONTHS3 = ", 1)[1].split(";", 1)[0]
+    got = _node_eval("const pad = (n) => String(n).padStart(2, '0');"
+                     "const clock = (d = new Date()) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;"
+                     f"const MONTHS3 = {months}; const lineStamp = {stamp};" + _fn("pushedStamp") + """
+const now = lineStamp();
+console.log(JSON.stringify([pushedStamp({ when: "2026-12-24T07:05", replay: true }), pushedStamp({ when: "2026-12-03T23:59" }),
+  pushedStamp({ replay: true }) === undefined, pushedStamp({ when: "?", replay: true }) === undefined,
+  [now, lineStamp()].includes(pushedStamp({}))]));""")
+    assert got == ["24 Dec 07:05", "3 Dec 23:59", True, True, True]
+    # this window's own lines and commands too; a queued line gets its moment when it is sent
+    for own in ("addMine(text, { time: lineStamp() })", "addHers(null, { time: lineStamp() })",
+                'row("cmd", { time: lineStamp() })', "time.textContent = lineStamp()"):
+        assert own in js, own
 
 
 def test_no_null_is_ever_handed_to_replace_children():
@@ -562,6 +584,58 @@ def test_v43_the_stream_pages_by_its_cursor_with_its_filters():
     assert "< THOUGHTS_NEAR_END_PX" in near and "THOUGHTS_PAGE = 100" in js
     item = js[js.index("function thoughtsItem("):js.index("function thoughtsMore(")]
     assert 'lang: "uk", text: th.text' in item and "innerHTML" not in item
+
+
+def test_v552_the_thoughts_view_has_a_latest_day_and_follows_it():
+    js, strings = _js(), _strings()
+    assert strings["thoughts.latest"] == "Latest day" and "thoughts.latest_title" in strings
+    filters = _fn("thoughtsFilters")
+    assert '"aria-pressed": String(!s.date)' in filters and 's.date = ""; thoughtsReload(ctx);' in filters
+    assert 'picked >= ymdOf(new Date()) ? "" : picked' in filters  # today picked = the latest day, followed
+    assert "setInterval(thoughtsFollow, THOUGHTS_FOLLOW_MS)" in js
+    assert 'window.addEventListener("focus", thoughtsFollow)' in js
+
+
+def test_v552_the_followed_view_takes_the_new_day_and_leaves_a_scrolled_or_dated_one():
+    js = _js()
+    top = js.split("const THOUGHTS_TOP_PX = ", 1)[1].split(";", 1)[0]
+    got = _node_eval(f"const THOUGHTS_TOP_PX = {top}; const document = {{ activeElement: null }};" + """
+let answer = null, asked = 0, drawn = 0;
+const api = async () => { asked++; if (answer instanceof Error) throw answer; return answer; };
+const thoughtsQuery = () => "", renderThoughtsView = () => { drawn++; };
+const thoughtsDay = (day, n) => `${day} ${n}`;
+""" + _fn("thoughtsRelabel") + _fn("thoughtsFollows") + "async " + _fn("thoughtsRefresh") + """
+const old = { when: "2026-12-23T23:50", text: "a" }, fresh = { when: "2026-12-24T00:05", text: "b" };
+function view(over) {
+  const label = { textContent: "Today" };
+  const day = { getAttribute: () => "2026-12-23", querySelector: () => label };
+  const s = { phase: "ok", busy: false, ticket: 1, date: "", items: [old], stats: { total: 1 }, days: { "2026-12-23": 1 },
+    stream: { scroller: { scrollTop: 0 }, node: { querySelectorAll: () => [day] } }, ...over };
+  s.ctx = { state: s, host: { contains: () => true } };
+  return [s, label];
+}
+const page = () => ({ items: [fresh, old], next: null, stats: { total: 2 }, days: { "2026-12-24": 1, "2026-12-23": 1 }, kinds: ["think"] });
+async function run(over, reply, focus = null) {
+  const [s, label] = view(over);
+  answer = reply; asked = 0; drawn = 0; document.activeElement = focus;
+  await thoughtsRefresh(s.ctx);
+  return [s.items[0].when, asked, drawn, label.textContent, s.busy];
+}
+(async () => {
+  const scrolled = { stream: { ...view({})[0].stream, scroller: { scrollTop: 900 } } };
+  console.log(JSON.stringify([
+    await run({}, page()),                                             // the new day comes by itself
+    await run({}, { ...page(), items: [old], stats: { total: 1 } }),   // nothing new: not redrawn
+    await run({ date: "2026-12-23" }, page()),                         // a chosen date stays
+    (await run(scrolled, page())).slice(0, 3),                         // a scrolled list stays
+    (await run({}, page(), { type: "date" })).slice(0, 3),             // a date is being typed
+    await run({}, new Error("offline")),                               // a failed ask: the list stays
+    (await run({ busy: true }, page())).slice(0, 3),                   // a page is loading
+  ]));
+})();""")
+    new, was, label = "2026-12-24T00:05", "2026-12-23T23:50", "2026-12-23 1"
+    assert got == [[new, 1, 1, label, False], [was, 1, 0, label, False], [was, 0, 0, label, False], [was, 0, 0],
+                   [was, 0, 0], [was, 1, 0, label, False], [was, 0, 0]]
 
 
 def test_v43_the_thoughts_helpers():

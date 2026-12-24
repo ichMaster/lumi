@@ -166,7 +166,11 @@ spoken thought that arrives meanwhile marks the Chat tab as unread.
   - Her whole stream, newest first, loaded page by page.
   - Filters: kind (the directive), spoken or silent, and a date jump.
   - Each item shows the time, the kind, the text, and the emotion's caption, as the strip does.
-  - The strip beside the portrait stays as it is.
+  - The strip beside the portrait stays as it is. v5.5.2 (the owner, 2026-12-24): a thought she shows is a line of the
+    chat too, labelled with its kind, and every chat line carries its date and time.
+  - v5.5.2: "Latest day" keeps the view on the newest day by itself; a chosen date or a scrolled list is never moved.
+  - v5.5.2: a thought's text carries no reply tags (`<emotion>`, `<intent>`, `<style>`, her voice tags); the old ones are
+    cleaned as they are read, the stored records unchanged.
 - **State (v4.4).** Today's mood reading in full, the three biorhythm values, the closeness level by name, and the
   plan once it exists.
 - **Schedule (v4.4).** A table of her directives: the rule, the last firing, the next due time; the quiet hours and

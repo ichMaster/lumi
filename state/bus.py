@@ -57,11 +57,13 @@ def mirror_reply(outbox_path: str | Path, state: EmotionState, speech: str | Non
 
 
 def mirror_thought(outbox_path: str | Path, text: str, emotion: str = "calm", intensity: float = 0.5,
-                   **fields: object) -> int:
+                   speech: str | None = None, **fields: object) -> int:
     """Append a **surfaced proactive thought** to the outbox as a Лілі message (v0.42) — so a scheduled
     `show`/`%name!` thought reaches Telegram + the voicer, not just the TUI. ``kind="lili"`` like a reply;
-    the 💭 marker stays TUI-only (the outbox carries the clean text). v4.6: ``fields`` as for a reply."""
-    return fifo.append(outbox_path, text, kind="lili", emotion=emotion, intensity=intensity, **fields)
+    the 💭 marker stays TUI-only (the outbox carries the clean text). v4.6: ``fields`` as for a reply. v5.5.2:
+    ``speech`` too — the thought with her voice tags (``Core.last_speech``), for the voices only."""
+    return fifo.append(outbox_path, text, kind="lili", emotion=emotion, intensity=intensity,
+                       **({"speech": speech} if speech else {}), **fields)
 
 
 def mirror_user(outbox_path: str | Path, text: str) -> int:

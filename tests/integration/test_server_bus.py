@@ -9,7 +9,7 @@ fake bus files under tmp; no network, no paid API.
 import dataclasses
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
 
@@ -116,6 +116,32 @@ def test_with_only_the_voicer_a_client_turn_mirrors_her_reply_alone(tmp_path):
     host, app, core, now = _setup(tmp_path, mirror_user=False)
     TestClient(app).post("/v1/turn", json={"text": "привіт"}, headers=ME)
     assert _outbox(tmp_path) == [("lili", "Я тут, привіт!")]
+
+
+def test_v552_your_line_keeps_the_moment_you_sent_it_and_hers_the_moment_she_answered(tmp_path):
+    host, app, core, now = _setup(tmp_path)
+    ticks = [now + timedelta(minutes=m) for m in range(60)]
+    core._clock = lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]  # her clock moves on with every look
+    sub = app.state.service.bus.subscribe()
+    TestClient(app).post("/v1/turn", json={"text": "?"}, headers=ME)
+    yours, hers = [d["when"] for e, d in _drain(sub) if e == "message"]
+    assert yours.startswith("2026-10-11T12:") and yours < hers
+    replayed = [d for e, d in _drain(app.state.service.bus.subscribe(replay=True)) if e == "message"]
+    assert [d["when"] for d in replayed] == [yours, hers]  # a replayed line still says when it was
+
+
+def test_v552_a_shown_thought_reaches_telegram_and_the_window_without_the_replys_tags(tmp_path):
+    every = '[[schedule]]\ndirective = "think"\nevery = "10m"\nshow = true\n'
+    host, app, core, now = _setup(tmp_path, schedule=every, sched_show_to_outbox=True)
+    core._llm = MockLLMClient(f"[sighs] {THOUGHT}\n<emotion>tender 0.8</emotion>\n<intent>associate</intent>\n"
+                              "< стиль>лірична</style>")
+    core._voice_tags = "палітра"
+    sub = app.state.service.bus.subscribe()
+    host.scheduler_tick(now)
+    record = fifo.read_since(tmp_path / "outbox.jsonl", 0)[0]
+    assert (record["text"], record["emotion"], record["speech"]) == (THOUGHT, "tender", f"[sighs] {THOUGHT}")
+    pushed = next(d for e, d in _drain(sub) if e == "thought")
+    assert (pushed["text"], pushed["emotion"]) == (THOUGHT, "tender")
 
 
 def test_a_spoken_thought_goes_out_too(tmp_path):

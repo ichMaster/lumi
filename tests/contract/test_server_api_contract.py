@@ -5,6 +5,7 @@ change here is a contract change: ARCHITECTURE §Contracts and this test move to
 """
 
 import json
+import re
 
 from fastapi.testclient import TestClient
 
@@ -229,7 +230,8 @@ def test_a_spoken_message_shape_is_pinned(tmp_path):
     while not sub.empty():
         events.append(sub.get_nowait())
     message = next(d for e, d in events if e == "message")
-    assert set(message) == {"role", "text", "source", "emotion", "intensity", "origin"}
+    assert set(message) == {"role", "text", "source", "when", "emotion", "intensity", "origin"}
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d", message["when"])  # v5.5.2: its moment, as a thought's `when`
     assert message["role"] == "lili" and message["source"] in {"client", "telegram", "voice", "thought", "nudge"}
     assert message["origin"] is None and message["emotion"] in {e.value for e in Emotion}
 

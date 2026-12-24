@@ -8,6 +8,7 @@
   "source.term": "Terminal",
   "source.term.title": "Sent from the terminal",
   "her.first": "wrote first",
+  "her.thought": "thought · {kind}",
   "think.label": "Inner voice",
   "think.modes": {
     "shown": "show",
@@ -406,6 +407,8 @@
   "thoughts.spoken": "Spoken",
   "thoughts.silent": "Silent",
   "thoughts.jump": "Jump to",
+  "thoughts.latest": "Latest day",
+  "thoughts.latest_title": "Show the latest day and keep up with it",
   "thoughts.today": "Today · {day} · {n}",
   "thoughts.yesterday": "Yesterday · {day} · {n}",
   "thoughts.more": "Loading earlier thoughts…",

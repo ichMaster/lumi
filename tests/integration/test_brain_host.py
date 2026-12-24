@@ -103,7 +103,7 @@ def test_a_graduating_thought_becomes_a_spoken_turn(tmp_path):
     events = _drain(sub)
     spoken = [d for e, d in events if e == "message"]
     assert spoken == [{"role": "lili", "text": "Я тут подумала про море", "source": "thought",
-                       "emotion": "tender", "intensity": 0.6, "origin": None}]
+                       "when": clock().strftime("%Y-%m-%dT%H:%M"), "emotion": "tender", "intensity": 0.6, "origin": None}]
     assert "turn" in [e for e, _ in events] and "thought" not in [e for e, _ in events]
     seed = core._llm.calls[-1]["messages"][-1]["content"]  # the hidden self-turn the model got
     assert THOUGHT in seed and "напиши йому перша" in seed

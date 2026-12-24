@@ -1223,7 +1223,8 @@ class LumiApp(App[None]):
                     # v0.42: also deliver a shown thought to Telegram/voicer (LUMI_SCHED_SHOW_TO_OUTBOX) —
                     # a graduated thought already rides _run_turn → outbox; this covers the 💭 (non-spoken) ones.
                     if self._sched_show_to_outbox and self._outbox_path is not None:
-                        mirror_thought(self._outbox_path, outcome.thought.text, outcome.thought.emotion)
+                        mirror_thought(self._outbox_path, outcome.thought.text, outcome.thought.emotion,
+                                       speech=getattr(self._core, "last_speech", None))
             self._render_stats()  # scheduled acts consume tokens too — reflect their cost
         finally:
             self._sched_busy = False

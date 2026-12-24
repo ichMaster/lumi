@@ -6,7 +6,17 @@ from core.agent import Core
 from core.clock import fixed_clock
 from core.llm import MockLLMClient, ResponseStats
 from core.repository import make_message
-from core.thoughts import REGISTRY, THINK, WONDER, parse_thought, thought_request, truncate_thought
+from core.thoughts import (
+    REGISTRY,
+    THINK,
+    WONDER,
+    clean_thought,
+    parse_thought,
+    strip_reply_tags,
+    thought_page,
+    thought_request,
+    truncate_thought,
+)
 from state.local_store import JsonRepository
 
 _DAY = fixed_clock(datetime(2026, 6, 9, 14, 30, tzinfo=UTC))
@@ -189,3 +199,55 @@ def test_full_mode_think_skips_cache_prefix_when_caching_off(tmp_path):
     )
     core.think("think", session=s, rng_seed=1)
     assert rec.calls[-1]["cache_prefix"] is None             # caching off → no breakpoint passed
+
+
+# --- v5.5.2: a thought carries none of the reply's own tags (seen on prod: 1,794 of December's 1,854 thoughts) ------
+
+def test_v552_a_thought_written_with_the_replys_tags_is_only_its_words():
+    raw = "Дощ стих, і стало тихо.\n<emotion>tender 0.8</emotion>\n<intent>associate</intent>\n<style>лірична</style>"
+    assert parse_thought(raw) == ("Дощ стих, і стало тихо.", "tender")  # and the tag's emotion, not a default calm
+    assert parse_thought(f"{raw}\nЕМОЦІЯ: sad") == ("Дощ стих, і стало тихо.", "sad")  # its own line still wins
+    assert parse_thought("<emotion>calm 0.5</emotion><style>лірична</style>") is None  # tags alone → nothing
+
+
+def test_v552_every_shape_the_models_write_goes_and_her_words_stay():
+    for tagged, words in (
+        ("Тихо. < стиль>допитлива</style>", "Тихо."),
+        ("Тихо. <вища>лірична</вища>", "Тихо."),  # a garbled name
+        ("<style>лірична</style>\nТихо.\n<intent>switch</intent>", "Тихо."),
+        ("Тихо. <emotion>thoughtful 0.…", "Тихо."),  # cut by the length cap before v5.5.2
+        ("Тихо. <emo…", "Тихо."),
+        ("<news_search>\nquery: \"AI news\"\n</news_search>\n\nЧитала новини.", "Читала новини."),
+        ("<thoughtful>Це довга думка про дощ і тишу за вікном.</thoughtful>", "Це довга думка про дощ і тишу за вікном."),
+    ):
+        assert strip_reply_tags(tagged) == words, tagged
+    for prose in ("a < b і c > d", "я тебе <3", "Перший абзац.\n\nДругий.", "[The Guardian](https://x.org/a)", ""):
+        assert strip_reply_tags(prose) == prose
+
+
+def test_v552_the_voice_keeps_her_tags_and_the_stored_thought_does_not(tmp_path):
+    llm = MockLLMClient("[sighs] Дощ стих.\n<emotion>tender 0.8</emotion>")
+    core = _core(tmp_path, llm)
+    assert core.think().text == "[sighs] Дощ стих." and core.last_speech is None  # no palette: not a tag
+    core._voice_tags = "палітра"
+    thought = core.think()
+    assert (thought.text, thought.emotion) == ("Дощ стих.", "tender")
+    assert core.last_speech == "[sighs] Дощ стих."
+    core._thought_max_chars = 5  # a cut thought is voiced as it is cut
+    assert core.think().text.endswith("…") and core.last_speech is None
+
+
+def test_v552_the_old_thoughts_read_clean_everywhere_and_stay_as_stored(tmp_path):
+    from core.repository import make_thought
+
+    stored = "[sighs] Старий дощ.\n<emotion>sad 0.7</emotion>\n<style>лірична</style>"
+    core = _core(tmp_path, MockLLMClient(""))
+    core._voice_tags = "палітра"
+    core._repo.add_thought(make_thought(when=core.clock().strftime("%Y-%m-%dT%H:%M"), kind="think", text=stored,
+                                        emotion="calm", seeds=[], user_id="owner"))
+    assert core.thoughts_page()["items"][0]["text"] == "Старий дощ."  # the window
+    assert core.thoughts_view().endswith("— Старий дощ.") and core._thoughts_block().endswith("— Старий дощ.")
+    assert core.resolve("{last_thought}|{thoughts}") == "Старий дощ.|- Старий дощ."  # what she thinks from next
+    assert core._repo.thoughts_for("owner", "")[0].text == stored
+    assert clean_thought("<style>лірична</style>") == "…" and clean_thought("") == ""
+    assert thought_page([])["items"] == []

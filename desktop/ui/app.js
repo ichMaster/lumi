@@ -124,6 +124,7 @@ const pad = (n) => String(n).padStart(2, "0");
 const clock = (d = new Date()) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const weekday = (d = new Date()) => d.toLocaleDateString("en-GB", { weekday: "long" });
 const dayMonth = (d = new Date()) => d.toLocaleDateString("en-GB", { day: "numeric", month: "long" });
+const lineStamp = (d = new Date()) => `${d.getDate()} ${MONTHS3[d.getMonth()]} ${clock(d)}`;  // a chat line's "24 Dec 17:31"
 const uid = () => (crypto.randomUUID ? crypto.randomUUID().replace(/-/g, "") : String(Date.now()) + Math.random().toString(16).slice(2));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -359,7 +360,7 @@ function setEmotion(rowNode, emotion, intensity) {  // her emotion under "LILI":
 
 function addHers(text, opts = {}) {
   const r = row("hers", opts);
-  if (opts.first) r.content.append(el("div", { class: "first" }, el("span", { class: "bar" }), el("span", { class: "label", text: t("her.first") })));
+  if (opts.first) r.content.append(el("div", { class: "first" }, el("span", { class: "bar" }), el("span", { class: "label", text: opts.label || t("her.first") })));
   const body = el("div", { class: "text", lang: "uk" });  // her words are Ukrainian: hyphenation
   if (text !== null) body.append(...markdown(text));
   r.content.append(body);
@@ -424,7 +425,7 @@ function openChatPicture(paths, index) {
 }
 
 function addCommand(line, result) {
-  const r = row("cmd", { time: clock() });
+  const r = row("cmd", { time: lineStamp() });
   const block = el("div", { class: "cmdblock" },
     el("div", { class: "cmdhead" }, el("span", { class: "cmd", text: line }), el("span", { class: "what", text: t("command.result") })));
   const text = String((result && result.text) || "").trim();
@@ -637,13 +638,19 @@ function setThinkMode(mode) {
   if (st.detailsOpen) renderDetails();
 }
 
-/* ---------- the quiet-thoughts strip (v2.12.2): her thoughts beside the portrait, never in the chat ---------- */
+/* ---------- the thoughts strip (v2.12.2): her thoughts beside the portrait ----------
+   v5.5.2 (the owner, 2026-12-24): a thought the server pushes is one she shows, so it is a line of hers in the chat too
+   (Telegram gets the same ones only while `scheduler.show_to_outbox` is on). Her silent thoughts are never pushed: they are in the Thoughts view only. */
 function onThought(data) {
   if (data.origin && data.origin === CLIENT_ID) return;  // this window's own %directive — shown from its response
   st.thoughts.unshift({ kind: String(data.kind || ""), text: String(data.text || ""), emotion: String(data.emotion || ""),
     when: data.when, unread: !data.replay || st.collectMissed });  // history on the first connect; missed after a reconnect (review #2)
   if (st.thoughts.length > 100) st.thoughts.length = 100;
   renderThoughts();
+  countMissed(data);
+  const kind = String(data.kind || "");
+  addHers(String(data.text || ""), { time: pushedStamp(data), first: true, emotion: data.emotion,
+    label: t("her.thought", { kind: (S.thoughtKinds && S.thoughtKinds[kind]) || kind }) });
 }
 
 function thoughtTime(when) {
@@ -966,6 +973,19 @@ function backoff() {
   });
 }
 
+function countMissed(data) {  // a line under "While offline": only what the server replays counts as missed
+  if (!st.collectMissed || !data.replay) return;
+  if (!st.missedDivider) st.missedDivider = addDivider(t("divider.missed", { n: 0 }), true);
+  st.missed.push(data);
+  st.missedDivider.querySelector(".kicker").textContent = t("divider.missed", { n: st.missed.length });
+}
+
+function pushedStamp(data) {  // v5.5.2: the line's own moment (`when`), so a replayed one says when it was too
+  const d = data.when ? new Date(data.when) : null;
+  if (d && !Number.isNaN(d.getTime())) return lineStamp(d);
+  return data.replay ? undefined : lineStamp();  // a server before v5.5.2: a replayed line's moment isn't known
+}
+
 function onPush(event, data) {
   if (event === "state") { absorb(data.state); return; }
   if (event === "turn") { showFace(data.theme ?? st.server.theme, data.emotion, data.intensity); return; } // any client's turn
@@ -974,12 +994,8 @@ function onPush(event, data) {
   if (event !== "message") return;
   if (data.origin && data.origin === CLIENT_ID) return; // our own line — shown from the response
   if (st.replaying) armReplay(REPLAY_QUIET_MS);
-  if (st.collectMissed && data.replay) {  // only what the server replays counts as missed
-    if (!st.missedDivider) st.missedDivider = addDivider(t("divider.missed", { n: 0 }), true);
-    st.missed.push(data);
-    st.missedDivider.querySelector(".kicker").textContent = t("divider.missed", { n: st.missed.length });
-  }
-  const time = data.replay ? undefined : clock();  // a replayed line's moment isn't known
+  countMissed(data);
+  const time = pushedStamp(data);
   if (data.role === "user") {
     const mine = addMine(String(data.text || ""), { time, source: data.source, origin: data.origin });
     chatPictures(mine, data.pictures);  // v4.5: a picture another window showed her
@@ -1401,10 +1417,10 @@ function settleMine(text, queuedRow) {
   if (queuedRow) {
     queuedRow.node.classList.remove("queued");
     const time = queuedRow.node.querySelector(".time");
-    if (time) time.textContent = clock();
+    if (time) time.textContent = lineStamp();
     return queuedRow;
   }
-  return addMine(text, { time: clock() });
+  return addMine(text, { time: lineStamp() });
 }
 
 async function turn(text, queuedRow, waited = false, pictures = null) {
@@ -1416,7 +1432,7 @@ async function turn(text, queuedRow, waited = false, pictures = null) {
     await sleep(3000);
     return turn(text, null, true, pictures);
   };
-  const her = addHers(null, { time: clock() });
+  const her = addHers(null, { time: lineStamp() });
   her.think = thinkBlock(her);  // v2.12.2: her inner voice fills the wait
   const waiting = el("div", { class: "thinking" }, el("i"), el("i"), el("i"), el("span", { text: t("thinking") }));
   her.body.append(waiting);
@@ -3215,9 +3231,14 @@ function renderJournal(ctx) {
    Her whole thought stream, newest first (/v1/thoughts — the server's surfacing filter, so a thought sparked with
    another user never reaches the page), a page of 100 at a time as the list nears its end, back to her first thought.
    Filters: kinds (several at once), spoken or silent, and a date to jump to; each change starts again from the newest
-   matching thought (or that day). Day dividers carry the day's count from the server, since a page can cut a day. */
+   matching thought (or that day). Day dividers carry the day's count from the server, since a page can cut a day.
+   v5.5.2: without a date the view is on the latest day ("Latest day") and follows it — once a minute, and when the
+   window is back, it asks for the newest page again, so a new day and new thoughts appear by themselves. It never moves
+   a list the owner has scrolled or a date they chose; the button brings either back. */
 const THOUGHTS_PAGE = 100;
 const THOUGHTS_NEAR_END_PX = 160;
+const THOUGHTS_FOLLOW_MS = 60000;
+const THOUGHTS_TOP_PX = 40;  // the list counts as being at its top within this
 
 function thoughtsQuery(s, before) {
   const q = new URLSearchParams({ limit: String(THOUGHTS_PAGE) });
@@ -3257,6 +3278,48 @@ VIEW_KINDS.thoughts = (ctx) => {
 };
 
 function thoughtsReload(ctx) { ctx.state.ctx = null; VIEW_KINDS.thoughts(ctx); }
+
+function thoughtsRelabel(s) {  // after midnight "Today" is yesterday, also in a list that stays where it is
+  if (!s.stream) return;
+  for (const node of s.stream.node.querySelectorAll(".tday")) {
+    const day = node.getAttribute("data-day");
+    node.querySelector(".kicker").textContent = thoughtsDay(day, s.days[day] || 0);
+  }
+}
+
+function thoughtsFollows(ctx) {  // on the latest day, at its top, with no date being typed
+  const s = ctx.state;
+  if (s.date || (s.items.length && s.stream && s.stream.scroller.scrollTop > THOUGHTS_TOP_PX)) return false;
+  const focused = document.activeElement;
+  return !(focused && focused.type === "date" && ctx.host.contains(focused));
+}
+
+async function thoughtsRefresh(ctx) {
+  const s = ctx.state;
+  if (s.ctx !== ctx || s.phase !== "ok" || s.busy) return;
+  thoughtsRelabel(s);
+  if (!thoughtsFollows(ctx)) return;
+  const ticket = s.ticket;
+  s.busy = true;
+  let data = null;
+  try { data = await api("/v1/thoughts" + thoughtsQuery(s, null)); } catch (e) { /* the next minute asks again */ }
+  if (ticket !== s.ticket) return;  // the filters changed meanwhile: that load owns the view
+  s.busy = false;
+  if (!data || s.ctx !== ctx || !thoughtsFollows(ctx)) return;
+  const items = Array.isArray(data.items) ? data.items : [];
+  const total = (stats) => (stats ? stats.total : 0);
+  if (total(data.stats) === total(s.stats) && (items[0] || {}).when === (s.items[0] || {}).when) return;  // nothing new
+  Object.assign(s, { items, next: data.next || null, stats: data.stats || null, days: { ...(data.days || {}) },
+    allKinds: Array.isArray(data.kinds) ? data.kinds : [], moreFailed: false });
+  renderThoughtsView(ctx);
+}
+
+function thoughtsFollow() {  // every place that shows the Thoughts view now
+  if (st.conn !== "online") return;
+  for (const { ctx } of Object.values(places)) {
+    if (ctx && ctx.kind === "thoughts" && ctx.host.isConnected) thoughtsRefresh(ctx);
+  }
+}
 
 async function thoughtsLoad(ctx, more) {
   const s = ctx.state;
@@ -3306,11 +3369,14 @@ function thoughtsFilters(ctx) {
   const input = el("input", { type: "date", class: "input", value: s.date, max: ymdOf(new Date()),
     "aria-label": t("thoughts.jump") });
   input.addEventListener("change", () => {
-    const value = /^\d{4}-\d{2}-\d{2}$/.test(input.value) ? input.value : "";
-    if (value !== s.date) { s.date = value; thoughtsReload(ctx); }
+    const picked = /^\d{4}-\d{2}-\d{2}$/.test(input.value) ? input.value : "";
+    const value = picked >= ymdOf(new Date()) ? "" : picked;  // today is the latest day: it is followed, not kept
+    if (value !== s.date || picked !== value) { s.date = value; thoughtsReload(ctx); }
   });
+  const latest = el("button", { type: "button", class: "chip", "aria-pressed": String(!s.date), title: t("thoughts.latest_title"),
+    onclick: () => { s.date = ""; thoughtsReload(ctx); } }, t("thoughts.latest"));  // v5.5.2: back to the newest day
   const jump = el("label", { class: "tjump" }, el("span", { class: "kicker", text: t("thoughts.jump") }), input);
-  return [kind, spoken, jump];
+  return [kind, spoken, latest, jump];
 }
 
 function thoughtsKinds(ctx) {  // the in-flow panel under the header: every kind as a toggle, several at once
@@ -3375,7 +3441,7 @@ function thoughtsItems(ctx, items) {
     const date = String(th.when || "").slice(0, 10);
     if (date && date !== g.day) {
       g.day = date;
-      g.node.append(el("div", { class: "divider tday" }, el("span", { class: "kicker", text: thoughtsDay(date, s.days[date] || 0) }),
+      g.node.append(el("div", { class: "divider tday", "data-day": date }, el("span", { class: "kicker", text: thoughtsDay(date, s.days[date] || 0) }),
         el("span", { class: "line" })));
     }
     g.node.append(thoughtsItem(th, g.narrow));
@@ -3774,6 +3840,8 @@ async function start() {
   voiceMediaKeys();  // v4.8.1: her voice — the media keys are the owner's; a paused line plays on when the window is back
   window.addEventListener("focus", voiceOnReturn);
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") voiceOnReturn(); });
+  window.addEventListener("focus", thoughtsFollow);  // v5.5.2: a day may have passed meanwhile
+  setInterval(thoughtsFollow, THOUGHTS_FOLLOW_MS);
   document.addEventListener("keyup", (ev) => { micKey(ev); });
   $("composer").addEventListener("submit", (ev) => { ev.preventDefault(); const text = input.value; input.value = ""; grow(); updateSlash(); submit(text); });
   input.addEventListener("keydown", onKey);

@@ -148,6 +148,7 @@ from core.thoughts import (
     THOUGHTS_MAX_LINES,
     THOUGHTS_SPOKEN_RATIO,
     THOUGHTS_WINDOW_H,
+    clean_thought,
     directive_mode,
     parse_directive,
     parse_thought,
@@ -580,7 +581,8 @@ class Core:
         # v2.7.1: on (her palette text) → she may write ElevenLabs audio tags; they are split off the reply
         # (shown/stored without them) and kept in `last_speech` for the voice. None → off, byte-identical.
         self._voice_tags = (voice_tags or "").strip() or None
-        self.last_speech: str | None = None  # the reply as written, tags and all — only when it had tags
+        # the reply as written, tags and all — only when it had tags; v5.5.2: the last thought's too (a shown one is voiced)
+        self.last_speech: str | None = None
         self._repo = repository
         self._canon = canon
         self._space: object | None = None  # v3.2: the Agora space's memory (attach_space)
@@ -1302,6 +1304,7 @@ class Core:
         if directive is None:
             return None
         self._last_saved_to = None  # v0.33: the sink path this think saved to (read by run_directive)
+        self.last_speech = None
         # the user's literal typed words — the de-id whitelist (computed BEFORE placeholder resolve, so a
         # resolved {last_thought} inner seed is NOT whitelisted, only what they actually typed).
         keep = topic_words(topic) if (user_topic and topic) else ()
@@ -1334,8 +1337,17 @@ class Core:
             _thoughts_log.warning("%%%s came back empty — nothing recorded", kind)
             return None  # empty / malformed → record nothing (never corrupt the stream)
         text, emo = parsed
+        speech = text
+        if self._voice_tags:  # v5.5.2: as a reply's — the voice gets her tags, the text everything else sees doesn't
+            text, speech = split_tags(text)
+            if not text:
+                _thoughts_log.warning("%%%s came back empty — nothing recorded", kind)
+                return None
+        whole = text
         if not directive.freeform:  # hard length cap; %prompt (freeform) runs as long as the task needs
             text = truncate_thought(text, self._thought_max_chars)
+        if speech != whole and text == whole:  # a cut thought is voiced as its cut text
+            self.last_speech = speech
         emotion = emo if emo in _EMOTION_VALUES else DEFAULT_EMOTION.value
         thought = make_thought(
             when=self._clock().strftime("%Y-%m-%dT%H:%M"),
@@ -1512,7 +1524,11 @@ class Core:
         recent = self._repo.thoughts_for(self._user_id, "")[-n:]
         if not recent:
             return None
-        return "\n".join(f"- {t.text}" for t in recent)
+        return "\n".join(f"- {self._thought_text(t)}" for t in recent)
+
+    def _thought_text(self, thought: Thought) -> str:
+        """A stored thought's words without tags (v5.5.2 — the ones written before still hold them)."""
+        return clean_thought(thought.text, voice_tags=bool(self._voice_tags))
 
     def recent_thoughts(self, *, window_h: int | None = None) -> list[Thought]:
         """This user's surfaceable thoughts within the last ``window_h`` hours (dated, oldest first)."""
@@ -1524,7 +1540,8 @@ class Core:
         """The last-24h **dated diary** slice for the prompt (per-user, capped). ``None`` when off/empty."""
         if not self._thoughts_enabled:
             return None
-        return thoughts_diary_block(self.recent_thoughts(), max_lines=self._thoughts_max_lines)
+        return thoughts_diary_block(self.recent_thoughts(), max_lines=self._thoughts_max_lines,
+                                    voice_tags=bool(self._voice_tags))
 
     @property
     def thoughts_show(self) -> str:
@@ -1534,7 +1551,8 @@ class Core:
     def thoughts_view(self, *, days: int = 7, max_lines: int = 20) -> str | None:
         """The recent dated diary for ``/thoughts`` — this user's surfaceable thoughts over the
         last ``days``, dated, capped. **Per-user filtered** (never the cross-user stream)."""
-        return thoughts_diary_block(self.recent_thoughts(window_h=days * 24), max_lines=max_lines)
+        return thoughts_diary_block(self.recent_thoughts(window_h=days * 24), max_lines=max_lines,
+                                    voice_tags=bool(self._voice_tags))
 
     def thoughts_page(self, *, before: str | None = None, limit: int = 100, kinds: Sequence[str] = (),
                       spoken: bool | None = None, date: str | None = None) -> dict:
@@ -1543,7 +1561,7 @@ class Core:
         Always through the surfacing filter (``thoughts_for``), never the raw global stream, so a thought sparked
         with another user never shows. A copy of the list: no write, no turn lock, no model call."""
         return thought_page(self._repo.thoughts_for(self._user_id, ""), before=before, limit=limit, kinds=kinds,
-                            spoken=spoken, date=date)
+                            spoken=spoken, date=date, voice_tags=bool(self._voice_tags))
 
     def run_directive(
         self,
@@ -1616,7 +1634,7 @@ class Core:
         """The fixed registry of token → live-value getters (lazy, isolation-aware)."""
         def last_thought() -> str:
             mine = self._repo.thoughts_for(self._user_id, "")
-            return mine[-1].text if mine else ""
+            return self._thought_text(mine[-1]) if mine else ""
 
         def last_image() -> str:  # v0.33: the most recent image in THIS user's sandbox (isolation-aware)
             if self._files_dir is None:
