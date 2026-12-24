@@ -309,11 +309,11 @@ One stream, `~/lumi/admin/audit.jsonl`, with a `source` on every entry, and the 
 - **The overlay.** An instance can carry its own copy of an authored file at `~/lumi/<instance>/authored/<path>`
   (outside `data/`, mounted read-only into the containers). The instance reads the copy when it exists, else the
   image's file; an explicit path setting (`persona.canon_path`, `persona.inner_voice_file`, …) still wins.
-- **The allowlist** (per agent; Лілі's today): `core/canon/lili.md`, `core/inner_voice.md`,
-  `core/inner_voice_trace.md`, `core/styles.md`, `core/emoji.md`, `core/natal.md`, `core/closeness.md`,
-  `core/nudges.md`, `core/think_seeds.md`, `core/think_seeds2.md`, `core/voice_tags.md`, `core/agora_room.md`,
-  `core/agora_initiative.md`. Never code, never the `_bak` copies, never a path outside the list. (`core/schedule.yaml`
-  and `core/models.yaml` are edited through v5.5.)
+- **The allowlist** (per agent; Лілі's today — twelve files, the owner's choice of 2026-12-24): `core/canon/lili.md`,
+  `core/inner_voice.md`, `core/styles.md`, `core/emoji.md`, `core/natal.md`, `core/closeness.md`, `core/nudges.md`,
+  `core/think_seeds.md`, `core/think_seeds2.md`, `core/voice_tags.md`, `core/agora_room.md`, `core/agora_initiative.md`.
+  Never code, never the `_bak` copies, never the diagnostic `core/inner_voice_trace.md`, never a path outside the list.
+  (`core/schedule.yaml` and `core/models.yaml` are edited through v5.5.)
 - **The editor:** each file marked `release` or `changed here`; the current text (the copy, or the running image's
   file read through the Docker API with GET); the size and an estimate of the tokens it adds to the prompt, with the
   change; the check of that file's own loader (the closeness file still gives five levels, the emoji map the nine
@@ -420,7 +420,8 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
    asks.
 5. **The tool ledger's `input` line** (v5.1): the proposal keeps the window's bounded line so the history can show
    what she did. The alternative keeps only the tool's name and outcome.
-6. **The allowlist of her texts** (v5.6): the list above; the owner confirms it, adds or removes files.
+6. **The allowlist of her texts** (v5.6): the list above. **Decided (the owner, 2026-12-24): twelve files, without the
+   diagnostic `core/inner_voice_trace.md`**, which stays in the repository only.
 7. **Pinning a fact in the identity core from the panel** (v5.8): proposed. The `review-facts` skill re-ranks the core
    too, so a later run of it may unpin a fact the owner pinned, unless pins made in the panel are kept by it.
 8. **Retention:** usage and tool rollups 400 days, the health hourly rollup and container figures 90 days,

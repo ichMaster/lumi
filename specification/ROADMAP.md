@@ -2430,7 +2430,7 @@ through the command on a fake server.
 
 ### v5.6 — Her texts and the prompt
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — LUMI-366…370 ([v5.6-issues.md](roadmap/implementation/v5.6-issues.md)).
 
 **Goal:** the owner edits her authored texts — the canon and the other `core/*.md` files — for either instance from
 the panel, and sees the prompt she was given on the last turn, with a copy button.
