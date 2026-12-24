@@ -72,7 +72,8 @@ def _fn(js, name):
 def test_v2_11_every_write_asks_prod_for_its_confirmation_and_says_when_cancelled():
     js = _js()
     for name in ("applySettings", "saveSecret", "clearSecret", "rollback", "applySection", "applyPromote", "act",
-                 "saveModels", "nowModels"):  # v5.5 LUMI-364: the Models view's Save and Now
+                 "saveModels", "nowModels",  # v5.5 LUMI-364: the Models view's Save and Now
+                 "textPlan"):  # v5.6 LUMI-369: every change of the Texts view
         body = _fn(js, name)
         assert "await askConfirm(" in body and _says_cancelled(body), name
     ask = _fn(js, "askConfirm")  # v5.1: the dialog with the typed "prod" instead of prompt()
@@ -2331,7 +2332,7 @@ def test_v5_5_models_is_in_the_rail_after_the_schedule_and_its_strings_and_roles
 
     js, strings = _js(), _strings()
     assert ('{ id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "schedule" },\n'
-            '      { id: "models", label: "nav.views.models", icon: "cpu", section: "models" }] }],') in js
+            '      { id: "models", label: "nav.views.models", icon: "cpu", section: "models" },') in js
     assert "models: renderModels" in js[js.index("const VIEWS = "):]
     assert '<section id="models" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
     roles = re.search(r"const MODEL_ROLES = \[([^\]]*)\]", js).group(1)
@@ -2975,6 +2976,306 @@ def test_v5_5_a_models_action_that_ends_after_an_instance_switch_draws_nothing_o
 """))
     assert got["during"] == {"nodes": 0, "data": None}
     assert got["instance"] == "prod" and got["cards"] > 0
+
+
+# --- v5.6 LUMI-369: the Texts view -----------------------------------------------------------------------------------
+
+NUDGES, CLOSENESS = "core/nudges.md", "core/closeness.md"
+
+
+def _texts_answers(tmp_path):
+    """The real answers of the texts world (admin/texts.py over tests/_admin_world.py): dev with its nudges changed
+    here and the release's text moved since (drifted), prod on the release's; the check of a good edit and of a
+    closeness file with four levels; each plan's preview and a save's, a keep's and a rollback's write."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, all_secret_values, build_world
+
+    app, _cfg, runner, _servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    dev, prod = "/api/agents/lili/dev/texts", "/api/agents/lili/prod/texts"
+
+    def get(path, /, **params):
+        r = client.get(path, headers=AUTH, params=params)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def post(path, /, **body):
+        r = client.post(path, headers=AUTH, json=body)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    runner.release_texts[("dev", NUDGES)] = "Один.\nДва.\nТри.\n"
+    post(f"{dev}/save", path=NUDGES, text="Один.\nДва.\nТри мої.\n")
+    runner.images["dev"]["release"] = "v5.7.0"
+    runner.release_texts[("dev", NUDGES)] = "Один.\nДва з половиною.\nТри.\n"
+    good, four = "Один.\nДва.\nТри мої й ще.\n", get(f"{dev}/file", path=CLOSENESS)["text"].split("## 5.")[0]
+    out = {"list dev": get(dev), "list prod": get(prod), "good": good, "four": four,
+           f"dev {NUDGES}": get(f"{dev}/file", path=NUDGES), f"dev {CLOSENESS}": get(f"{dev}/file", path=CLOSENESS),
+           f"prod {NUDGES}": get(f"{prod}/file", path=NUDGES),
+           "check good": post(f"{dev}/check", path=NUDGES, text=good),
+           "check four": post(f"{dev}/check", path=CLOSENESS, text=four),
+           "save_preview": post(f"{dev}/save", path=NUDGES, text=good, preview=True),
+           "reset_preview": post(f"{dev}/reset", path=NUDGES, preview=True),
+           "keep_preview": post(f"{dev}/keep", path=NUDGES, preview=True),
+           "copy_preview": post(f"{dev}/copy", path=NUDGES, preview=True),
+           "prod_preview": post(f"{prod}/save", path=NUDGES, text=good, preview=True)}
+    ts = out[f"dev {NUDGES}"]["history"][0]["ts"]
+    out["rollback_preview"] = post(f"/api/history/dev/{ts}/preview")
+    out["save"] = post(f"{dev}/save", path=NUDGES, text=good, hashes=out["save_preview"]["hashes"])
+    assert out[f"dev {NUDGES}"]["drifted"] and out[f"prod {NUDGES}"]["state"] == "release"
+    text = json.dumps(out)
+    assert not any(v in text for v in all_secret_values())
+    return out
+
+
+def _texts_section() -> str:
+    js = _js()
+    return js[js.index("// --- the Texts view"):js.index("// --- the Schedule view")]
+
+
+def _texts_script(answers, body):
+    """The Texts view in node over the real answers: api answers by path (a file by its instance and name; a plan's
+    preview or write by its route); every call is recorded with its body; the dialog resolves CONFIRM."""
+    import json
+
+    js = _js()
+
+    def line(name):
+        i = js.index(f"const {name} = ")
+        return js[i:js.index("\n", i) + 1]
+
+    shared = (line("asText") + line("sentence") + js[js.index("const restartedText = "):js.index("function plural(")]
+              + js[js.index("const ACTIONS = "):js.index("async function renderHistory(")])
+    run_write = js[js.index("async function runWrite("):js.index("\n}\n", js.index("async function runWrite(")) + 3]
+    return (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+            + f"\nconst STRINGS = {json.dumps(_strings())};\nconst A = {json.dumps(answers)};\n"
+            + """
+const state = { view: "texts", instance: "dev", agent: "lili", token: "TOKEN-XYZ-123", lastAction: null };
+const SECTION = new N("section"), calls = [], dialogs = [], toasts = [], leaving = {};
+const $ = (sel) => sel === "#texts" ? SECTION : null;
+const window = { addEventListener: (k, f) => { leaving[k] = f; } };
+let CONFIRM, CHECK = "check good", PREVIEW = null, MOVED = null, HOLD = null;
+const showToast = (m, tone) => toasts.push([m, tone || "ok"]);
+const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, title: o.title, action: o.action,
+  body: o.body.textContent.replace(/\\s+/g, " ").trim() }); return CONFIRM; };
+const api = async (path, opts = {}) => {
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  calls.push({ path, method: opts.method || "GET", body });
+  const m = /^\\/api\\/agents\\/lili\\/(\\w+)\\/texts(?:\\/(\\w+))?(?:\\?path=(.*))?$/.exec(path);
+  if (m && !m[2]) return A[`list ${m[1]}`];
+  if (m && m[2] === "file") {
+    if (HOLD) await HOLD;
+    const f = A[`${m[1]} ${decodeURIComponent(m[3])}`];
+    return MOVED ? { ...f, hashes: MOVED } : f;
+  }
+  if (m && m[2] === "check") return A[CHECK];
+  if (m && body.preview) return A[PREVIEW || (m[1] === "prod" ? "prod_preview" : `${m[2]}_preview`)];
+  if (path.startsWith("/api/history/") && path.endsWith("/preview")) return A.rollback_preview;
+  if (m || path.endsWith("/rollback")) return A.save;
+  throw new Error(`unexpected ${path}`);
+};
+""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "diffBlock", "whenOf")
+            + shared + run_write + _texts_section()
+            + """
+const all = () => SECTION.all();
+const byClass = (nodes, c) => nodes.filter((n) => (n.className || "").split(" ").includes(c));
+const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
+const texts = (c) => byClass(all(), c).map(words);
+const button = (text) => all().find((n) => n.tag === "button" && words(n).startsWith(text));
+const on = (text) => { const b = button(text); return b ? !("disabled" in b.attrs) : null; };
+const click = (text) => { if (!on(text)) throw new Error(`no active button "${text}"`); return button(text).on.click(); };
+const file = (path) => all().find((n) => n.attrs["data-path"] === path);
+const area = () => all().find((n) => n.tag === "textarea");
+const type = (text) => area().on.input({ target: { value: text } });
+const pause = () => new Promise((r) => setTimeout(r, TEXT_CHECK_MS + 40));
+const posts = () => calls.splice(0).filter((c) => c.method === "POST").map((c) => [c.path, c.body]);
+""" + body)
+
+
+def _texts_eval(tmp_path, body):
+    answers = _texts_answers(tmp_path)
+    return answers, _node_eval(_texts_script(answers, "(async () => { const out = {};\n" + body
+                                             + "\nconsole.log(JSON.stringify(out)); })();"))
+
+
+def test_v5_6_the_texts_view_lists_the_files_with_their_marks_and_shows_a_drifted_one_whole(tmp_path):
+    answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  out.files = byClass(all(), "tx-file").map(words);
+  out.head = texts("tx-head")[0]; out.text = area().value; out.check = texts("tx-check"); out.notes = texts("tx-note");
+  out.drift = byClass(all(), "col").map(words); out.line = texts("line")[0];
+  out.save = on("Save"); out.buttons = ["Take the release", "Keep mine", "Merge by hand", "Reset", "Copy to prod"].map(on);
+  await click("Diff before saving");
+  out.since = texts("tx-strip")[0];
+  await click("History");
+  out.history = texts("tx-entry");
+  out.html = all().some((n) => "innerHTML" in n.attrs || Object.values(n.attrs).some((v) => v.includes("TOKEN-XYZ")));
+  state.instance = "prod";
+  await renderTexts();
+  out.prod = {{ drift: texts("tx-drift"), copy: on("Copy to prod"), reset: on("Reset"), patch: on("Download"),
+               delta: texts("tx-delta"), red: button("Save").className }};
+""")
+    assert len(got["files"]) == 12
+    row = next(f for f in got["files"] if f.startswith(NUDGES))
+    assert "changed here" in row and "drifted" in row and row.endswith(" KB")
+    assert sum("changed here" in f for f in got["files"]) == 1
+    assert "≈" in got["head"] and "tokens since the release" in got["head"] and "one line per idle nudge" in got["head"]
+    assert got["text"] == "Один.\nДва.\nТри мої.\n" and got["check"] == [
+        "check passed — 3 lines, no unknown placeholders"]
+    assert any("doesn't read the file now" in n for n in got["notes"])  # dev's scheduler runs instead of the nudge
+    assert "test" in got["line"]  # the release the copy was made from
+    release, mine = got["drift"]
+    assert "v5.7.0" in release and "+Два з половиною." in release and "мої" not in release
+    assert "+Три мої." in mine and "половиною" not in mine
+    assert got["save"] is False and got["buttons"] == [True] * 5
+    assert "+Три мої." in got["since"]
+    assert len(got["history"]) == 1 and "+1 −1 lines" in got["history"][0] and "Roll back" in got["history"][0]
+    assert got["html"] is False
+    assert got["prod"] == {"drift": [], "copy": None, "reset": False, "patch": False, "delta": [],
+                           "red": "btn btn-primary btn-confirm-prod"}
+
+
+def test_v5_6_an_edit_is_checked_as_he_types_kept_across_files_and_instances_and_saved_as_a_plan(tmp_path):
+    answers, got = _texts_eval(tmp_path, f"""
+  const good = A.good;
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  calls.length = 0;
+  type(good + "x"); type(good);
+  out.typing = {{ save: on("Save"), check: texts("tx-check"), mark: texts("unsaved"), leave: 0 }};
+  await pause();
+  out.checked = {{ posts: posts(), save: on("Save"), check: texts("tx-check"), delta: texts("tx-delta") }};
+  const ev = {{ preventDefault() {{ out.typing.leave += 1; }} }};
+  leaving.beforeunload(ev);
+  await file("{CLOSENESS}").on.click();
+  out.other = {{ text: area().value === A["dev {CLOSENESS}"].text, unsaved: words(file("{NUDGES}")).includes("unsaved") }};
+  state.instance = "prod"; await renderTexts(); state.instance = "dev"; await renderTexts();
+  await file("{NUDGES}").on.click();
+  out.back = area().value === good;
+  posts();
+  await click("Diff before saving");
+  out.diff = texts("tx-strip")[0];
+  posts(); CONFIRM = null;
+  await click("Save");
+  out.cancel = {{ posts: posts(), msg: texts("tx-msg"), kept: area().value === good, dialog: dialogs.splice(0) }};
+  CONFIRM = undefined;
+  await click("Save");
+  out.saved = {{ posts: posts(), msg: texts("tx-msg"), unsaved: texts("unsaved"), drafts: Object.keys(tv.drafts), toasts }};
+  leaving.beforeunload(ev);
+""")
+    path = "/api/agents/lili/dev/texts"
+    assert got["typing"] == {"save": False, "check": ["checking…"], "mark": ["unsaved"], "leave": 1}
+    assert got["checked"]["posts"] == [[f"{path}/check", {"path": NUDGES, "text": answers["good"]}]]  # once, the last text
+    assert got["checked"]["save"] is True and got["checked"]["check"][0].startswith("check passed — 3 lines")
+    assert got["other"] == {"text": True, "unsaved": True} and got["back"] is True
+    assert "+Три мої й ще." in got["diff"]
+    preview = {"path": NUDGES, "text": answers["good"], "merge": False, "preview": True}
+    assert got["cancel"]["posts"] == [[f"{path}/save", preview]] and got["cancel"]["kept"] is True
+    assert got["cancel"]["msg"] == [f"save {NUDGES} on dev: cancelled — nothing sent"]
+    (d,) = got["cancel"]["dialog"]
+    assert d["instance"] == "dev" and d["title"] == f"Save {NUDGES} on dev?" and "+Три мої й ще." in d["body"]
+    assert "nothing is restarted" in d["body"]  # the plan's own note: dev doesn't read this file now
+    assert got["saved"]["posts"][1] == [f"{path}/save", {"path": NUDGES, "text": answers["good"], "merge": False,
+                                                         "hashes": answers["save_preview"]["hashes"]}]
+    assert got["saved"]["unsaved"] == [] and got["saved"]["drafts"] == [] and got["saved"]["toasts"]
+    assert "done" in got["saved"]["msg"][0]
+
+
+def test_v5_6_a_refused_check_says_why_and_turns_save_off_and_a_file_changed_meanwhile_is_not_written_over(tmp_path):
+    answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{CLOSENESS}";
+  await renderTexts();
+  CHECK = "check four";
+  type(A.four); await pause();
+  out.four = {{ check: texts("tx-check"), save: on("Save") }};
+  await click("Discard the edit");
+  out.discarded = {{ text: area().value === A["dev {CLOSENESS}"].text, discard: on("Discard the edit") }};
+  CHECK = "check good";
+  await file("{NUDGES}").on.click();
+  type(A.good); await pause();
+  posts();
+  A.save_preview.hashes = {{ copy: "someone else's", base: "x" }};
+  await click("Save");
+  out.race = {{ posts: posts(), msg: texts("tx-msg"), dialogs: dialogs.length, kept: area().value === A.good }};
+  MOVED = {{ copy: "someone else's", base: "x" }};
+  await renderTexts();
+  out.moved = {{ check: texts("tx-check"), save: on("Save"), kept: area().value === A.good }};
+""")
+    assert "can't be saved" in got["four"]["check"][0] and "no level 5" in got["four"]["check"][0]
+    assert got["four"]["save"] is False and got["discarded"] == {"text": True, "discard": None}
+    assert len(got["race"]["posts"]) == 1 and got["race"]["dialogs"] == 0 and got["race"]["kept"] is True
+    assert "changed on dev after you began editing" in got["race"]["msg"][0]
+    assert "after you began editing" in got["moved"]["check"][0]
+    assert got["moved"]["save"] is False and got["moved"]["kept"] is True
+
+
+def test_v5_6_drift_the_copy_to_prod_the_rollback_and_a_save_on_prod_each_send_their_plan(tmp_path):
+    answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  posts();
+  await click("Take the release"); out.take = posts();
+  await click("Keep mine"); out.keep = posts();
+  await click("Merge by hand");
+  out.merging = {{ note: texts("merging"), save: on("Save"), check: posts().length }};
+  await click("Save"); out.merge = posts();
+  await click("History"); await click("Roll back"); out.rollback = posts();
+  dialogs.length = 0; CONFIRM = "prod";
+  await click("Copy to prod"); out.copy = {{ posts: posts(), dialog: dialogs.splice(0)[0] }};
+  state.instance = "prod"; await renderTexts();
+  type(A.good); await pause(); posts();
+  await click("Save"); out.prod = {{ posts: posts(), dialog: dialogs.splice(0)[0] }};
+""")
+    dev, p = "/api/agents/lili/dev/texts", {"path": NUDGES}
+    for what in ("take", "keep"):
+        route = "reset" if what == "take" else "keep"
+        assert [c[0] for c in got[what]] == [f"{dev}/{route}"] * 2
+        assert got[what][0][1] == p | {"preview": True}
+        assert got[what][1][1] == p | {"hashes": answers[f"{route}_preview"]["hashes"]}
+    assert got["merging"]["save"] is True and "Merging by hand" in got["merging"]["note"][0]
+    assert got["merge"][0][1] == p | {"text": answers[f"dev {NUDGES}"]["text"], "merge": True, "preview": True}
+    ts = answers[f"dev {NUDGES}"]["history"][0]["ts"]
+    assert [c[0] for c in got["rollback"]] == [f"/api/history/dev/{ts}/preview", f"/api/history/dev/{ts}/rollback"]
+    assert got["rollback"][1][1]["hashes"] == answers["rollback_preview"]["hashes"]
+    assert got["copy"]["dialog"]["instance"] == "prod" and got["copy"]["posts"][1][1]["confirm"] == "prod"
+    assert got["copy"]["posts"][1][0] == f"{dev}/copy"
+    assert got["prod"]["dialog"]["instance"] == "prod"
+    assert got["prod"]["posts"][1][0] == "/api/agents/lili/prod/texts/save"
+    assert got["prod"]["posts"][1][1]["confirm"] == "prod"
+
+
+def test_v5_6_a_file_that_answers_after_another_was_opened_draws_nothing(tmp_path):
+    _answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{CLOSENESS}";
+  await renderTexts();
+  let free; HOLD = new Promise((r) => {{ free = r; }});
+  const slow = file("{NUDGES}").on.click();
+  tv.path = "{CLOSENESS}"; tv.file = A["dev {CLOSENESS}"]; drawTexts();
+  free(); await slow;
+  out.head = texts("tx-head")[0];
+""")
+    assert got["head"].startswith(CLOSENESS)
+
+
+def test_v5_6_the_texts_view_is_in_the_rail_and_its_strings_and_icons_exist():
+    import re
+
+    js, strings, section = _js(), _strings(), _texts_section()
+    assert "texts: renderTexts" in js[js.index("const VIEWS = "):]
+    assert '{ id: "texts", label: "nav.views.texts", icon: "text-aa", section: "texts" }' in js
+    assert '<section id="texts" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
+    keys = set(re.findall(r'"((?:texts|configHistory|actions|settings)\.[\w.]+)"', section))
+    assert len(keys) > 45 and not [k for k in keys if not _has(strings, k)]
+    used = {f"texts.{k}" for k in strings["texts"]}
+    assert used <= keys, used - keys  # no string left over from an earlier wording
+    icons = (STATIC / "icons.js").read_text(encoding="utf-8")
+    assert not [i for i in re.findall(r'(?:icon|note|button|strip|line)\([^)"]*"([a-z]+(?:-[a-z]+)+)"', section)
+                if f'"{i}":' not in icons]
+    assert "innerHTML" not in section
 
 
 def test_v5_5_the_schedule_view_is_in_the_rail_and_every_schedule_string_it_uses_exists():

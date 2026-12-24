@@ -93,7 +93,8 @@ const NAV = {
       { id: "usage", label: "nav.views.usage", icon: "chart-bar", both: true, section: "usage" },
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
       { id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "schedule" },
-      { id: "models", label: "nav.views.models", icon: "cpu", section: "models" }] }],
+      { id: "models", label: "nav.views.models", icon: "cpu", section: "models" },
+      { id: "texts", label: "nav.views.texts", icon: "text-aa", section: "texts" }] }],
 };
 const BODY = {};  // a section with fixed controls renders into its body (none since the v5.3 Logs view)
 
@@ -521,7 +522,7 @@ function setInstance(name) {
 const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderContainers,
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
-                usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels };
+                usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -3146,11 +3147,18 @@ async function clearSecret(key) {
 // --- Config history ----------------------------------------------------------------------------------------------
 const ACTIONS = { settings: "configHistory.actions.settings", secret: "configHistory.actions.secret",
                   rollback: "configHistory.actions.rollback", section: "configHistory.actions.section",
-                  promote: "configHistory.actions.promote" };
+                  promote: "configHistory.actions.promote", "text save": "configHistory.actions.textSave",
+                  "text reset": "configHistory.actions.textReset", "text keep": "configHistory.actions.textKeep",
+                  "text copy": "configHistory.actions.textCopy" };
+
+function entryLabel(e) {
+  if (e.action === "rollback" && e.of) return t("configHistory.rollbackOf", { when: whenOf(e.of) });
+  return ACTIONS[e.action] ? t(ACTIONS[e.action]) : (e.action || "");
+}
 
 function entrySummary(e) {
-  if (e.action === "rollback" && e.of) return t("configHistory.rollbackOf", { when: whenOf(e.of) });
-  const label = ACTIONS[e.action] ? t(ACTIONS[e.action]) : (e.action || "");
+  const label = entryLabel(e);
+  if (e.action === "rollback" && e.of) return label;
   const what = e.target || Object.keys(e.changes || {}).join(", ");
   return what ? `${label} · ${what}` : label;
 }
@@ -3198,7 +3206,9 @@ async function rollback(name, ts) {  // preview first: a file goes back whole, l
   try { p = await api(`/api/history/${name}/${ts}/preview`, { method: "POST", body: "{}" }); }
   catch (e) { setAction(t("actions.refused", { what, error: e.message }), true); return; }
   if (!p.ok) { setAction(t("actions.refused", { what, error: p.problems.join("; ") }), true); return; }
-  const body = [t("configHistory.rollbackBody", { instance: name }), ...(p.notes || [])].join("\n");
+  const words = [t("configHistory.rollbackBody", { instance: name }), ...(p.notes || [])];
+  const text = p.hashes && "copy" in p.hashes;  // v5.6: one of her texts — its diff, line by line
+  const body = text ? el("div", {}, words.map((w) => el("div", {}, w)), diffBlock(p.diff)) : words.join("\n");
   // previewed and confirmed on dev too: the dialog shows the changes and the later ones a file takes back with it
   const confirm = await askConfirm(name, t("configHistory.rollbackTitle", { when: whenOf(ts) }), {
     always: true, body, action: t("configHistory.rollbackAction"), diff: changesDiff(p.changes) });
@@ -3344,6 +3354,377 @@ async function applySection(k, s) {
   if (r) { delete sec.text[k]; delete sec.preview[k]; delete sec.loaded[k]; }
   refresh();
 }
+
+// --- the Texts view (v5.6 LUMI-369, design/v5/handoff/prototype/Texts.dc.html) ------------------------------------------
+// One instance (the switcher; prod red): her editable texts (/api/agents/<agent>/<instance>/texts, LUMI-368) — the file
+// list with each one's mark (the release's, changed here, drifted, an unsaved edit), the opened file's size, tokens and
+// their change since the release, and a full-height editor. While he types, the file's own loader checks the text and the
+// figures follow; "Diff before saving" shows what a save would change; the history strip rolls a change back. A drifted
+// file shows both differences and its three ways out. Every change is a plan: its diff in the dialog (prod: the typed
+// "prod"), then the write and the restart it needs. An unsaved edit is kept per instance and file until it is saved or
+// discarded — opening another file, another instance or another view never drops it; closing the tab asks first.
+const TEXT_CHECK_MS = 400;  // the live check waits for the typing to pause
+const tv = { instance: null, data: null, path: null, file: null, drafts: {}, live: null, strip: null, diff: null,
+             timer: null, msg: null, busy: false, nodes: {} };
+
+const textsPath = (name) => `/api/agents/${state.agent}/${name}/texts`;
+const kb = (n) => n == null ? "—" : `${(n / 1024).toFixed(1)} KB`;
+const signed = (n) => `${n < 0 ? "−" : "+"}${Math.abs(n).toLocaleString("en-US")}`;
+const sameHashes = (a, b) => !!a && !!b && a.copy === b.copy && a.base === b.base;
+
+function draftKey(path = tv.path, name = tv.instance) { return `${state.agent}|${name}|${path}`; }
+
+function textDraft() { return tv.drafts[draftKey()] || null; }
+
+function textChanged() {  // the opened file changed on the instance after the edit began: a save would write over it
+  const d = textDraft();
+  return !!(d && tv.file && !sameHashes(d.hashes, tv.file.hashes));
+}
+
+function textMark(row) {
+  return el("span", { class: `tx-mark ${row.state === "changed" ? "changed" : ""}`.trim() },
+    t(row.state === "changed" ? "texts.changedHere" : "texts.release"));
+}
+
+function textList() {
+  return el("nav", { class: "tx-list", "aria-label": t("texts.files") },
+    el("div", { class: "tx-h" }, t("texts.files")),
+    ((tv.data && tv.data.files) || []).map((f) => el("button", {
+      class: `tx-file ${f.path === tv.path ? "on" : ""} ${f.unread ? "unread" : ""}`.replace(/\s+/g, " ").trim(),
+      type: "button", "data-path": f.path, "aria-current": f.path === tv.path ? "true" : null,
+      title: f.unread ? t("texts.unread", { why: f.unread }) : null, onclick: () => openText(f.path) },
+      el("span", { class: "path" }, f.path),
+      el("span", { class: "marks" }, textMark(f),
+        f.drifted ? el("span", { class: "tx-mark drifted" }, icon("git-fork", 11), t("texts.drifted")) : "",
+        tv.drafts[draftKey(f.path)] ? el("span", { class: "tx-mark unsaved" }, t("texts.unsaved")) : "",
+        el("span", { class: "size" }, kb(f.size))))));
+}
+
+function textHead() {
+  const f = tv.file, name = tv.instance;
+  if (!f) return el("div", { class: "tx-head" }, el("span", { class: "path" }, tv.path || ""));
+  const now = textDraft() && tv.live && !tv.live.error ? tv.live : f;  // the edit's figures once it is checked
+  const own = f.state === "changed";
+  const button = (iconName, label, onclick, on) => el("button", { class: "btn btn-secondary", type: "button", onclick,
+                                                                  disabled: on && !tv.busy ? null : "" },
+                                                      icon(iconName, 13), label);
+  return el("div", { class: "tx-head" },
+    el("span", { class: "path" }, f.path), textMark(f),
+    now.tokens == null ? "" : el("span", { class: "figures" },
+      `${kb(now.size)} · ${t("texts.tokens", { n: now.tokens.toLocaleString("en-US") })}`),
+    now.tokens_change == null || (!own && !textDraft()) ? "" : el("span", { class: "tx-delta" },
+      t("texts.delta", { n: signed(now.tokens_change) })),
+    el("span", { class: "acts" },
+      button("arrow-counter-clockwise", t("texts.resetRelease"), resetText, own),
+      name === "dev" ? button("copy", t("texts.copyTo", { instance: "prod" }), copyTextToProd, own) : "",
+      button("file-arrow-down", t("texts.patch"), downloadPatch, own)),
+    el("span", { class: "use" }, t("texts.use", { use: f.use })));
+}
+
+function textNotes() {  // what stands between this file and her: Docker, an old container, a switch that is off
+  const d = tv.data || {}, f = tv.file, name = tv.instance;
+  const note = (text, tone = "warn") => el("p", { class: `tx-note ${tone}` }, icon("warning", 14), el("span", {}, text));
+  return el("div", { class: "tx-notes" },
+    d.docker ? note(t("texts.noDocker", { instance: name, error: d.docker }), "bad") : "",
+    d.mounted === false ? note(t("texts.notMounted", { instance: name }), "bad") : "",
+    d.settings_problem ? note(t("texts.settingsProblem", { instance: name, error: d.settings_problem }), "bad") : "",
+    d.deploy_busy ? note(t("settings.deployBusy")) : "",
+    f && f.unread ? note(t("texts.unread", { why: f.unread })) : "",
+    f && f.state === "changed" && f.base === null ? el("p", { class: "tx-note" }, icon("info", 14),
+      el("span", {}, t("texts.noBase")), el("button", { class: "btn btn-secondary", type: "button", onclick: keepText,
+                                                        disabled: tv.busy ? "" : null }, t("texts.compareFromNow"))) : "");
+}
+
+function driftPanel() {
+  const f = tv.file, d = textDraft();
+  if (!f || !f.drifted) return el("div", { hidden: "" });
+  const button = (label, onclick, primary) => el("button", { class: `btn ${primary ? "btn-primary" : "btn-secondary"}`,
+    type: "button", onclick, disabled: tv.busy ? "" : null }, label);
+  const column = (title, text) => el("div", { class: "col" }, el("span", { class: "t" }, title), diffBlock(text));
+  return el("div", { class: "tx-drift" },
+    el("div", { class: "line" }, icon("git-fork", 15), el("span", {}, t("texts.driftLine", { base: f.base }))),
+    el("div", { class: "cols" }, column(t("texts.releaseChanged", { release: f.release }), f.release_changed),
+      column(t("texts.yoursChanged"), f.yours_changed)),
+    el("div", { class: "acts" }, button(t("texts.takeRelease"), resetText), button(t("texts.keepMine"), keepText),
+      d && d.merge ? el("span", { class: "merging" }, t("texts.merging"))
+        : button(t("texts.mergeByHand"), mergeText, true)));
+}
+
+function historyStrip() {
+  const f = tv.file;
+  if (!f.history.length) return el("p", { class: "dim" }, t("texts.noHistory"));
+  return f.history.map((e) => el("div", { class: "tx-entry" },
+    el("span", { class: "when" }, whenOf(e.ts)), el("span", { class: "what" }, entryLabel(e)),
+    el("span", { class: "dim" }, Object.values(e.changes || {}).join(", ")),
+    el("button", { class: "btn btn-secondary", type: "button", disabled: tv.busy ? "" : null,
+                   onclick: () => rollbackText(e) }, icon("arrow-counter-clockwise", 12), t("configHistory.rollbackAction"))));
+}
+
+function textStrip() {
+  const f = tv.file, d = textDraft();
+  if (!f || !tv.strip) return el("div", { hidden: "" });
+  if (tv.strip === "history") return el("div", { class: "tx-strip" }, el("div", { class: "t" }, t("texts.history")), historyStrip());
+  if (d) {
+    return el("div", { class: "tx-strip" }, el("div", { class: "t" }, t("texts.editDiff")),
+      tv.diff === null ? el("p", { class: "dim" }, t("texts.checking"))
+        : tv.diff ? diffBlock(tv.diff) : el("p", { class: "dim" }, t("texts.noChange")));
+  }
+  return el("div", { class: "tx-strip" },
+    f.since_release ? [el("div", { class: "t" }, t("texts.sinceRelease", { release: f.release })), diffBlock(f.since_release)]
+      : el("p", { class: "dim" }, t("texts.noChange")));
+}
+
+function checkLine() {
+  const f = tv.file, d = textDraft();
+  const line = (tone, iconName, text) => el("span", { class: `tx-check ${tone}` }, icon(iconName, 14), el("span", {}, text));
+  if (textChanged()) return line("bad", "warning-circle", t("texts.changedSince", { instance: tv.instance }));
+  if (d && !tv.live) return line("", "circle-notch", t("texts.checking"));
+  if (d && tv.live.error) return line("bad", "warning-circle", t("texts.checkFailed", { error: tv.live.error }));
+  const c = d ? tv.live.check : f.check;
+  if (!c) return line("", "circle-dashed", "");
+  if (!c.ok) return line("bad", "x-circle", t("texts.checkRefused", { why: c.problems.join("; ") }));
+  if (c.warnings.length) return line("warn", "warning", t("texts.checkWarned", { found: c.found, why: c.warnings.join("; ") }));
+  return line("", "check-circle", t("texts.checkPassed", { found: c.found }));
+}
+
+function canSaveText() {  // an edit (or a merge) whose check didn't refuse it; a failed check leaves it to the server
+  const d = textDraft();
+  return !!(d && !tv.busy && tv.live && (tv.live.error || tv.live.check.ok) && !textChanged());
+}
+
+function textFoot() {
+  const f = tv.file, d = textDraft();
+  if (!f || f.text === null) return el("div", { class: "tx-foot" }, tv.msg ? textMsg() : "");
+  const strip = (id, iconName, label) => el("button", { class: `btn btn-secondary ${tv.strip === id ? "on" : ""}`.trim(),
+    type: "button", "aria-pressed": tv.strip === id ? "true" : "false", onclick: () => toggleStrip(id) }, icon(iconName, 13), label);
+  return el("div", { class: "tx-foot" }, checkLine(), tv.msg ? textMsg() : "",
+    el("span", { class: "acts" },
+      strip("history", "clock-counter-clockwise", t("texts.historyButton", { n: f.history.length })),
+      strip("diff", "git-diff", t(tv.strip === "diff" ? "texts.hideDiff" : "texts.diff")),
+      d ? el("button", { class: "btn btn-secondary", type: "button", onclick: discardText, disabled: tv.busy ? "" : null },
+        t("texts.discard")) : "",
+      el("button", { class: `btn btn-primary ${tv.instance === "prod" ? "btn-confirm-prod" : ""}`.trim(), type: "button",
+                     disabled: canSaveText() ? null : "", onclick: saveText }, icon("check", 13), t("texts.save"))));
+}
+
+function textMsg() { return el("span", { class: `tx-msg ${tv.msg.error ? "error" : ""}`.trim(), role: "status" }, tv.msg.text); }
+
+const TEXT_PARTS = { list: textList, head: textHead, notes: textNotes, drift: driftPanel, strip: textStrip, foot: textFoot };
+
+function drawTextParts() {  // all but the editor itself, so typing keeps its cursor
+  for (const [k, part] of Object.entries(TEXT_PARTS)) {
+    if (!tv.nodes[k]) return;
+    const node = part();
+    tv.nodes[k].replaceWith(node);
+    tv.nodes[k] = node;
+  }
+}
+
+function drawTexts() {
+  if (!tv.data || tv.instance !== state.instance) return;  // an action that ends after a switch draws nothing
+  const f = tv.file, d = textDraft();
+  for (const [k, part] of Object.entries(TEXT_PARTS)) tv.nodes[k] = part();
+  const n = tv.nodes;
+  let area;
+  if (!f) area = tv.msg ? "" : el("div", { class: "tx-area dim" }, t("common.loading", { view: tv.path, instance: tv.instance }));
+  else if (f.text === null) area = el("div", { class: "tx-area dim" }, t("texts.noText"));
+  else {
+    area = el("textarea", { class: "tx-area", lang: "uk", spellcheck: "false", "aria-label": t("texts.editor", { path: f.path }),
+                            readonly: tv.busy ? "" : null, oninput: (ev) => typeText(ev.target.value) });
+    area.value = d ? d.text : f.text;
+  }
+  tv.area = area;
+  $("#texts").replaceChildren(el("div", { class: "tx-layout" }, n.list,
+    el("div", { class: "tx-main" }, n.head, n.notes, n.drift, area, n.strip, n.foot)));
+}
+
+async function renderTexts() {
+  const name = state.instance;
+  if (tv.instance !== name) {
+    clearTimeout(tv.timer);
+    Object.assign(tv, { instance: name, data: null, file: null, live: null, diff: null, msg: null });
+  }
+  const data = await api(textsPath(name));
+  if (state.instance !== name) return;
+  tv.data = data;
+  if (!data.files.some((f) => f.path === tv.path)) tv.path = data.files[0].path;
+  await loadText();
+}
+
+async function loadText() {  // the opened file as the instance reads it; its unsaved edit stays as typed
+  const name = tv.instance, path = tv.path;
+  const file = await api(`${textsPath(name)}/file?path=${encodeURIComponent(path)}`);
+  if (state.instance !== name || tv.path !== path) return;
+  const d = textDraft();
+  if (d && d.own) { d.hashes = file.hashes; delete d.own; }  // the change since the edit began was made here, by its side
+  Object.assign(tv, { file, live: null, diff: null });
+  drawTexts();
+  if (d) await checkText();
+}
+
+async function openText(path) {
+  if (path === tv.path || tv.busy) return;
+  clearTimeout(tv.timer);
+  Object.assign(tv, { path, file: null, live: null, diff: null, msg: null });
+  drawTexts();
+  try { await loadText(); } catch (e) {
+    if (e.message === "401" || tv.path !== path) return;
+    tv.msg = { text: e.message, error: true };
+    drawTexts();
+  }
+}
+
+function typeText(text) {
+  const key = draftKey(), was = tv.drafts[key];
+  if (text === tv.file.text && !(was && was.merge)) delete tv.drafts[key];
+  else tv.drafts[key] = { text, merge: !!(was && was.merge), hashes: was ? was.hashes : tv.file.hashes };
+  Object.assign(tv, { live: null, diff: null, msg: null });
+  drawTextParts();
+  clearTimeout(tv.timer);
+  if (tv.drafts[key]) tv.timer = setTimeout(() => { checkText(); }, TEXT_CHECK_MS);
+}
+
+async function checkText() {  // the edit through its loader's check (and its diff, while the strip shows it)
+  const key = draftKey(), d = tv.drafts[key], path = tv.path, base = textsPath(tv.instance);
+  if (!d) return;
+  const { text, merge } = d;
+  const post = (what, body) => api(`${base}/${what}`, { method: "POST", body: JSON.stringify({ path, text, ...body }) });
+  let live, diff = null;
+  try {
+    live = await post("check", {});
+    if (tv.strip === "diff") diff = (await post("save", { merge, preview: true })).diff;
+  } catch (e) {
+    if (e.message === "401") return;
+    live = { error: e.message };
+  }
+  const now = tv.drafts[key];
+  if (draftKey() !== key || !now || now.text !== text || !tv.file) return;  // typed on, or another file: a newer check follows
+  Object.assign(tv, { live, diff });
+  drawTextParts();
+}
+
+function toggleStrip(id) {
+  tv.strip = tv.strip === id ? null : id;
+  drawTextParts();
+  return tv.strip === "diff" && textDraft() ? checkText() : null;
+}
+
+function discardText() {
+  clearTimeout(tv.timer);
+  delete tv.drafts[draftKey()];
+  Object.assign(tv, { live: null, diff: null, msg: null });
+  drawTexts();
+}
+
+function mergeText() {  // the editor becomes the merge: its save also takes the release's text as the new base
+  const d = textDraft();
+  tv.drafts[draftKey()] = { text: d ? d.text : tv.file.text, merge: true, hashes: d ? d.hashes : tv.file.hashes };
+  Object.assign(tv, { live: null, diff: null, msg: null });
+  drawTexts();
+  if (tv.area.focus) tv.area.focus();
+  return checkText();
+}
+
+// A plan (save, reset, keep, copy to prod, a rollback): its preview → the dialog with the notes and the diff, on dev too
+// (prod: the typed "prod") → the write with the previewed hashes → the view again. The answer stays under the editor.
+async function textPlan({ what, target, path, previewPath, body, title, action, lead, expect, done }) {
+  if (tv.busy) return;
+  const key = draftKey();
+  const say = (text, error = false) => {
+    setAction(text, error);
+    if (draftKey() === key) tv.msg = { text, error };
+  };
+  tv.busy = true;
+  tv.msg = null;
+  drawTexts();
+  try {
+    let p;
+    try {
+      p = await api(previewPath || path, { method: "POST", body: JSON.stringify({ ...body, preview: true }) });
+    } catch (e) {
+      if (e.message !== "401") say(t("actions.refused", { what, error: e.message }), true);
+      return;
+    }
+    if (!p.ok) { say(t("actions.refused", { what, error: (p.problems || []).join("; ") }), true); return; }
+    if (expect && !sameHashes(expect, p.hashes)) {
+      say(t("actions.refused", { what, error: t("texts.changedSince", { instance: target }) }), true);
+      return;
+    }
+    const confirm = await askConfirm(target, title, { always: true, action,
+      body: el("div", {}, (p.notes || []).map((n) => el("div", { class: "ed-note" }, n)), lead ? el("div", {}, lead) : "",
+               p.restart ? el("div", {}, t("texts.restarts", { instance: target })) : "", p.diff ? diffBlock(p.diff) : "") });
+    if (confirm === null) { say(t("actions.cancelled", { what }), true); return; }
+    const r = await runWrite(what, () => api(path, { method: "POST", body: JSON.stringify({ ...body, hashes: p.hashes, confirm }) }));
+    if (!r) { say((state.lastAction && state.lastAction.text) || "", true); return; }
+    if (done) done(tv.drafts[key]);
+    say(t("actions.done", { what, restarted: restartedText(r) }));
+    if (state.view === "texts") await renderTexts().catch((e) => say(e.message, true));
+  } finally {
+    tv.busy = false;
+    drawTexts();
+  }
+}
+
+function dropDraft(key) { return () => { delete tv.drafts[key]; }; }
+
+function unsavedNote() { return textDraft() ? ` ${t("texts.dropsEdit")}` : ""; }
+
+function saveText() {
+  const d = textDraft(), name = tv.instance, path = tv.path;
+  if (!d) return null;
+  const what = t("texts.whatSave", { path, instance: name });
+  return textPlan({ what, target: name, path: `${textsPath(name)}/save`, body: { path, text: d.text, merge: d.merge },
+                    title: `${sentence(what)}?`, action: t("texts.save"), lead: t("texts.saveBody", { instance: name }),
+                    expect: d.hashes, done: dropDraft(draftKey()) });
+}
+
+function resetText() {  // also a drifted file's "take the release"
+  const name = tv.instance, path = tv.path;
+  const what = t("texts.whatReset", { path, instance: name });
+  return textPlan({ what, target: name, path: `${textsPath(name)}/reset`, body: { path }, title: `${sentence(what)}?`,
+                    action: t("texts.resetAction"), lead: t("texts.resetBody") + unsavedNote(), done: dropDraft(draftKey()) });
+}
+
+function keepText() {
+  const name = tv.instance, path = tv.path;
+  const what = t("texts.whatKeep", { path, instance: name });
+  return textPlan({ what, target: name, path: `${textsPath(name)}/keep`, body: { path }, title: `${sentence(what)}?`,
+                    action: t("texts.keepMine"), lead: t("texts.keepBody", { release: tv.file.release }),
+                    done: (d) => { if (d) d.own = true; } });
+}
+
+function copyTextToProd() {  // dev's saved copy → prod: prod's plan, prod's typed "prod"
+  const path = tv.path;
+  const what = t("texts.whatCopy", { path });
+  return textPlan({ what, target: "prod", path: `${textsPath("dev")}/copy`, body: { path }, title: `${sentence(what)}?`,
+                    action: t("texts.copyTo", { instance: "prod" }),
+                    lead: t("texts.copyBody") + (textDraft() ? ` ${t("texts.copyUnsaved")}` : "") });
+}
+
+function rollbackText(e) {
+  const name = tv.instance, base = `/api/history/${name}/${e.ts}`;
+  const what = t("actions.rollback", { when: whenOf(e.ts), instance: name });
+  return textPlan({ what, target: name, path: `${base}/rollback`, previewPath: `${base}/preview`, body: {},
+                    title: t("configHistory.rollbackTitle", { when: whenOf(e.ts) }), action: t("configHistory.rollbackAction"),
+                    lead: t("texts.rollbackBody") + unsavedNote(), done: dropDraft(draftKey()) });
+}
+
+async function downloadPatch() {  // fetched with the token, saved as a blob, like the logs
+  const resp = await fetch(`${textsPath(tv.instance)}/patch?path=${encodeURIComponent(tv.path)}`,
+                           { headers: { Authorization: `Bearer ${state.token}` } }).catch(() => null);
+  if (resp && resp.status === 401) { logout(t("signin.refused")); return; }
+  if (!resp || !resp.ok) { showToast(t("texts.patchFailed"), "bad"); return; }
+  const name = (/filename="([^"]+)"/.exec(resp.headers.get("Content-Disposition") || "") || [])[1] || "lumi-text.patch";
+  const url = URL.createObjectURL(await resp.blob());
+  const a = el("a", { href: url, download: name });
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(t("texts.patchSaved", { name }));
+}
+
+window.addEventListener("beforeunload", (ev) => {  // the browser asks before a reload or a closed tab drops an edit
+  if (Object.keys(tv.drafts).length) { ev.preventDefault(); ev.returnValue = ""; }
+});
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------
 // One instance (the switcher; prod red): her timetable as rows (/api/agents/<agent>/<instance>/schedule, LUMI-363) —
