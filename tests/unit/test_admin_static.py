@@ -931,6 +931,14 @@ N.prototype.replaceWith = function (x) { const p = this.parent, i = p.children.i
 Object.defineProperty(N.prototype, "classList", { get() { const self = this; return { toggle(c, on) {
   const s = new Set(self.className.split(" ").filter(Boolean)); if (on) s.add(c); else s.delete(c);
   self.className = [...s].join(" "); } }; } });
+N.prototype.querySelectorAll = function (sel) {
+  return this.all().slice(1).filter((n) => (n.className || "").split(" ").includes(sel.slice(1)));
+};
+N.prototype.focus = function () { document.activeElement = this; };
+Object.defineProperty(N.prototype, "isConnected", { get() {
+  let n = this;
+  for (; n.parent; n = n.parent) if (!n.parent.children.includes(n)) return false;
+  return n === SECTION; } });
 """
 
 
@@ -2457,7 +2465,7 @@ const api = async (path, opts = {}) => {
   if (/^\\/api\\/settings\\/\\w+\\/apply$/.test(path)) return A.settings_apply;
   throw new Error(`unexpected ${path}`);
 };
-""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "toggleSwitch", "plural", "diffBlock")
+""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "toggleSwitch", "plural", "diffLines", "diffBlock")
             + shared + run_write + _schedule_section()
             + """
 const all = () => SECTION.all();
@@ -2511,7 +2519,7 @@ const api = async (path, opts = {}) => {
   }
   throw new Error(`unexpected ${path}`);
 };
-""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "diffBlock", "previewBlock", "mergedView")
+""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "diffLines", "diffBlock", "previewBlock", "mergedView")
         + "".join("async " + _whole(n) for n in ("sectionCard", "previewSection", "applySection")) + shared
         + js[js.index("async function runWrite("):js.index("\n}\n", js.index("async function runWrite(")) + 3] + """
 const area = (card) => card.all().find((n) => n.tag === "textarea");
@@ -3057,13 +3065,14 @@ const state = { view: "texts", instance: "dev", agent: "lili", token: "TOKEN-XYZ
 const SECTION = new N("section"), calls = [], dialogs = [], toasts = [], leaving = {};
 const $ = (sel) => sel === "#texts" ? SECTION : null;
 const window = { addEventListener: (k, f) => { leaving[k] = f; } };
-let CONFIRM, CHECK = "check good", PREVIEW = null, MOVED = null, HOLD = null;
+let CONFIRM, CHECK = "check good", PREVIEW = null, MOVED = null, HOLD = null, FAIL = null;  // FAIL: a path that throws
 const showToast = (m, tone) => toasts.push([m, tone || "ok"]);
 const confirmDialog = async (o) => { dialogs.push({ instance: o.instance, title: o.title, action: o.action,
   body: o.body.textContent.replace(/\\s+/g, " ").trim() }); return CONFIRM; };
 const api = async (path, opts = {}) => {
   const body = opts.body ? JSON.parse(opts.body) : null;
   calls.push({ path, method: opts.method || "GET", body });
+  if (FAIL && FAIL(path, body)) throw new Error("Failed to fetch");
   const m = /^\\/api\\/agents\\/lili\\/(\\w+)\\/texts(?:\\/(\\w+))?(?:\\?path=(.*))?$/.exec(path);
   if (m && !m[2]) return A[`list ${m[1]}`];
   if (m && m[2] === "file") {
@@ -3077,7 +3086,7 @@ const api = async (path, opts = {}) => {
   if (m || path.endsWith("/rollback")) return A.save;
   throw new Error(`unexpected ${path}`);
 };
-""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "diffBlock", "whenOf")
+""" + _view_helpers("t", "el", "askConfirm", "setAction", "actionLine", "diffLines", "diffBlock", "whenOf")
             + shared + run_write + _texts_section()
             + """
 const all = () => SECTION.all();
@@ -3089,7 +3098,7 @@ const on = (text) => { const b = button(text); return b ? !("disabled" in b.attr
 const click = (text) => { if (!on(text)) throw new Error(`no active button "${text}"`); return button(text).on.click(); };
 const file = (path) => all().find((n) => n.attrs["data-path"] === path);
 const area = () => all().find((n) => n.tag === "textarea");
-const type = (text) => area().on.input({ target: { value: text } });
+const type = (text) => { area().value = text; return area().on.input({ target: area() }); };  // as the browser does
 const pause = () => new Promise((r) => setTimeout(r, TEXT_CHECK_MS + 40));
 const posts = () => calls.splice(0).filter((c) => c.method === "POST").map((c) => [c.path, c.body]);
 """ + body)
@@ -3198,19 +3207,22 @@ def test_v5_6_a_refused_check_says_why_and_turns_save_off_and_a_file_changed_mea
   await file("{NUDGES}").on.click();
   type(A.good); await pause();
   posts();
-  A.save_preview.hashes = {{ copy: "someone else's", base: "x" }};
-  await click("Save");
+  A.save_preview.hashes = MOVED = {{ copy: "someone else's", base: "x", release: "y" }};
+  await click("Save");  // refused: the file is read again, the edit kept
   out.race = {{ posts: posts(), msg: texts("tx-msg"), dialogs: dialogs.length, kept: area().value === A.good }};
-  MOVED = {{ copy: "someone else's", base: "x" }};
-  await renderTexts();
   out.moved = {{ check: texts("tx-check"), save: on("Save"), kept: area().value === A.good }};
+  await click("Discard the edit");
+  type(A.good); await pause();
+  out.anew = {{ check: texts("tx-check"), save: on("Save") }};  // started from the new text: it can be saved
 """)
     assert "can't be saved" in got["four"]["check"][0] and "no level 5" in got["four"]["check"][0]
     assert got["four"]["save"] is False and got["discarded"] == {"text": True, "discard": None}
-    assert len(got["race"]["posts"]) == 1 and got["race"]["dialogs"] == 0 and got["race"]["kept"] is True
+    assert [c[0].split("/")[-1] for c in got["race"]["posts"]] == ["save", "check"]  # the preview, never the write
+    assert got["race"]["dialogs"] == 0 and got["race"]["kept"] is True
     assert "changed on dev after you began editing" in got["race"]["msg"][0]
     assert "after you began editing" in got["moved"]["check"][0]
     assert got["moved"]["save"] is False and got["moved"]["kept"] is True
+    assert got["anew"]["save"] is True and "after you began editing" not in got["anew"]["check"][0]
 
 
 def test_v5_6_drift_the_copy_to_prod_the_rollback_and_a_save_on_prod_each_send_their_plan(tmp_path):
@@ -3259,6 +3271,230 @@ def test_v5_6_a_file_that_answers_after_another_was_opened_draws_nothing(tmp_pat
   out.head = texts("tx-head")[0];
 """)
     assert got["head"].startswith(CLOSENESS)
+
+
+def test_v5_6_review_typing_and_a_plan_leave_the_editor_and_the_scroll_where_they_are(tmp_path):
+    """Code review #9, #10: each key rebuilt the drift panel, the list and the strip (their scroll back at the top), and
+    each plan made a new editor (the cursor, the scroll and the focus lost)."""
+    _answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  await click("Diff before saving");
+  const editor = area(), drift = byClass(all(), "tx-drift")[0], list = byClass(all(), "tx-list")[0];
+  type(A.good); await pause();
+  const strip = () => byClass(all(), "tx-strip")[0];
+  out.diff = words(strip()); strip().scrollTop = 40;
+  const node = strip();
+  type(A.good + "x");
+  out.typed = {{ editor: area() === editor, drift: byClass(all(), "tx-drift")[0] === drift, list: byClass(all(), "tx-list")[0] === list,
+                 strip: strip() === node, dimmed: node.className, still: words(node) === out.diff,
+                 unsaved: words(file("{NUDGES}")).includes("unsaved") }};
+  await pause();
+  out.after = {{ top: strip().scrollTop, cls: strip().className }};
+  byClass(all(), "tx-drift")[0].querySelectorAll(".al-diff")[1].scrollTop = 25;
+  CONFIRM = null; const value = area().value;
+  const saving = click("Save");
+  out.during = area().readOnly;
+  await saving;
+  out.plan = {{ editor: area() === editor, value: area().value === value, readOnly: area().readOnly,
+                focus: document.activeElement === editor,
+                tops: byClass(all(), "tx-drift")[0].querySelectorAll(".al-diff").map((n) => n.scrollTop || 0) }};
+  type(A["dev {NUDGES}"].text);
+  out.undone = {{ unsaved: words(file("{NUDGES}")).includes("unsaved"), strip: words(strip()).startsWith("This copy against") }};
+""")
+    assert got["typed"] == {"editor": True, "drift": True, "list": True, "strip": True, "dimmed": "tx-strip stale",
+                            "still": True, "unsaved": True}
+    assert got["after"] == {"top": 40, "cls": "tx-strip"}
+    assert got["during"] is True
+    assert got["plan"] == {"editor": True, "value": True, "readOnly": False, "focus": True, "tops": [0, 25]}
+    assert got["undone"] == {"unsaved": False, "strip": True}
+
+
+def test_v5_6_review_keep_mine_moves_only_an_edit_made_over_the_text_it_was_shown_for(tmp_path):
+    """Code review #6, #1, #19: "Keep mine" took away the page's guard against a change made elsewhere; it was planned
+    over a release the page hadn't shown; and a merge begun and not typed in stayed as an edit equal to the text."""
+    _answers, got = _texts_eval(tmp_path, f"""
+  const key = "lili|dev|{NUDGES}", mine = A["dev {NUDGES}"].hashes, after = A.keep_preview.after;
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  await click("Merge by hand");
+  await click("Keep mine"); out.empty = key in tv.drafts;
+  type(A.good); await pause();
+  const real = A["dev {NUDGES}"];
+  A["dev {NUDGES}"] = {{ ...real, hashes: after }};  // what the write made of it
+  await click("Keep mine");
+  out.moved = {{ hashes: sameHashes(tv.drafts[key].hashes, after), save: on("Save"), merge: tv.drafts[key].merge }};
+  tv.drafts[key].hashes = {{ copy: "before another tab's change", base: "b", release: "r" }};
+  A.keep_preview.hashes = after;
+  await click("Keep mine");
+  out.other = {{ hashes: tv.drafts[key].hashes.copy, save: on("Save"), check: texts("tx-check")[0] }};
+  posts(); dialogs.length = 0;
+  A.keep_preview.hashes = {{ ...mine, release: "one that landed a second ago" }};
+  await click("Keep mine");
+  out.landed = {{ posts: posts().map((c) => c[0].split("/").at(-1)), dialogs: dialogs.length, msg: texts("tx-msg")[0] }};
+""")
+    assert got["empty"] is False
+    assert got["moved"] == {"hashes": True, "save": True, "merge": False}
+    assert got["other"]["hashes"] == "before another tab's change" and got["other"]["save"] is False
+    assert "after you began editing" in got["other"]["check"]
+    assert got["landed"]["posts"] == ["keep", "check"] and got["landed"]["dialogs"] == 0  # the preview, then the re-read
+    assert "its release changed" in got["landed"]["msg"]
+
+
+def test_v5_6_review_a_save_whose_reread_fails_is_still_a_save_and_the_file_opens_again(tmp_path):
+    """Code review #8, #14: the read's failure took the place of "done", with the old text in the editor; and a file whose
+    read failed couldn't be opened from its own button."""
+    _answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  type(A.good); await pause();
+  let written = false; const was = showToast;
+  FAIL = (path, body) => {{ if (body && !body.preview && path.endsWith("/save")) written = true; return written && !body; }};
+  await click("Save");
+  out.saved = {{ msg: texts("tx-msg")[0], cls: byClass(all(), "tx-msg")[0].className, editor: !!area(), drafts: Object.keys(tv.drafts) }};
+  FAIL = null;
+  await file("{NUDGES}").on.click();
+  out.again = !!area() && !texts("tx-msg").length;
+  FAIL = (path) => path.includes("closeness");
+  await file("{CLOSENESS}").on.click();
+  out.failed = {{ msg: texts("tx-msg")[0], loading: texts("tx-area") }};
+  FAIL = null;
+  await file("{CLOSENESS}").on.click();
+  out.opened = area().value === A["dev {CLOSENESS}"].text;
+""")
+    assert "done" in got["saved"]["msg"] and "couldn't be read again (Failed to fetch)" in got["saved"]["msg"]
+    assert got["saved"]["cls"] == "tx-msg" and got["saved"]["editor"] is False and got["saved"]["drafts"] == []
+    assert got["again"] is True and got["opened"] is True
+    assert got["failed"] == {"msg": "Failed to fetch", "loading": []}
+
+
+def test_v5_6_review_without_docker_a_draft_is_kept_in_sight_and_nothing_false_is_said(tmp_path):
+    """Code review #15: "no changes" for a changed copy, a draft hidden, and a failed difference that dropped the check's
+    own refusal. And a copy the server doesn't use says so (#2, #5)."""
+    answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  await click("Diff before saving");
+  type(A.good); await pause();
+  const real = A["dev {NUDGES}"], none = {{ release: null, since_release: null, release_changed: null, yours_changed: null,
+                                            drifted: false, tokens_change: null, size_change: null }};
+  FAIL = (path, body) => !!body && path.endsWith("/save"); CHECK = "check four";
+  type(A.good + "!"); await pause();
+  out.check = {{ line: texts("tx-check")[0], save: on("Save"), strip: texts("tx-strip")[0] }};
+  CHECK = "check good";
+  A["dev {NUDGES}"] = {{ ...real, ...none, text: null, hashes: {{ ...real.hashes, release: "none" }} }};
+  await renderTexts(); await pause();
+  out.draft = {{ shown: area().value === A.good + "!", save: on("Save"), discard: on("Discard the edit"),
+                 changed: texts("tx-check")[0].includes("after you began") }};
+  await click("Discard the edit");
+  out.nothing = texts("tx-area");
+  A["dev {NUDGES}"] = {{ ...real, ...none, hashes: {{ ...real.hashes, release: "none" }} }};
+  await renderTexts();
+  out.strip = texts("tx-strip")[0];
+  FAIL = null; type(A.good); await pause();
+  A["dev {NUDGES}"] = real;
+  await renderTexts(); await pause();
+  out.back = on("Save");  // begun while Docker was silent, over the same copy: nothing was changed meanwhile
+  const row = A["list dev"].files.find((f) => f.path === "{CLOSENESS}");
+  row.state = "unreadable"; row.broken = "it can't be read";
+  A["dev {CLOSENESS}"] = {{ ...A["dev {CLOSENESS}"], state: "unreadable", broken: "it can't be read" }};
+  await renderTexts(); await file("{CLOSENESS}").on.click();
+  out.broken = {{ row: words(file("{CLOSENESS}")), note: texts("tx-note"), reset: on("Reset"), patch: on("Download") }};
+""")
+    assert "can't be saved" in got["check"]["line"] and got["check"]["save"] is False
+    assert "The difference didn't come — Failed to fetch" in got["check"]["strip"]
+    assert got["draft"] == {"shown": True, "save": False, "discard": True, "changed": False}
+    assert got["nothing"] == ["The release's text can't be read now, so there is nothing to edit."]
+    assert "nothing to compare" in got["strip"] and "no changes" not in got["strip"]
+    assert got["back"] is True
+    assert "not used" in got["broken"]["row"] and got["broken"]["reset"] is True and got["broken"]["patch"] is False
+    assert any("This copy isn't used — it can't be read" in n for n in got["broken"]["note"])
+
+
+def test_v5_6_review_a_plan_that_fails_after_a_switch_says_so_and_an_older_read_draws_nothing(tmp_path):
+    """Code review #16: the failure was said nowhere, or under the other instance's file."""
+    _answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  type(A.good); await pause();
+  let free; const gate = new Promise((r) => {{ free = r; }}), dialog = confirmDialog;
+  FAIL = (path, body) => !!body && !body.preview && path.endsWith("/save");
+  CONFIRM = gate;  // the dialog is open while the page goes to prod
+  const saving = click("Save");
+  await pause();
+  state.instance = "prod"; await renderTexts();
+  free(undefined); await saving;
+  out.plan = {{ toasts: toasts.filter((x) => x[1] === "bad"), prod: texts("tx-msg"), kept: Object.keys(tv.drafts) }};
+  FAIL = null; state.instance = "dev"; await renderTexts();
+  let first; HOLD = new Promise((r) => {{ first = r; }});
+  const slow = loadText(); HOLD = null;
+  await loadText();
+  A["dev {NUDGES}"] = {{ ...A["dev {NUDGES}"], text: "an older answer" }};
+  first(); await slow;
+  out.older = tv.file.text === "an older answer";
+""")
+    assert len(got["plan"]["toasts"]) == 1 and "refused" in got["plan"]["toasts"][0][0]
+    assert got["plan"]["prod"] == [] and got["plan"]["kept"] == [f"lili|dev|{NUDGES}"]
+    assert got["older"] is False
+
+
+def test_v5_6_review_a_save_of_the_releases_own_text_says_one_thing(tmp_path):
+    """Code review #19: "the copy is removed" and "written as dev's own copy" in one dialog."""
+    _answers, got = _texts_eval(tmp_path, f"""
+  tv.path = "{NUDGES}";
+  await renderTexts();
+  type(A.good); await pause();
+  A.save_preview = {{ ...A.save_preview, notes: ["the text equals the release's — the copy is removed"],
+                      after: {{ ...A.save_preview.after, copy: "none" }} }};
+  await click("Save");
+  out.body = dialogs[0].body;
+""")
+    assert "the copy is removed" in got["body"] and "own copy" not in got["body"]
+
+
+def test_v5_6_review_the_sign_out_stops_the_waiting_check():
+    js = _js()
+    assert "clearTimeout(tv.timer);" in js[js.index("function logout("):js.index('$("#login-form")')]
+
+
+def test_v5_6_review_a_diff_keeps_a_removed_line_that_begins_with_two_dashes():
+    """Code review #13: "-- note" removed is "--- note" in a diff, and it was taken for a file's name."""
+    import json
+
+    from admin.texts import diff
+
+    a, b = "один\n-- нотатка\n++ x\nтри\n", "один\n++ y\nтри\n"
+    two = diff(a, b, "x (now)", "x (after)") + diff("a\n", "b", "y (now)", "y (after)")
+    got = _node_eval(_whole("diffLines") + f"console.log(JSON.stringify(diffLines({json.dumps(two)})));")
+    assert got == [" один", "--- нотатка", "-++ x", "+++ y", " три", "-a", "+b", "\\ No newline at end of file", ""]
+
+
+def test_v5_6_review_a_late_failure_of_one_instance_leaves_the_others_page(tmp_path):
+    """Code review #11: dev's request failed after the switch, and its error replaced prod's page."""
+    got = _node_eval(FAKE_DOM + LOG_DOM + """
+const state = { view: "prompt", instance: "dev" }, SECTION = new N("section"), out = {};
+const $ = () => SECTION, t = (k) => k;
+document.querySelectorAll = () => [SECTION];
+const viewDef = () => ({ id: "prompt", label: "p", section: "prompt" }), stopFollow = () => {}, closeRule = () => {}, alv = {}, BODY = {};
+const instanceInfo = () => ({ up: true }), loadingState = () => new N("loading"), errorState = () => new N("error");
+let fail;
+const VIEWS = { prompt: async () => {
+  if (state.instance === "dev") await new Promise((_, no) => { fail = no; });
+  SECTION.replaceChildren(new N("page"));
+} };
+async """ + _whole("renderView") + """
+(async () => {
+  const slow = renderView(true);
+  state.instance = "prod"; await renderView(true);
+  fail(new Error("timeout")); await slow;
+  out.switched = SECTION.children.map((n) => n.tag);
+  state.instance = "dev";
+  const here = renderView(true); fail(new Error("timeout")); await here;
+  out.here = SECTION.children.map((n) => n.tag);
+  console.log(JSON.stringify(out));
+})();
+""")
+    assert got == {"switched": ["page"], "here": ["error"]}
 
 
 def test_v5_6_the_texts_view_is_in_the_rail_and_its_strings_and_icons_exist():
@@ -3336,7 +3572,7 @@ const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
 const texts = (c) => byClass(c).map(words);
 const button = (text) => all().find((n) => n.tag === "button" && words(n).startsWith(text));
 const nodes = (c) => byClass(c)[0].children.filter((n) => n instanceof N);  // without the empty text nodes
-const pre = (id) => all().find((n) => n.attrs.id === id).all().find((n) => n.tag === "pre").textContent;
+const pre = (name) => all().find((n) => n.attrs["data-name"] === name).all().find((n) => n.tag === "pre").textContent;
 const out = {};
 (async () => {
 """ + body + """
@@ -3351,21 +3587,20 @@ def test_v5_6_the_prompt_view_shows_the_turn_its_sections_and_the_split_between_
     served, got = _prompt_eval(tmp_path, """
   await renderPrompt();
   Object.assign(out, { strip: texts("cell"), turn: texts("pr-turn")[0], outline: nodes("pr-outline").map(words),
-    body: nodes("pr-body").map((n) => n.attrs.id || n.className), split: texts("pr-split"), calls,
-    figures: texts("figures"), folded: pre("pr-canon"), facts: pre("pr-facts"), more: words(button("Show the remaining")),
+    body: nodes("pr-body").map((n) => n.attrs["data-name"] || n.attrs.id || n.className), split: texts("pr-split"), calls,
+    figures: texts("figures"), folded: pre("canon"), facts: pre("facts"), more: words(button("Show the remaining")),
     roles: texts("role"), msg: words(byClass("pr-msg").at(-1)), html: words(SECTION) });
   button("The canon").on.click(); out.jumps = jumps;
-  button("Show the remaining").on.click(); out.canon = pre("pr-canon");
+  button("Show the remaining").on.click(); out.canon = pre("canon");
   button("Show 3 earlier").on.click(); out.all = texts("role").length;
-  await renderPrompt(); out.kept = pre("pr-canon") === out.canon;
+  await renderPrompt(); out.kept = pre("canon") === out.canon;
   A.turn = { ...A.turn, prompt: { ...A.turn.prompt, at: "2026-11-10T15:10:00+00:00" } };  // the next turn
-  await renderPrompt(); out.refolded = pre("pr-canon") === out.folded;
+  await renderPrompt(); out.refolded = pre("canon") === out.folded;
 """)
     names = [s["name"] for s in served["sections"]]
     first_new = next(i for i, s in enumerate(served["sections"]) if not s["cached"])
     assert 0 < first_new < len(names)
-    assert got["body"] == [*[f"pr-{n}" for n in names[:first_new]], "pr-split", *[f"pr-{n}" for n in names[first_new:]],
-                           "pr-messages"]
+    assert got["body"] == [*names[:first_new], "pr-split", *names[first_new:], "pr-messages"]
     assert got["outline"][1 + first_new] == "cache split" and got["outline"][1].startswith("The canon")
     assert len(got["split"]) == 1 and "20,000 tokens read, 300 written" in got["split"][0]
     assert [c.split()[-1] for c in got["strip"][:4]] == ["1,200", "20,000", "300", "500"]
@@ -3375,7 +3610,7 @@ def test_v5_6_the_prompt_view_shows_the_turn_its_sections_and_the_split_between_
     assert canon.startswith(got["folded"]) and 800 < len(got["folded"]) <= 1600 and got["canon"] == canon
     assert "tokens" in got["figures"][0] and got["facts"] == next(s["text"] for s in served["sections"] if s["name"] == "facts")
     assert len(got["roles"]) == 6 and got["all"] == 9 and got["msg"].endswith("[1 image]")
-    assert got["jumps"] == [["#pr-canon", True]] and got["kept"] is True and got["refolded"] is True
+    assert got["jumps"] == [["#pr-0", True]] and got["kept"] is True and got["refolded"] is True
     assert got["calls"][0] == "/api/agents/lili/dev/prompt" and "TOKEN-XYZ" not in got["html"]
 
 
@@ -3394,6 +3629,29 @@ def test_v5_6_both_copies_are_the_exact_text_folded_parts_included_and_a_refusal
     assert got["done"] == [f"Copied — {len(system.encode()) / 1024:.1f} KB"]
     assert got["doneAll"] == [f"Copied — {len(got['whole'].encode()) / 1024:.1f} KB"]
     assert got["after"] == [] and got["refused"] == [] and [t[1] for t in got["toasts"]] == ["bad"]
+
+
+def test_v5_6_review_a_cut_prompt_says_so_when_copied_and_folding_never_splits_a_character(tmp_path):
+    """Code review #17, #18: the copy of a prompt the server cut looked whole; folding at a fixed length cut an emoji in
+    two; and two sections of one name both led to the first."""
+    _served, got = _prompt_eval(tmp_path, """
+  const p = A.turn.prompt, [first, ...rest] = p.sections;
+  const emoji = "x".repeat(PROMPT_FOLD - 1) + "🌊".repeat(40);
+  A.turn = { ...A.turn, prompt: { ...p, sections: [{ ...first, text: emoji }, { ...first, text: "друга" }, ...rest],
+                                  messages: p.messages.map((m, i) => ({ ...m, cut: i === 1 })) } };
+  await renderPrompt();
+  out.fold = pre("canon").length;
+  byClass("pr-link")[1].on.click(); out.jumps = jumps;
+  await button("Copy the system part").on.click(); out.system = texts("done")[0];
+  await button("Copy the whole prompt").on.click(); out.whole = texts("done")[0];
+  A.turn = { ...A.turn, prompt: { ...p, sections: [], cache: false } };
+  await renderPrompt();
+  out.empty = ["Copy the system part", "Copied", "Copy the whole prompt"].map((x) => button(x) && "disabled" in button(x).attrs);
+""")
+    assert got["fold"] == 1599  # one unit less: the emoji stays whole, in the part to be shown
+    assert got["jumps"] == [["#pr-1", True]]
+    assert "left out" not in got["system"] and "the rest is left out" in got["whole"]
+    assert got["empty"][0] is True and got["empty"][2] is not True
 
 
 def test_v5_6_the_prompt_view_without_a_turn_an_older_server_one_down_and_a_turn_still_running(tmp_path):

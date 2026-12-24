@@ -1177,7 +1177,7 @@
     "checkRefused": "can't be saved — {why}",
     "checkFailed": "the check didn't answer — {error}",
     "checking": "checking…",
-    "changedSince": "this file changed on {instance} after you began editing — copy your text, discard the edit and start from the new one",
+    "changedSince": "this file or its release changed on {instance} after you began editing — copy your text, discard the edit and start from the new one",
     "editor": "The text of {path}",
     "noText": "The release's text can't be read now, so there is nothing to edit.",
     "noDocker": "Docker can't give {instance}'s release texts ({error}) — nothing can be saved until it answers.",
@@ -1215,7 +1215,12 @@
     "whatKeep": "keep {path} on {instance}",
     "whatCopy": "copy {path} from dev to prod",
     "patchFailed": "The patch couldn't be downloaded.",
-    "patchSaved": "Saved {name}"
+    "patchSaved": "Saved {name}",
+    "notUsed": "not used",
+    "broken": "This copy isn't used — {why}. The release's text is read instead.",
+    "noReleaseDiff": "The release's text can't be read now, so there is nothing to compare this copy with.",
+    "diffFailed": "The difference didn't come — {error}",
+    "notReread": "the file couldn't be read again ({error}) — open it from the list"
   },
   "prompt": {
     "counts": {
@@ -1271,7 +1276,8 @@
       "closeness": "The closeness level",
       "thoughts": "Her recent thoughts",
       "style": "The style"
-    }
+    },
+    "copiedCut": "Copied — {size}; the rest is left out, over 1 MB"
   },
   "actions": {
     "running": "{what} …",

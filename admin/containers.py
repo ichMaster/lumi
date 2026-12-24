@@ -42,6 +42,7 @@ EVENTS = ("start", "stop", "die", "restart")  # v5.4: the container events the a
 EVENTS_MAX = 5000  # the most events one read keeps
 APP_ROOT = "/app"  # v5.6: where an instance's image keeps the code (Dockerfile)
 OVERLAY_MOUNT = "/settings/authored"  # v5.6: deploy/compose/compose.yaml — the instance's copies of her texts
+OVERLAY_CODE = "core/authored.py"  # v5.6: the code that reads them — an image without it ignores the mount
 RELEASE_FILE_MAX = 1_000_000
 TEXTS_KEPT = 200  # the texts of past containers go once this many are kept
 
@@ -276,6 +277,7 @@ class DockerRunner:
         self.clock = clock
         self.panel_project = panel_project
         self._texts: dict[tuple[str, str], str] = {}  # v5.6: (container id, path) → the image's text
+        self._overlay: dict[str, bool] = {}  # v5.6: container id → whether its code reads her texts' copies
 
     def _found(self, project: str, services: tuple[str, ...]) -> dict[str, dict]:
         filters = urllib.parse.quote(json.dumps({"label": [f"com.docker.compose.project={project}"]}))
@@ -403,11 +405,23 @@ class DockerRunner:
 
     def image(self, instance: str) -> dict:
         """v5.6 (LUMI-368): the instance's server container — its image's name (``v5.6.0``) and whether it mounts the
-        overlay of her texts (an older compose file doesn't). An ``OSError`` when Docker can't say."""
-        ins = self.api.json(f"/containers/{self._server(instance)['Id']}/json")
+        overlay of her texts **and** its code reads it: an older compose file has no mount, and an older image ignores
+        one (a rollback before v5.6 under the new compose file). An ``OSError`` when Docker can't say."""
+        cid = self._server(instance)["Id"]
+        ins = self.api.json(f"/containers/{cid}/json")
         labels = (ins.get("Config") or {}).get("Labels") or {}
-        return {"release": str(labels.get("io.lumi.build") or "?"),
-                "mounted": any((m or {}).get("Destination") == OVERLAY_MOUNT for m in ins.get("Mounts") or [])}
+        mounted = any((m or {}).get("Destination") == OVERLAY_MOUNT for m in ins.get("Mounts") or [])
+        return {"release": str(labels.get("io.lumi.build") or "?"), "mounted": mounted and self._reads_overlay(cid)}
+
+    def _reads_overlay(self, cid: str) -> bool:
+        """Whether the container's code has the overlay (``core/authored.py``, v5.6) — one GET, kept per container."""
+        if cid not in self._overlay:
+            status, body = self.api.request("GET", "/containers/" + cid + "/archive?path="
+                                                   + urllib.parse.quote(f"{APP_ROOT}/{OVERLAY_CODE}"))
+            if status not in (200, 404):
+                raise OSError(f"docker GET {OVERLAY_CODE} → {status}")
+            self._overlay = dict(list(self._overlay.items())[-7:]) | {cid: status == 200}
+        return self._overlay[cid]
 
     def release_file(self, instance: str, path: str) -> str:
         """v5.6 (LUMI-368): one of her authored texts as the instance's own image holds it — a GET of the container's

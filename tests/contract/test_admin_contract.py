@@ -335,7 +335,7 @@ def test_16_v5_6_a_release_text_is_one_docker_get_of_an_allowlisted_path_and_the
     from core.authored import BY_PATH, REPO_ROOT
 
     client, docker, _health, cfg = _docker_world(tmp_path)
-    docker.files = {f"/app/{p}": (REPO_ROOT / p).read_bytes() for p in BY_PATH}
+    docker.files = {f"/app/{p}": (REPO_ROOT / p).read_bytes() for p in [*BY_PATH, "core/authored.py"]}
     for ins in docker.inspects.values():
         ins["Mounts"].append({"Source": "/home/ich/lumi/x/MOUNT-SECRET-0097", "Destination": "/settings/authored"})
     base = "/api/agents/lili/dev/texts"
@@ -343,7 +343,7 @@ def test_16_v5_6_a_release_text_is_one_docker_get_of_an_allowlisted_path_and_the
     assert listing.json()["release"] == "v5.1.0" and listing.json()["mounted"] is True
     assert "MOUNT-SECRET" not in listing.text and all(f["size"] for f in listing.json()["files"])
     archives = [p for _, p in docker.calls if "/archive?" in p]
-    assert len(archives) == len(BY_PATH)
+    assert len(archives) == len(BY_PATH) + 1  # and one: whether the image's code reads the copies at all
     client.get(base, headers=AUTH)
     assert [p for _, p in docker.calls if "/archive?" in p] == archives  # an image's file never changes: read once
     assert {m for m, _ in docker.calls} == {"GET"}

@@ -298,14 +298,15 @@ def test_v5_6_outside_a_state_kept_by_an_older_panel_takes_the_copies_as_known(t
 
 @pytest.mark.parametrize("action", ed.WRITE_ACTIONS)
 def test_v5_6_a_restart_after_any_write_of_the_panel_is_not_an_outside_one(tmp_path, action):
-    """v5.5's model and schedule saves were missing: their restarts were recorded as made outside the panel."""
+    """v5.5's model and schedule saves were missing: their restarts were recorded as made outside the panel. "text keep"
+    restarts nothing, so a restart after it is somebody else's (code review #24)."""
     watchers, _cfg, runner, audit, clock = world(tmp_path)
     watchers.run()
     runner.docker_events = [ev(40, "restart", "dev", "server")]
     audit.record(action, "dev", "x", source="panel", ts=(NOW + timedelta(seconds=45)).isoformat())
     clock.when = NOW + timedelta(seconds=300)
     watchers.run()
-    assert rows(audit, source="docker") == []
+    assert len(rows(audit, source="docker")) == (1 if action == "text keep" else 0)
 
 
 def test_v5_6_every_action_of_the_panels_write_path_is_a_known_write():

@@ -142,6 +142,75 @@ def test_a_copy_that_isnt_utf8_or_whose_base_is_broken_is_shown_not_raised(tmp_p
     assert "UTF-8" in tx.plan_rollback(tmp_path, ts, OLD).problems[0]
 
 
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_release_that_landed_while_the_text_was_edited_refuses_the_save(tmp_path, merged):
+    """Code review #1: the save took the new release's text as its base, so that release's change was undone with no
+    drift mark. ``merged`` — the same with a merge begun over the release before."""
+    if merged:
+        save(tmp_path)
+    began = tx.opened(tmp_path, NUDGES, OLD, settings_config(tmp_path)[0], [])["hashes"]
+    assert set(began) == {"copy", "base", "release"}
+    plan = tx.plan_save(tmp_path, NUDGES, "один\nдва\nтри, його правка\n", NEW, merged=merged)
+    before = tx.read_state(tmp_path, NUDGES)
+    with pytest.raises(ed.Stale, match="the release changed"):
+        plan.write(began)
+    assert tx.read_state(tmp_path, NUDGES) == before
+    plan.write(plan.public()["hashes"])  # over the text the release has now it goes
+    after = tx.opened(tmp_path, NUDGES, NEW, settings_config(tmp_path)[0], [])
+    assert after["hashes"] == plan.public()["after"] and not after["drifted"]
+
+
+def test_a_merge_whose_write_fails_halfway_keeps_the_drift_mark(tmp_path, monkeypatch):
+    """Code review #4: the base went first, so a full disk left the old copy marked as merged."""
+    save(tmp_path)
+    real, copy = tx.st.write_atomic, copy_of(tmp_path)
+
+    def full(path, text, *a, **kw):
+        if Path(path) == copy:
+            raise OSError(28, "No space left on device")
+        return real(path, text, *a, **kw)
+
+    monkeypatch.setattr(tx.st, "write_atomic", full)
+    with pytest.raises(OSError):
+        tx.plan_save(tmp_path, NUDGES, "один\nдва з половиною\nтри мої\n", NEW, merged=True).write(None)
+    state = tx.read_state(tmp_path, NUDGES)
+    assert state.copy == MINE and tx.drifted(state, NEW)
+
+
+def _unreadable(monkeypatch, path: Path) -> None:
+    real = tx.read_copy
+
+    def read_copy(root, name):
+        if root / "authored" / name == path and path.exists():
+            raise PermissionError(13, "Permission denied")
+        return real(root, name)
+
+    monkeypatch.setattr(tx, "read_copy", read_copy)
+
+
+def test_one_unreadable_copy_is_a_state_of_its_own_and_can_be_taken_away(tmp_path, monkeypatch):
+    """Code review #5: it answered 500 for all twelve files."""
+    save(tmp_path)
+    _unreadable(monkeypatch, copy_of(tmp_path))
+    conf, _ = settings_config(tmp_path)
+    out = tx.opened(tmp_path, NUDGES, OLD, conf, [])
+    assert (out["state"], out["broken"], out["text"]) == ("unreadable", "it can't be read", OLD.text)
+    assert tx.row(tmp_path, SEEDS, OLD, conf, [])["broken"] is None  # the others as before
+    plan = tx.plan_reset(tmp_path, NUDGES, OLD)
+    assert plan.ok and plan.changes == {NUDGES: "the unreadable copy removed, back to the release's"}
+    plan.write(plan.public()["hashes"])
+    assert not copy_of(tmp_path).exists() and tx.read_state(tmp_path, NUDGES) == tx.State()
+
+
+def test_a_copy_broken_by_hand_says_that_it_isnt_used(tmp_path):
+    path = "core/closeness.md"
+    copy_of(tmp_path, path).parent.mkdir(parents=True)
+    copy_of(tmp_path, path).write_text("## 1. один\nтекст\n", encoding="utf-8")
+    release = tx.Release("v5.6.0", (REPO_ROOT / path).read_text(encoding="utf-8"))
+    row = tx.row(tmp_path, path, release, settings_config(tmp_path)[0], [])
+    assert row["state"] == "changed" and "no level 2" in row["broken"]
+
+
 # --- copy, history, rollback ------------------------------------------------------------------------------------------
 
 

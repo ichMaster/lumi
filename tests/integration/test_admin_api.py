@@ -1170,6 +1170,39 @@ def test_v5_6_a_text_edited_here_is_what_the_instance_loads_and_its_rollback_giv
     assert _audit(client, source="outside") == []  # neither the save nor the rollback was made by hand
 
 
+def test_v5_6_half_a_character_is_refused_not_a_server_error(conf):
+    """v5.6 code review #20: a lone surrogate can't be stored; it answered 500."""
+    client, _runner, _cfg, _tmp = conf
+    for action in ("check", "save"):
+        r = client.post(f"{TEXTS.format('dev')}/{action}", headers=AUTH | {"Content-Type": "application/json"},
+                        content='{"path": "core/nudges.md", "text": "рядок \\ud83c"}')
+        assert (r.status_code, r.json()["detail"]) == (422, "the text isn't valid UTF-8"), action
+
+
+def test_v5_6_one_unreadable_copy_leaves_the_other_files_as_they_were(conf, monkeypatch):
+    """v5.6 code review #5: the whole view answered 500."""
+    from admin import texts as tx
+
+    client, _runner, _cfg, tmp_path = conf
+    copy = tmp_path / "dev" / "authored" / "core" / "nudges.md"
+    copy.parent.mkdir(parents=True)
+    copy.write_text("рядок\n", encoding="utf-8")
+    real = tx.read_copy
+
+    def read_copy(root, name):
+        if name == "core/nudges.md" and copy.exists():
+            raise PermissionError(13, "Permission denied")
+        return real(root, name)
+
+    monkeypatch.setattr(tx, "read_copy", read_copy)
+    listing = client.get(TEXTS.format("dev"), headers=AUTH)
+    assert listing.status_code == 200
+    states = {f["path"]: f["state"] for f in listing.json()["files"]}
+    assert states.pop("core/nudges.md") == "unreadable" and set(states.values()) == {"release"}
+    assert _text_file(client, "core/nudges.md")["broken"] == "it can't be read"
+    assert _text_post(client, "reset", "core/nudges.md").status_code == 200 and not copy.exists()
+
+
 def test_v5_6_a_refused_text_says_why_and_is_audited(conf):
     client, runner, cfg, tmp_path = conf
     path = "core/closeness.md"

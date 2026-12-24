@@ -67,7 +67,7 @@ GAP_S = 60.0                  # a container's events less than this apart are on
 WINDOWS_KEEP = 20             # the newest deploy / rollback windows kept per instance
 CMD_MAX = 200                 # a failed command, as an entry's result shows it
 # panel actions that restart an instance's running services (admin/app.py write())
-RESTARTING = frozenset(ed.WRITE_ACTIONS)
+RESTARTING = frozenset(ed.WRITE_ACTIONS) - {"text keep"}  # keeping a drifted copy restarts nothing
 FILE_ACTION = {ed.SETTINGS: "settings changed", ed.SECRETS: "secrets changed"}
 TEXT_ACTION = "text changed"  # v5.6: a copy of one of her texts added, changed or removed by hand
 

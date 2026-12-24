@@ -44,10 +44,12 @@ class Release:
 
 @dataclass(frozen=True)
 class State:
-    """One file of one instance: its copy (``None`` — the release's is read) and the base ``{release, text}``."""
+    """One file of one instance: its copy (``None`` — the release's is read) and the base ``{release, text}``.
+    ``unreadable`` — a copy is there and the panel can't read it (another user's file): its text isn't known."""
 
     copy: str | None = None
     base: Mapping[str, str] | None = None
+    unreadable: bool = False
 
 
 def folder(root: Path) -> Path:
@@ -84,15 +86,22 @@ def read_state(root: Path, path: str) -> State:
         base = None
     if not isinstance(base, dict) or not isinstance(base.get("text"), str):
         base = None
-    return State(read_copy(root, path), base and {"release": str(base.get("release") or "?"), "text": base["text"]})
+    base = base and {"release": str(base.get("release") or "?"), "text": base["text"]}
+    try:
+        return State(read_copy(root, path), base)
+    except OSError:  # one file nobody can read never takes the other eleven away
+        return State(None, base, unreadable=True)
 
 
 def _sha(text: str | None) -> str:
     return "none" if text is None else hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
-def hashes(state: State) -> dict[str, str]:
-    return {"copy": _sha(state.copy), "base": _sha(state.base["text"] if state.base else None)}
+def hashes(state: State, release: Release | None) -> dict[str, str]:
+    """What an edit was made over: the copy, its base and the release's text — a release that lands while a text is
+    edited or merged changes the last one, and the save is refused instead of taking it for merged."""
+    return {"copy": "unreadable" if state.unreadable else _sha(state.copy),
+            "base": _sha(state.base["text"] if state.base else None), "release": _sha(release and release.text)}
 
 
 def shown(text: str) -> str:
@@ -175,6 +184,8 @@ class TextPlan:
             if self.new.copy is None:
                 what += ", back to the release's"
             return {self.path: what}
+        if self.old.unreadable:
+            return {self.path: "the unreadable copy removed, back to the release's"}
         if self.old != self.new and self.new.base is not None:
             return {self.path: f"kept, compared with {self.new.base['release']} from now on"}
         return {}
@@ -186,7 +197,8 @@ class TextPlan:
     def public(self) -> dict[str, Any]:
         after = self._read(self.new)
         return {"ok": self.ok, "action": self.action, "target": self.path, "problems": self.problems,
-                "notes": self.notes, "changes": self.changes, "hashes": hashes(self.old), "restart": self.restart,
+                "notes": self.notes, "changes": self.changes, "hashes": hashes(self.old, self.release),
+                "after": hashes(self.new, self.release), "restart": self.restart,
                 "diff": shown(diff(self._read(self.old), after, f"{self.path} (now)", f"{self.path} (after)")),
                 "check": check(self.path, after).public()} | figures(after, self.release)
 
@@ -196,9 +208,10 @@ class TextPlan:
         if self.problems:
             raise ed.EditError("; ".join(self.problems))
         with ed.LOCK:
-            if (expect is not None and dict(expect) != hashes(self.old)) or read_state(self.root,
-                                                                                         self.path) != self.old:
-                raise ed.Stale("the text changed since this preview — reload and try again; nothing was written")
+            if (expect is not None and dict(expect) != hashes(self.old, self.release)) or read_state(
+                    self.root, self.path) != self.old:
+                raise ed.Stale("the text or the release changed since this preview — reload and try again; nothing was "
+                               "written")
             changes = self.changes
             manifest = {"action": self.action, "target": self.path, "files": [f"{au.FOLDER}/{self.path}"],
                         "changes": changes} | ({"of": self.of} if self.of else {})
@@ -213,20 +226,30 @@ def _dump(state: State) -> str:
 
 
 def _write_state(root: Path, path: str, new: State) -> None:
-    """The base before the copy, the copy gone before its base: a copy never stands without what it was made from."""
+    """A first copy after its base, the copy gone before its base: a copy never stands without what it was made from. A
+    copy that is already there changes before its base, so a write that fails between them leaves the drift marked."""
     copy, base = _copy_path(root, path), _base_path(root, path)
     if new.copy is None:
         copy.unlink(missing_ok=True)
         base.unlink(missing_ok=True)
         return
-    if new.base is None:
-        base.unlink(missing_ok=True)
-    else:
-        base.parent.mkdir(parents=True, exist_ok=True)
-        st.write_atomic(base, json.dumps(dict(new.base), ensure_ascii=False))
-    copy.parent.mkdir(parents=True, exist_ok=True)
-    if read_copy(root, path) != new.copy:
+    old = read_state(root, path)
+
+    def write_base() -> None:
+        if new.base is None:
+            base.unlink(missing_ok=True)
+        elif new.base != old.base:
+            base.parent.mkdir(parents=True, exist_ok=True)
+            st.write_atomic(base, json.dumps(dict(new.base), ensure_ascii=False))
+
+    first = old.copy is None and not old.unreadable
+    if first:
+        write_base()
+    if old.copy != new.copy:
+        copy.parent.mkdir(parents=True, exist_ok=True)
         st.write_atomic(copy, new.copy)
+    if not first:
+        write_base()
 
 
 def _finish(plan: TextPlan) -> TextPlan:
@@ -261,7 +284,7 @@ def plan_reset(root: Path, path: str, release: Release) -> TextPlan:
     """Back to the release's text: the copy and its base removed (also "take the release" of a drifted copy)."""
     old = read_state(root, _known(path))
     plan = TextPlan("text reset", Path(root), path, release, old, State())
-    if old.copy is None:
+    if old.copy is None and not old.unreadable:
         plan.problems.append(f"{path} is the release's already — nothing to reset")
         return plan
     return _finish(plan)
@@ -361,8 +384,15 @@ def row(root: Path, path: str, release: Release | None, conf: Any, rows: list[di
     state = read_state(root, path)
     text = state.copy if state.copy is not None else release.text if release is not None else None
     empty = {"size": None, "tokens": None, "size_change": None, "tokens_change": None}
-    return {"path": path, "use": au.BY_PATH[path].use, "state": "release" if state.copy is None else "changed",
-            "drifted": drifted(state, release), "unread": au.unread(path, conf, rows) if conf is not None else None,
+    broken = None  # why a copy that is there isn't used (core.authored.broken): the release's text is read instead
+    if state.unreadable:
+        broken = "it can't be read"
+    elif state.copy is not None:
+        broken = "; ".join(check(path, state.copy).problems) or None
+    return {"path": path, "use": au.BY_PATH[path].use,
+            "state": "unreadable" if state.unreadable else "release" if state.copy is None else "changed",
+            "drifted": drifted(state, release), "broken": broken,
+            "unread": au.unread(path, conf, rows) if conf is not None else None,
             } | (figures(text, release) if text is not None else empty)
 
 
@@ -372,7 +402,7 @@ def opened(root: Path, path: str, release: Release | None, conf: Any, rows: list
     out = row(root, path, release, conf, rows)
     text = state.copy if state.copy is not None else release.text if release is not None else None
     base = state.base
-    out |= {"text": shown(text) if text is not None else None, "hashes": hashes(state),
+    out |= {"text": shown(text) if text is not None else None, "hashes": hashes(state, release),
             "check": check(path, text).public() if text is not None else None,
             "base": base["release"] if base else None, "release": release.name if release is not None else None,
             "since_release": None, "release_changed": None, "yours_changed": None,

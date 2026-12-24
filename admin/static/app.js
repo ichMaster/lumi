@@ -533,12 +533,14 @@ async function renderView(loading) {
   const section = $(`#${def.section}`);
   document.querySelectorAll(".view").forEach((s) => { s.hidden = s !== section; });
   const body = BODY[def.section] ? $(BODY[def.section]) : section;
-  const inst = def.both ? t("common.bothInstances") : state.instance;
+  const asked = state.instance;
+  const inst = def.both ? t("common.bothInstances") : asked;
   if (loading && def.id !== "overview") body.replaceChildren(loadingState(t(def.label), inst));
   try {
     await VIEWS[def.id]();
   } catch (e) {
     if (e.message === "401" || state.view !== def.id) return;
+    if (!def.both && state.instance !== asked) return;  // the other instance's page is up: this one's failure is late
     const info = instanceInfo(state.instance);
     body.replaceChildren(!def.both && info && !info.up ? unreachableState(t(def.label), state.instance)
       : errorState(t(def.label), e.message));
@@ -2759,8 +2761,22 @@ function drawEditor() {
   alv.node = wrap;
 }
 
-function diffBlock(text) {  // alerts.yaml's diff, a line each: added green, removed red (text only, never markup)
-  return el("div", { class: "al-diff" }, String(text || "").split("\n").filter((l) => !/^(---|\+\+\+|@@)/.test(l))
+function diffLines(text) {  // a unified diff's own lines: no file names, no @@ (a removed "-- x" is "--- x" and stays)
+  const out = [];
+  let from = 0, to = 0;  // the lines the hunk still has on each side; outside one, "---" and "+++" are file names
+  for (const l of String(text || "").split("\n")) {
+    const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(l);
+    if (hunk) { [from, to] = [Number(hunk[1] ?? 1), Number(hunk[2] ?? 1)]; continue; }
+    if (from <= 0 && to <= 0 && /^(---|\+\+\+) /.test(l)) continue;
+    if (!l.startsWith("+") && !l.startsWith("\\")) from -= 1;
+    if (!l.startsWith("-") && !l.startsWith("\\")) to -= 1;
+    out.push(l);
+  }
+  return out;
+}
+
+function diffBlock(text) {  // a diff, a line each: added green, removed red (text only, never markup)
+  return el("div", { class: "al-diff" }, diffLines(text)
     .map((l) => el("div", { class: l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "" }, l || " ")));
 }
 
@@ -3367,25 +3383,34 @@ async function applySection(k, s) {
 // discarded — opening another file, another instance or another view never drops it; closing the tab asks first.
 const TEXT_CHECK_MS = 400;  // the live check waits for the typing to pause
 const tv = { instance: null, data: null, path: null, file: null, drafts: {}, live: null, strip: null, diff: null,
-             timer: null, msg: null, busy: false, nodes: {} };
+             diffError: null, timer: null, msg: null, busy: false, reads: 0, nodes: {}, marks: {}, layout: null, area: null,
+             areaKey: null, areaText: null };
 
 const textsPath = (name) => `/api/agents/${state.agent}/${name}/texts`;
 const kb = (n) => n == null ? "—" : `${(n / 1024).toFixed(1)} KB`;
 const signed = (n) => `${n < 0 ? "−" : "+"}${Math.abs(n).toLocaleString("en-US")}`;
-const sameHashes = (a, b) => !!a && !!b && a.copy === b.copy && a.base === b.base;
+const sameHashes = (a, b, of = ["copy", "base", "release"]) => !!a && !!b && of.every((k) => a[k] === b[k]);
 
 function draftKey(path = tv.path, name = tv.instance) { return `${state.agent}|${name}|${path}`; }
 
 function textDraft() { return tv.drafts[draftKey()] || null; }
 
-function textChanged() {  // the opened file changed on the instance after the edit began: a save would write over it
+function textChanged() {  // the opened file, or its release, changed after the edit began: a save would write over it
   const d = textDraft();
-  return !!(d && tv.file && !sameHashes(d.hashes, tv.file.hashes));
+  return !!(d && tv.file && tv.file.release !== null && !sameHashes(d.hashes, tv.file.hashes));
 }
 
 function textMark(row) {
+  if (row.broken) return el("span", { class: "tx-mark bad" }, t("texts.notUsed"));
   return el("span", { class: `tx-mark ${row.state === "changed" ? "changed" : ""}`.trim() },
     t(row.state === "changed" ? "texts.changedHere" : "texts.release"));
+}
+
+function textMarks(f) {  // a row's marks, redrawn alone while he types
+  return tv.marks[f.path] = el("span", { class: "marks" }, textMark(f),
+    f.drifted ? el("span", { class: "tx-mark drifted" }, icon("git-fork", 11), t("texts.drifted")) : "",
+    tv.drafts[draftKey(f.path)] ? el("span", { class: "tx-mark unsaved" }, t("texts.unsaved")) : "",
+    el("span", { class: "size" }, kb(f.size)));
 }
 
 function textList() {
@@ -3394,12 +3419,9 @@ function textList() {
     ((tv.data && tv.data.files) || []).map((f) => el("button", {
       class: `tx-file ${f.path === tv.path ? "on" : ""} ${f.unread ? "unread" : ""}`.replace(/\s+/g, " ").trim(),
       type: "button", "data-path": f.path, "aria-current": f.path === tv.path ? "true" : null,
-      title: f.unread ? t("texts.unread", { why: f.unread }) : null, onclick: () => openText(f.path) },
-      el("span", { class: "path" }, f.path),
-      el("span", { class: "marks" }, textMark(f),
-        f.drifted ? el("span", { class: "tx-mark drifted" }, icon("git-fork", 11), t("texts.drifted")) : "",
-        tv.drafts[draftKey(f.path)] ? el("span", { class: "tx-mark unsaved" }, t("texts.unsaved")) : "",
-        el("span", { class: "size" }, kb(f.size))))));
+      title: f.broken ? t("texts.broken", { why: f.broken }) : f.unread ? t("texts.unread", { why: f.unread }) : null,
+      onclick: () => openText(f.path) },
+      el("span", { class: "path" }, f.path), textMarks(f))));
 }
 
 function textHead() {
@@ -3414,10 +3436,10 @@ function textHead() {
     el("span", { class: "path" }, f.path), textMark(f),
     now.tokens == null ? "" : el("span", { class: "figures" },
       `${kb(now.size)} · ${t("texts.tokens", { n: now.tokens.toLocaleString("en-US") })}`),
-    now.tokens_change == null || (!own && !textDraft()) ? "" : el("span", { class: "tx-delta" },
+    now.tokens_change == null || (!own && !(textDraft() && tv.live)) ? "" : el("span", { class: "tx-delta" },
       t("texts.delta", { n: signed(now.tokens_change) })),
     el("span", { class: "acts" },
-      button("arrow-counter-clockwise", t("texts.resetRelease"), resetText, own),
+      button("arrow-counter-clockwise", t("texts.resetRelease"), resetText, f.state !== "release"),
       name === "dev" ? button("copy", t("texts.copyTo", { instance: "prod" }), copyTextToProd, own) : "",
       button("file-arrow-down", t("texts.patch"), downloadPatch, own)),
     el("span", { class: "use" }, t("texts.use", { use: f.use })));
@@ -3431,6 +3453,7 @@ function textNotes() {  // what stands between this file and her: Docker, an old
     d.mounted === false ? note(t("texts.notMounted", { instance: name }), "bad") : "",
     d.settings_problem ? note(t("texts.settingsProblem", { instance: name, error: d.settings_problem }), "bad") : "",
     d.deploy_busy ? note(t("settings.deployBusy")) : "",
+    f && f.broken ? note(t("texts.broken", { why: f.broken }), "bad") : "",
     f && f.unread ? note(t("texts.unread", { why: f.unread })) : "",
     f && f.state === "changed" && f.base === null ? el("p", { class: "tx-note" }, icon("info", 14),
       el("span", {}, t("texts.noBase")), el("button", { class: "btn btn-secondary", type: "button", onclick: keepText,
@@ -3466,14 +3489,15 @@ function textStrip() {
   const f = tv.file, d = textDraft();
   if (!f || !tv.strip) return el("div", { hidden: "" });
   if (tv.strip === "history") return el("div", { class: "tx-strip" }, el("div", { class: "t" }, t("texts.history")), historyStrip());
+  const says = (text) => el("p", { class: "dim" }, text);
   if (d) {
-    return el("div", { class: "tx-strip" }, el("div", { class: "t" }, t("texts.editDiff")),
-      tv.diff === null ? el("p", { class: "dim" }, t("texts.checking"))
-        : tv.diff ? diffBlock(tv.diff) : el("p", { class: "dim" }, t("texts.noChange")));
+    return el("div", { class: `tx-strip ${tv.live ? "" : "stale"}`.trim() }, el("div", { class: "t" }, t("texts.editDiff")),
+      tv.diffError ? says(t("texts.diffFailed", { error: tv.diffError })) : tv.diff === null ? says(t("texts.checking"))
+        : tv.diff ? diffBlock(tv.diff) : says(t("texts.noChange")));
   }
-  return el("div", { class: "tx-strip" },
-    f.since_release ? [el("div", { class: "t" }, t("texts.sinceRelease", { release: f.release })), diffBlock(f.since_release)]
-      : el("p", { class: "dim" }, t("texts.noChange")));
+  return el("div", { class: "tx-strip" }, f.release === null ? says(t("texts.noReleaseDiff"))
+    : f.since_release ? [el("div", { class: "t" }, t("texts.sinceRelease", { release: f.release })), diffBlock(f.since_release)]
+      : says(t("texts.noChange")));
 }
 
 function checkLine() {
@@ -3491,12 +3515,12 @@ function checkLine() {
 
 function canSaveText() {  // an edit (or a merge) whose check didn't refuse it; a failed check leaves it to the server
   const d = textDraft();
-  return !!(d && !tv.busy && tv.live && (tv.live.error || tv.live.check.ok) && !textChanged());
+  return !!(d && !tv.busy && tv.live && (tv.live.error || tv.live.check.ok) && !textChanged() && tv.file.release !== null);
 }
 
 function textFoot() {
   const f = tv.file, d = textDraft();
-  if (!f || f.text === null) return el("div", { class: "tx-foot" }, tv.msg ? textMsg() : "");
+  if (!f || (f.text === null && !d)) return el("div", { class: "tx-foot" }, tv.msg ? textMsg() : "");
   const strip = (id, iconName, label) => el("button", { class: `btn btn-secondary ${tv.strip === id ? "on" : ""}`.trim(),
     type: "button", "aria-pressed": tv.strip === id ? "true" : "false", onclick: () => toggleStrip(id) }, icon(iconName, 13), label);
   return el("div", { class: "tx-foot" }, checkLine(), tv.msg ? textMsg() : "",
@@ -3513,31 +3537,55 @@ function textMsg() { return el("span", { class: `tx-msg ${tv.msg.error ? "error"
 
 const TEXT_PARTS = { list: textList, head: textHead, notes: textNotes, drift: driftPanel, strip: textStrip, foot: textFoot };
 
-function drawTextParts() {  // all but the editor itself, so typing keeps its cursor
-  for (const [k, part] of Object.entries(TEXT_PARTS)) {
-    if (!tv.nodes[k]) return;
-    const node = part();
-    tv.nodes[k].replaceWith(node);
-    tv.nodes[k] = node;
+const scrolled = (node) => [node, ...node.querySelectorAll(".al-diff")];
+
+function drawTextParts(names = Object.keys(TEXT_PARTS), sameFile = true) {  // all but the editor; each keeps its scroll
+  for (const k of names) {
+    const old = tv.nodes[k];
+    if (!old) return;
+    const tops = sameFile || k === "list" ? scrolled(old).map((n) => n.scrollTop) : [];
+    const node = tv.nodes[k] = TEXT_PARTS[k]();
+    old.replaceWith(node);
+    scrolled(node).forEach((n, i) => { if (tops[i]) n.scrollTop = tops[i]; });
   }
 }
 
-function drawTexts() {
-  if (!tv.data || tv.instance !== state.instance) return;  // an action that ends after a switch draws nothing
-  const f = tv.file, d = textDraft();
-  for (const [k, part] of Object.entries(TEXT_PARTS)) tv.nodes[k] = part();
-  const n = tv.nodes;
-  let area;
-  if (!f) area = tv.msg ? "" : el("div", { class: "tx-area dim" }, t("common.loading", { view: tv.path, instance: tv.instance }));
-  else if (f.text === null) area = el("div", { class: "tx-area dim" }, t("texts.noText"));
-  else {
-    area = el("textarea", { class: "tx-area", lang: "uk", spellcheck: "false", "aria-label": t("texts.editor", { path: f.path }),
-                            readonly: tv.busy ? "" : null, oninput: (ev) => typeText(ev.target.value) });
-    area.value = d ? d.text : f.text;
+function areaKind() {
+  if (!tv.file) return tv.msg ? "failed" : "loading";
+  return tv.file.text === null && !textDraft() ? "none" : "editor";
+}
+
+function textArea(kind) {
+  if (kind === "failed") return el("div", { hidden: "" });
+  if (kind === "loading") {
+    return el("div", { class: "tx-area dim" }, t("common.loading", { view: tv.path, instance: tv.instance }));
   }
-  tv.area = area;
-  $("#texts").replaceChildren(el("div", { class: "tx-layout" }, n.list,
-    el("div", { class: "tx-main" }, n.head, n.notes, n.drift, area, n.strip, n.foot)));
+  if (kind === "none") return el("div", { class: "tx-area dim" }, t("texts.noText"));
+  return el("textarea", { class: "tx-area", lang: "uk", spellcheck: "false", "aria-label": t("texts.editor", { path: tv.path }),
+                          oninput: (ev) => typeText(ev.target.value) });
+}
+
+function drawTexts() {  // the editor's element stays while one file is open, with its cursor, its scroll and the focus
+  if (!tv.data || tv.instance !== state.instance) return;  // an action that ends after a switch draws nothing
+  const kind = areaKind(), key = `${draftKey()}|${kind}`, d = textDraft();
+  const up = !!tv.layout && tv.layout.isConnected, same = up && tv.areaKey === key;
+  if (up) drawTextParts(undefined, same);
+  else for (const [k, part] of Object.entries(TEXT_PARTS)) tv.nodes[k] = part();
+  if (!same) {
+    const area = textArea(kind);
+    if (up) tv.area.replaceWith(area);
+    Object.assign(tv, { area, areaKey: key, areaText: null });
+  }
+  if (!up) {
+    const n = tv.nodes;
+    tv.layout = el("div", { class: "tx-layout" }, n.list,
+      el("div", { class: "tx-main" }, n.head, n.notes, n.drift, tv.area, n.strip, n.foot));
+    $("#texts").replaceChildren(tv.layout);
+  }
+  if (kind !== "editor") return;
+  const text = d ? d.text : tv.file.text;
+  if (tv.areaText !== text) { tv.area.value = text; tv.areaText = text; }  // the same text: his cursor stays where it is
+  tv.area.readOnly = tv.busy;
 }
 
 async function renderTexts() {
@@ -3554,34 +3602,43 @@ async function renderTexts() {
 }
 
 async function loadText() {  // the opened file as the instance reads it; its unsaved edit stays as typed
-  const name = tv.instance, path = tv.path;
+  const name = tv.instance, path = tv.path, read = tv.reads += 1;
   const file = await api(`${textsPath(name)}/file?path=${encodeURIComponent(path)}`);
-  if (state.instance !== name || tv.path !== path) return;
+  if (state.instance !== name || tv.path !== path || tv.reads !== read) return;  // a newer read of the file is on its way
   const d = textDraft();
-  if (d && d.own) { d.hashes = file.hashes; delete d.own; }  // the change since the edit began was made here, by its side
-  Object.assign(tv, { file, live: null, diff: null });
+  if (d && d.hashes.release === "none" && sameHashes(d.hashes, file.hashes, ["copy", "base"])) {
+    d.hashes = file.hashes;  // the edit began while Docker couldn't give the release's text: only that was missing
+  }
+  Object.assign(tv, { file, live: null, diff: null, diffError: null });
   drawTexts();
   if (d) await checkText();
 }
 
-async function openText(path) {
-  if (path === tv.path || tv.busy) return;
+async function openText(path) {  // a file whose read failed opens again from its own button
+  if (tv.busy || (path === tv.path && tv.file)) return;
   clearTimeout(tv.timer);
-  Object.assign(tv, { path, file: null, live: null, diff: null, msg: null });
+  Object.assign(tv, { path, file: null, live: null, diff: null, diffError: null, msg: null });
   drawTexts();
+  const name = tv.instance, read = tv.reads + 1;
   try { await loadText(); } catch (e) {
-    if (e.message === "401" || tv.path !== path) return;
+    if (e.message === "401" || state.instance !== name || tv.path !== path || tv.reads !== read) return;
     tv.msg = { text: e.message, error: true };
     drawTexts();
   }
 }
 
-function typeText(text) {
+function typeText(text) {  // his typing redraws the figures, the foot and the row's mark; the difference waits, dimmed
   const key = draftKey(), was = tv.drafts[key];
   if (text === tv.file.text && !(was && was.merge)) delete tv.drafts[key];
   else tv.drafts[key] = { text, merge: !!(was && was.merge), hashes: was ? was.hashes : tv.file.hashes };
-  Object.assign(tv, { live: null, diff: null, msg: null });
-  drawTextParts();
+  Object.assign(tv, { live: null, msg: null, areaText: text });
+  drawTextParts(["head", "foot"]);
+  const row = tv.data.files.find((f) => f.path === tv.path);
+  if (tv.marks[tv.path]) tv.marks[tv.path].replaceWith(textMarks(row));
+  if (!was !== !tv.drafts[key]) {  // the edit began or ended: the strip shows another difference
+    Object.assign(tv, { diff: null, diffError: null });
+    drawTextParts(["strip"]);
+  } else tv.nodes.strip.classList.toggle("stale", true);
   clearTimeout(tv.timer);
   if (tv.drafts[key]) tv.timer = setTimeout(() => { checkText(); }, TEXT_CHECK_MS);
 }
@@ -3591,50 +3648,67 @@ async function checkText() {  // the edit through its loader's check (and its di
   if (!d) return;
   const { text, merge } = d;
   const post = (what, body) => api(`${base}/${what}`, { method: "POST", body: JSON.stringify({ path, text, ...body }) });
-  let live, diff = null;
+  let live, diff = null, diffError = null;
   try {
     live = await post("check", {});
-    if (tv.strip === "diff") diff = (await post("save", { merge, preview: true })).diff;
   } catch (e) {
     if (e.message === "401") return;
     live = { error: e.message };
   }
+  if (tv.strip === "diff") {  // its own request: a difference that doesn't come leaves the check's answer standing
+    try { diff = (await post("save", { merge, preview: true })).diff; } catch (e) {
+      if (e.message === "401") return;
+      diffError = e.message;
+    }
+  }
   const now = tv.drafts[key];
   if (draftKey() !== key || !now || now.text !== text || !tv.file) return;  // typed on, or another file: a newer check follows
-  Object.assign(tv, { live, diff });
-  drawTextParts();
+  Object.assign(tv, { live, diff, diffError });
+  drawTextParts(["head", "strip", "foot"]);
 }
 
 function toggleStrip(id) {
   tv.strip = tv.strip === id ? null : id;
-  drawTextParts();
+  drawTextParts(["strip", "foot"], false);
   return tv.strip === "diff" && textDraft() ? checkText() : null;
 }
 
 function discardText() {
   clearTimeout(tv.timer);
   delete tv.drafts[draftKey()];
-  Object.assign(tv, { live: null, diff: null, msg: null });
+  Object.assign(tv, { live: null, diff: null, diffError: null, msg: null });
   drawTexts();
 }
 
 function mergeText() {  // the editor becomes the merge: its save also takes the release's text as the new base
   const d = textDraft();
   tv.drafts[draftKey()] = { text: d ? d.text : tv.file.text, merge: true, hashes: d ? d.hashes : tv.file.hashes };
-  Object.assign(tv, { live: null, diff: null, msg: null });
+  Object.assign(tv, { live: null, diff: null, diffError: null, msg: null });
   drawTexts();
-  if (tv.area.focus) tv.area.focus();
+  tv.area.focus();
   return checkText();
 }
 
 // A plan (save, reset, keep, copy to prod, a rollback): its preview → the dialog with the notes and the diff, on dev too
-// (prod: the typed "prod") → the write with the previewed hashes → the view again. The answer stays under the editor.
+// (prod: the typed "prod") → the write with the previewed hashes → the view again. The answer stays under the editor
+// (a failure that ends on another file or instance is a toast); a refused plan reads the file again too, so the page
+// shows what changed meanwhile, the edit kept. `expect` — what the page showed when he decided.
 async function textPlan({ what, target, path, previewPath, body, title, action, lead, expect, done }) {
   if (tv.busy) return;
   const key = draftKey();
   const say = (text, error = false) => {
     setAction(text, error);
-    if (draftKey() === key) tv.msg = { text, error };
+    if (here()) tv.msg = { text, error };
+    else if (error) showToast(text, "bad");
+  };
+  const here = () => draftKey() === key && state.instance === tv.instance;
+  const again = async (written) => {
+    if (!state.token || state.view !== "texts" || !here()) return;
+    try { await renderTexts(); } catch (e) {
+      if (e.message === "401" || !written || !here()) return;
+      tv.file = null;  // the text before the write is no longer true
+      say(`${written} · ${t("texts.notReread", { error: e.message })}`);
+    }
   };
   tv.busy = true;
   tv.msg = null;
@@ -3650,20 +3724,24 @@ async function textPlan({ what, target, path, previewPath, body, title, action, 
     if (!p.ok) { say(t("actions.refused", { what, error: (p.problems || []).join("; ") }), true); return; }
     if (expect && !sameHashes(expect, p.hashes)) {
       say(t("actions.refused", { what, error: t("texts.changedSince", { instance: target }) }), true);
+      await again();
       return;
     }
+    const words = typeof lead === "function" ? lead(p) : lead;
     const confirm = await askConfirm(target, title, { always: true, action,
-      body: el("div", { class: "tx-plan" }, (p.notes || []).map((n) => el("div", { class: "ed-note" }, n)), lead ? el("div", {}, lead) : "",
+      body: el("div", { class: "tx-plan" }, (p.notes || []).map((n) => el("div", { class: "ed-note" }, n)), words ? el("div", {}, words) : "",
                p.restart ? el("div", {}, t("texts.restarts", { instance: target })) : "", p.diff ? diffBlock(p.diff) : "") });
     if (confirm === null) { say(t("actions.cancelled", { what }), true); return; }
     const r = await runWrite(what, () => api(path, { method: "POST", body: JSON.stringify({ ...body, hashes: p.hashes, confirm }) }));
-    if (!r) { say((state.lastAction && state.lastAction.text) || "", true); return; }
-    if (done) done(tv.drafts[key]);
-    say(t("actions.done", { what, restarted: restartedText(r) }));
-    if (state.view === "texts") await renderTexts().catch((e) => say(e.message, true));
+    if (!r) { say((state.lastAction && state.lastAction.text) || "", true); await again(); return; }
+    if (done) done(p);
+    const written = t("actions.done", { what, restarted: restartedText(r) });
+    say(written);
+    await again(written);
   } finally {
     tv.busy = false;
     drawTexts();
+    if (here() && document.activeElement === document.body) tv.area.focus({ preventScroll: true });  // the dialog took it
   }
 }
 
@@ -3676,7 +3754,8 @@ function saveText() {
   if (!d) return null;
   const what = t("texts.whatSave", { path, instance: name });
   return textPlan({ what, target: name, path: `${textsPath(name)}/save`, body: { path, text: d.text, merge: d.merge },
-                    title: `${sentence(what)}?`, action: t("texts.save"), lead: t("texts.saveBody", { instance: name }),
+                    title: `${sentence(what)}?`, action: t("texts.save"),
+                    lead: (p) => p.after.copy === "none" ? "" : t("texts.saveBody", { instance: name }),
                     expect: d.hashes, done: dropDraft(draftKey()) });
 }
 
@@ -3687,12 +3766,18 @@ function resetText() {  // also a drifted file's "take the release"
                     action: t("texts.resetAction"), lead: t("texts.resetBody") + unsavedNote(), done: dropDraft(draftKey()) });
 }
 
-function keepText() {
-  const name = tv.instance, path = tv.path;
+function keepText() {  // his edit goes on over the kept copy, if it was made over the one this plan was shown for
+  const name = tv.instance, path = tv.path, key = draftKey(), text = tv.file.text;
+  const done = (p) => {
+    const d = tv.drafts[key];
+    if (!d || !sameHashes(d.hashes, p.hashes)) return;
+    if (d.text === text) delete tv.drafts[key];  // a merge begun and not typed in
+    else Object.assign(d, { hashes: p.after, merge: false });
+  };
   const what = t("texts.whatKeep", { path, instance: name });
   return textPlan({ what, target: name, path: `${textsPath(name)}/keep`, body: { path }, title: `${sentence(what)}?`,
                     action: t("texts.keepMine"), lead: t("texts.keepBody", { release: tv.file.release }),
-                    done: (d) => { if (d) d.own = true; } });
+                    expect: tv.file.hashes, done });
 }
 
 function copyTextToProd() {  // dev's saved copy → prod: prod's plan, prod's typed "prod"
@@ -3759,16 +3844,16 @@ async function copyPrompt(which) {
   const text = which === "system" ? systemText(p) : wholePrompt(p);
   if (!await copyText(text)) { showToast(t("prompt.copyRefused"), "bad"); return; }
   clearTimeout(pv.timer);
-  pv.copied = { which, size: sizeOf(textBytes(text)) };
+  pv.copied = { which, size: sizeOf(textBytes(text)), cut: [...p.sections, ...(which === "all" ? p.messages : [])].some((x) => x.cut) };
   drawPrompt();
   pv.timer = setTimeout(() => { pv.copied = null; if (state.view === "prompt") drawPrompt(); }, COPIED_MS);
 }
 
-function copyButton(which, label) {
+function copyButton(which, label, off = false) {
   const done = pv.copied && pv.copied.which === which;
   return el("button", { class: `btn ${which === "all" ? "btn-primary" : "btn-secondary"} ${done ? "done" : ""}`.trim(), type: "button",
-                        onclick: () => copyPrompt(which) }, icon(done ? "check" : "copy", 13),
-    done ? t("prompt.copied", { size: pv.copied.size }) : label);
+                        disabled: off ? "" : null, onclick: () => copyPrompt(which) }, icon(done ? "check" : "copy", 13),
+    done ? t(pv.copied.cut ? "prompt.copiedCut" : "prompt.copied", { size: pv.copied.size }) : label);
 }
 
 function promptStrip(p, cost) {
@@ -3786,7 +3871,7 @@ function promptStrip(p, cost) {
     el("div", { class: "acts" },
       el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("prompt.again"), title: t("prompt.again"),
                      onclick: () => renderView(false) }, icon("arrows-clockwise", 13)),
-      copyButton("system", t("prompt.copySystem")), copyButton("all", t("prompt.copyAll"))));
+      copyButton("system", t("prompt.copySystem"), !systemText(p)), copyButton("all", t("prompt.copyAll"))));
 }
 
 function splitAt(p) {  // the first section after the cached part, when the prompt has one; else -1
@@ -3802,23 +3887,24 @@ function promptOutline(p) {
   return el("nav", { class: "pr-outline", "aria-label": t("prompt.outline") },
     el("div", { class: "tx-h" }, `${t("prompt.system")} · ${sizeOf(p.system_bytes)}`),
     p.sections.map((s, i) => [i === at ? el("div", { class: "pr-cut" }, t("prompt.split")) : "",
-                              jump(`pr-${s.name}`, sectionLabel(s.name), sizeOf(s.bytes))]),
+                              jump(`pr-${i}`, sectionLabel(s.name), sizeOf(s.bytes))]),
     el("div", { class: "tx-h" }, t("prompt.messages", { n: p.messages.length })),
     jump("pr-messages", t("prompt.conversation"), sizeOf(p.messages.reduce((a, m) => a + m.bytes, 0))));
 }
 
 function folded(key, text) {  // the text, a long one's start with a button for the rest
   if (pv.open.has(key) || text.length <= PROMPT_FOLD) return { text, more: "" };
-  const cut = text.lastIndexOf("\n", PROMPT_FOLD);
-  const start = text.slice(0, cut > PROMPT_FOLD / 2 ? cut : PROMPT_FOLD);
+  const line = text.lastIndexOf("\n", PROMPT_FOLD);
+  const half = /[\uD800-\uDBFF]/.test(text[PROMPT_FOLD - 1]) ? 1 : 0;  // never between the halves of one character
+  const start = text.slice(0, line > PROMPT_FOLD / 2 ? line : PROMPT_FOLD - half);
   return { text: start, more: el("button", { class: "btn btn-ghost", type: "button",
                                              onclick: () => { pv.open.add(key); drawPrompt(); } },
                                  t("prompt.showRest", { size: sizeOf(textBytes(text) - textBytes(start)) })) };
 }
 
-function promptSection(s) {
-  const f = folded(s.name, s.text);
-  return el("section", { class: "pr-section", id: `pr-${s.name}` },
+function promptSection(s, i) {
+  const f = folded(`section ${i}`, s.text);
+  return el("section", { class: "pr-section", id: `pr-${i}`, "data-name": s.name },
     el("div", { class: "pr-h" }, sectionLabel(s.name),
       el("span", { class: "figures" }, `${sizeOf(s.bytes)} · ${t("texts.tokens", { n: count(s.estimate) })}`)),
     el("pre", { lang: "uk" }, f.text), f.more, s.cut ? el("p", { class: "dim" }, t("prompt.cut")) : "");
@@ -3858,7 +3944,7 @@ function drawPrompt() {
     el("div", { class: "pr-layout" }, promptOutline(p),
       el("div", { class: "pr-body" },
         p.sections.map((s, i) => [i === at ? el("div", { class: "pr-split" }, icon("git-diff", 13),
-          t("prompt.cacheSplit", { read: count(k.cache_read), write: count(k.cache_write) })) : "", promptSection(s)]),
+          t("prompt.cacheSplit", { read: count(k.cache_read), write: count(k.cache_write) })) : "", promptSection(s, i)]),
         promptMessages(p))));
 }
 
@@ -5026,6 +5112,7 @@ function logout(reason) {
   state.token = "";
   clearInterval(ticker);
   clearInterval(countdown);
+  clearTimeout(tv.timer);  // v5.6: a check of the last key would ask without the token
   stopFollow();  // v5.3: the live tail closes with the timers
   if (alv.ed) closeRule();  // v5.3: and the rule editor with its back-test
   $("#app").hidden = true; $("#login").hidden = false;

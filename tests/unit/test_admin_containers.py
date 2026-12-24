@@ -80,7 +80,7 @@ class _Daemon(http.server.BaseHTTPRequestHandler):
                               "application/vnd.docker.raw-stream")
         if len(parts) == 3 and parts[2] == "archive":  # v5.6: a tar with the file, as Docker answers
             path = urllib.parse.parse_qs(url.query)["path"][0]
-            if path == "/app/core/emoji.md":
+            if path == "/app/core/emoji.md" or (path, parts[1]) == ("/app/core/authored.py", "aaa"):  # dev: before v5.6
                 return self._send(404, b'{"message":"no such file"}')
             body = b"\xff\xfe" if path == "/app/core/natal.md" else f"{parts[1]}: рядок".encode()
             return self._send(200, tar_of(path.rsplit("/", 1)[-1], body), "application/x-tar")
@@ -193,6 +193,14 @@ def test_v5_6_the_image_names_its_release_and_says_whether_the_overlay_is_mounte
     monkeypatch.setitem(INSPECT, "ppp", INSPECT["ppp"] | {"Mounts": [
         {"Source": "/x", "Destination": "/data"}, {"Source": "/y", "Destination": "/settings/authored"}]})
     assert runner.image("prod") == {"release": "v2.10.0", "mounted": True}
+
+
+def test_v5_6_an_image_that_doesnt_read_the_copies_isnt_mounted_whatever_the_compose_file_says(docker, monkeypatch):
+    """Code review #3: a rollback before v5.6 under the new compose file — the folder is mounted, no code reads it."""
+    runner, requests = docker
+    monkeypatch.setitem(INSPECT, "aaa", INSPECT["aaa"] | {"Mounts": [{"Source": "/y", "Destination": "/settings/authored"}]})
+    assert runner.image("dev")["mounted"] is False and runner.image("dev")["mounted"] is False
+    assert [p for _, p in requests if "/archive?" in p] == ["/containers/aaa/archive?path=/app/core/authored.py"]  # once
 
 
 def test_docker_unreachable_is_unknown_never_an_exception():

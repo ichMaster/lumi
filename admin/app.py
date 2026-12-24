@@ -1070,6 +1070,10 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         text = _str(payload, "text")
         if text is None:
             raise HTTPException(status_code=422, detail="give the text")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:  # half of a surrogate pair: no file can hold it
+            raise HTTPException(status_code=422, detail="the text isn't valid UTF-8") from None
         return normalize(text)
 
     @app.post("/api/agents/{agent}/{instance}/texts/save", dependencies=guarded)
