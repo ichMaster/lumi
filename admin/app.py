@@ -54,6 +54,7 @@ from core import settings as st
 from core.authored import BY_PATH as TEXTS
 from core.authored import FOLDER as AUTHORED_FOLDER
 from core.authored import normalize
+from core.authored import tokens as text_tokens
 from core.config import DEFAULT_SCHEDULE_PATH
 from core.schedule import in_zone, load_state, merged_rows, row_problems
 from core.scheduler import catch_up_occurrence
@@ -1118,6 +1119,33 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         name = path.removeprefix("core/").replace("/", "-")
         return PlainTextResponse(redact_logs(text), media_type="text/x-diff", headers={
             "Content-Disposition": f'attachment; filename="{inst.name}-{name}.patch"'})
+
+    # --- v5.6: the last turn's prompt (LUMI-370) ----------------------------------------------------------------------
+
+    @app.get("/api/agents/{agent}/{instance}/prompt", dependencies=guarded)
+    def agent_prompt(agent: str, instance: str) -> dict:
+        """The instance's own ``GET /v1/prompt`` (its token, read here and never returned) with the turn priced by the
+        panel's table and each section's estimated tokens; ``prompt: null`` before the first turn since its start.
+        ``old`` — its server is older than v5.6 and doesn't serve it; ``error`` — it didn't answer."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        out = {"instance": inst.name, "prompt": None, "cost": None, "old": False, "error": None, "started_at": None}
+        token = rd.server_token(inst)
+        if not token:
+            return out | {"error": f"{inst.name} has no server.token"}
+        status, body, _ms = http(f"{inst.url.rstrip('/')}/v1/prompt", {"Authorization": f"Bearer {token}"})
+        if status == 404:
+            return out | {"old": True}
+        if status != 200 or not isinstance(body, dict):
+            return out | {"error": f"HTTP {status}" if status else "unreachable"}
+        prompt = body.get("prompt")
+        if not isinstance(prompt, dict):
+            with contextlib.suppress(Exception):  # Docker unreadable: the start is unknown
+                out["started_at"] = (runner.list(inst.name).get("server") or {}).get("started_at")
+            return out
+        spent = prompt.get("tokens")
+        cost = us._model_cost({"model": prompt.get("model"), **spent}, rollups.ttl_of(inst))[0] if spent else None
+        sections = [s | {"estimate": text_tokens(s["text"])} for s in prompt["sections"]]
+        return scrub(out | {"prompt": prompt | {"sections": sections}, "cost": cost})
 
     # --- v5.3: the log explorer (LUMI-352) — every log on the box, merged, filtered, followed ---------------------
 

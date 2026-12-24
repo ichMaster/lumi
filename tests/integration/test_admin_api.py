@@ -1234,3 +1234,52 @@ def test_v5_6_devs_text_is_copied_to_prod_with_the_typed_prod(conf):
     assert ("prod", "server", "restart") in runner.calls
     [entry] = _audit(client, instance="prod", result="done")
     assert (entry["action"], entry["target"]) == ("text copy", path)
+
+
+def test_v5_6_the_prompt_is_the_instances_own_priced_by_the_panel_with_no_secret_in_it(models_world):
+    """LUMI-370: the whole text of every section as the instance served it, the turn's price from the panel's table, each
+    section's estimated tokens; a secret typed into a message is redacted; one GET, nothing else."""
+    from admin import usage as us
+    from core.authored import tokens
+    from tests._admin_world import SECRETS, all_secret_values, prompt_answer
+
+    client, _runner, servers, _tmp = models_world
+    served = servers.prompts["dev"] = prompt_answer()
+    served["messages"][0]["text"] = f"мій ключ {SECRETS['dev']['server.token']}"
+    servers.urls.clear()
+    r = client.get("/api/agents/lili/dev/prompt", headers=AUTH)
+    assert r.status_code == 200
+    got = r.json()
+    assert (got["instance"], got["old"], got["error"], got["started_at"]) == ("dev", False, None, None)
+    sections = got["prompt"]["sections"]
+    assert [(s["name"], s["cached"], s["text"]) for s in sections] == [(s["name"], s["cached"], s["text"])
+                                                                      for s in served["sections"]]
+    assert [s["estimate"] for s in sections] == [tokens(s["text"]) for s in served["sections"]]
+    p = us.pricing_for("claude-haiku-4-5")
+    expected = (1200 * p.input + 500 * p.output + 20000 * p.cache_read + 300 * p.cache_write("5m")) / 1_000_000
+    assert got["cost"] == pytest.approx(expected) and expected > 0
+    assert not any(v in r.text for v in all_secret_values()) and got["prompt"]["messages"][0]["text"].startswith("мій ключ")
+    assert [u.rsplit("/v1/", 1)[1] for u in servers.urls] == ["prompt"] and servers.posts == []
+
+
+def test_v5_6_the_prompt_says_no_turn_yet_an_older_server_and_an_unreachable_one(models_world):
+    client, runner, servers, _tmp = models_world
+    url = "/api/agents/lili/dev/prompt"
+    assert client.get(url, headers=AUTH).json()["old"] is True  # its server has no such route
+    servers.prompts["dev"] = None  # served, no turn since the start
+    _server_started(runner, datetime(2026, 11, 10, 14, 0, tzinfo=UTC))
+    got = client.get(url, headers=AUTH).json()
+    assert (got["prompt"], got["old"], got["error"], got["started_at"]) == (None, False, None, "2026-11-10T14:00:00+00:00")
+
+    def unreadable(name):
+        raise RuntimeError("no docker")
+    runner.list = unreadable  # Docker unreadable: the start unknown, the view still answers
+    assert client.get(url, headers=AUTH).json()["started_at"] is None
+    from tests._admin_world import prompt_answer
+    servers.prompts["dev"] = prompt_answer(status="running", tokens=None, model=None, latency_ms=None)
+    got = client.get(url, headers=AUTH).json()
+    assert got["cost"] is None and got["prompt"]["status"] == "running"  # no figures until the call ends
+    servers.down.add("dev")
+    got = client.get(url, headers=AUTH).json()
+    assert (got["prompt"], got["error"]) == (None, "unreachable")
+    assert client.get("/api/agents/lili/nope/prompt", headers=AUTH).status_code == 404

@@ -94,7 +94,8 @@ const NAV = {
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
       { id: "schedule", label: "nav.views.schedule", icon: "calendar-blank", section: "schedule" },
       { id: "models", label: "nav.views.models", icon: "cpu", section: "models" },
-      { id: "texts", label: "nav.views.texts", icon: "text-aa", section: "texts" }] }],
+      { id: "texts", label: "nav.views.texts", icon: "text-aa", section: "texts" },
+      { id: "prompt", label: "nav.views.prompt", icon: "terminal-window", section: "prompt" }] }],
 };
 const BODY = {};  // a section with fixed controls renders into its body (none since the v5.3 Logs view)
 
@@ -522,7 +523,8 @@ function setInstance(name) {
 const VIEWS = { overview: renderOverview, health: renderHealth, incidents: renderIncidents, containers: renderContainers,
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
-                usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts };
+                usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
+                prompt: renderPrompt };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -3208,7 +3210,7 @@ async function rollback(name, ts) {  // preview first: a file goes back whole, l
   if (!p.ok) { setAction(t("actions.refused", { what, error: p.problems.join("; ") }), true); return; }
   const words = [t("configHistory.rollbackBody", { instance: name }), ...(p.notes || [])];
   const text = p.hashes && "copy" in p.hashes;  // v5.6: one of her texts — its diff, line by line
-  const body = text ? el("div", {}, words.map((w) => el("div", {}, w)), diffBlock(p.diff)) : words.join("\n");
+  const body = text ? el("div", { class: "tx-plan" }, words.map((w) => el("div", {}, w)), diffBlock(p.diff)) : words.join("\n");
   // previewed and confirmed on dev too: the dialog shows the changes and the later ones a file takes back with it
   const confirm = await askConfirm(name, t("configHistory.rollbackTitle", { when: whenOf(ts) }), {
     always: true, body, action: t("configHistory.rollbackAction"), diff: changesDiff(p.changes) });
@@ -3651,7 +3653,7 @@ async function textPlan({ what, target, path, previewPath, body, title, action, 
       return;
     }
     const confirm = await askConfirm(target, title, { always: true, action,
-      body: el("div", {}, (p.notes || []).map((n) => el("div", { class: "ed-note" }, n)), lead ? el("div", {}, lead) : "",
+      body: el("div", { class: "tx-plan" }, (p.notes || []).map((n) => el("div", { class: "ed-note" }, n)), lead ? el("div", {}, lead) : "",
                p.restart ? el("div", {}, t("texts.restarts", { instance: target })) : "", p.diff ? diffBlock(p.diff) : "") });
     if (confirm === null) { say(t("actions.cancelled", { what }), true); return; }
     const r = await runWrite(what, () => api(path, { method: "POST", body: JSON.stringify({ ...body, hashes: p.hashes, confirm }) }));
@@ -3725,6 +3727,150 @@ async function downloadPatch() {  // fetched with the token, saved as a blob, li
 window.addEventListener("beforeunload", (ev) => {  // the browser asks before a reload or a closed tab drops an edit
   if (Object.keys(tv.drafts).length) { ev.preventDefault(); ev.returnValue = ""; }
 });
+
+// --- the Prompt view (v5.6 LUMI-370, design/v5/handoff/prototype/Prompt.dc.html) ---------------------------------------
+// The last turn's prompt on one instance, as the model got it (/api/agents/<agent>/<instance>/prompt): that turn's own
+// tokens and price, the system prompt section by section with its size and the place of the cache split, the messages —
+// and two copy buttons for the exact text, folded parts included. Read-only: no model call, no turn lock.
+const PROMPT_FOLD = 1600;  // a longer text shows this many characters first
+const PROMPT_MESSAGES = 6;  // the newest messages shown until the rest are asked for
+const PROMPT_GAP = "\n\n";  // core/prompt.py SECTION_GAP: what stands between two sections
+const COPIED_MS = 2200;
+const pv = { instance: null, data: null, open: new Set(), copied: null, timer: null };
+
+const textBytes = (s) => new TextEncoder().encode(s).length;
+const sizeOf = (n) => n == null || n >= 1024 ? kb(n) : `${n} B`;
+const count = (n) => n == null ? "—" : Number(n).toLocaleString("en-US");
+
+function sectionLabel(name) { return STRINGS.prompt.sections[name] || name; }
+
+function systemText(p) { return p.sections.map((s) => s.text).join(PROMPT_GAP); }
+
+function messageLine(m) {
+  return `${m.role}: ${m.text}${m.images ? ` ${plural("prompt.images", m.images, { n: m.images })}` : ""}`;
+}
+
+function wholePrompt(p) {  // the /prompt command's own layout
+  return ["[SYSTEM]", systemText(p), "", "[MESSAGES]", ...p.messages.map(messageLine)].join("\n");
+}
+
+async function copyPrompt(which) {
+  const p = pv.data.prompt;
+  const text = which === "system" ? systemText(p) : wholePrompt(p);
+  if (!await copyText(text)) { showToast(t("prompt.copyRefused"), "bad"); return; }
+  clearTimeout(pv.timer);
+  pv.copied = { which, size: sizeOf(textBytes(text)) };
+  drawPrompt();
+  pv.timer = setTimeout(() => { pv.copied = null; if (state.view === "prompt") drawPrompt(); }, COPIED_MS);
+}
+
+function copyButton(which, label) {
+  const done = pv.copied && pv.copied.which === which;
+  return el("button", { class: `btn ${which === "all" ? "btn-primary" : "btn-secondary"} ${done ? "done" : ""}`.trim(), type: "button",
+                        onclick: () => copyPrompt(which) }, icon(done ? "check" : "copy", 13),
+    done ? t("prompt.copied", { size: pv.copied.size }) : label);
+}
+
+function promptStrip(p, cost) {
+  const k = p.tokens || {};
+  const cells = [["input", count(k.input)], ["cacheRead", count(k.cache_read)], ["cacheWrite", count(k.cache_write)],
+                 ["output", count(k.output)], ["system", sizeOf(p.system_bytes)]];
+  const status = p.status === "done" ? "" : t(p.status === "running" ? "prompt.running" : "prompt.failed");
+  return el("div", { class: "pr-top" },
+    el("div", { class: "pr-counts" }, cells.map(([key, v]) => el("div", { class: "cell" },
+      el("span", { class: "k" }, t(`prompt.counts.${key}`)), el("span", { class: "v" }, v)))),
+    el("div", { class: "pr-turn" },
+      el("span", {}, [t("prompt.lastTurn"), localStamp(p.at), p.channel, status].filter(Boolean).join(" · ")),
+      el("span", { class: "mono" }, [p.model, cost == null ? "" : usd(cost), p.latency_ms == null ? "" : ms(p.latency_ms)]
+        .filter(Boolean).join(" · "))),
+    el("div", { class: "acts" },
+      el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("prompt.again"), title: t("prompt.again"),
+                     onclick: () => renderView(false) }, icon("arrows-clockwise", 13)),
+      copyButton("system", t("prompt.copySystem")), copyButton("all", t("prompt.copyAll"))));
+}
+
+function splitAt(p) {  // the first section after the cached part, when the prompt has one; else -1
+  const i = p.sections.findIndex((s) => !s.cached);
+  return p.cache && i > 0 ? i : -1;
+}
+
+function promptOutline(p) {
+  const jump = (id, name, size) => el("button", { class: "pr-link", type: "button",
+    onclick: () => { const n = $(`#${id}`); if (n) n.scrollIntoView({ block: "start" }); } },
+    el("span", { class: "name" }, name), el("span", { class: "size" }, size));
+  const at = splitAt(p);
+  return el("nav", { class: "pr-outline", "aria-label": t("prompt.outline") },
+    el("div", { class: "tx-h" }, `${t("prompt.system")} · ${sizeOf(p.system_bytes)}`),
+    p.sections.map((s, i) => [i === at ? el("div", { class: "pr-cut" }, t("prompt.split")) : "",
+                              jump(`pr-${s.name}`, sectionLabel(s.name), sizeOf(s.bytes))]),
+    el("div", { class: "tx-h" }, t("prompt.messages", { n: p.messages.length })),
+    jump("pr-messages", t("prompt.conversation"), sizeOf(p.messages.reduce((a, m) => a + m.bytes, 0))));
+}
+
+function folded(key, text) {  // the text, a long one's start with a button for the rest
+  if (pv.open.has(key) || text.length <= PROMPT_FOLD) return { text, more: "" };
+  const cut = text.lastIndexOf("\n", PROMPT_FOLD);
+  const start = text.slice(0, cut > PROMPT_FOLD / 2 ? cut : PROMPT_FOLD);
+  return { text: start, more: el("button", { class: "btn btn-ghost", type: "button",
+                                             onclick: () => { pv.open.add(key); drawPrompt(); } },
+                                 t("prompt.showRest", { size: sizeOf(textBytes(text) - textBytes(start)) })) };
+}
+
+function promptSection(s) {
+  const f = folded(s.name, s.text);
+  return el("section", { class: "pr-section", id: `pr-${s.name}` },
+    el("div", { class: "pr-h" }, sectionLabel(s.name),
+      el("span", { class: "figures" }, `${sizeOf(s.bytes)} · ${t("texts.tokens", { n: count(s.estimate) })}`)),
+    el("pre", { lang: "uk" }, f.text), f.more, s.cut ? el("p", { class: "dim" }, t("prompt.cut")) : "");
+}
+
+function promptMessages(p) {
+  const all = pv.open.has("+messages") || p.messages.length <= PROMPT_MESSAGES;
+  const from = all ? 0 : p.messages.length - PROMPT_MESSAGES;
+  return el("section", { class: "pr-section", id: "pr-messages" },
+    el("div", { class: "pr-h" }, t("prompt.messages", { n: p.messages.length })),
+    all ? "" : el("button", { class: "btn btn-ghost", type: "button",
+                              onclick: () => { pv.open.add("+messages"); drawPrompt(); } }, t("prompt.showEarlier", { n: from })),
+    p.messages.slice(from).map((m, i) => {
+      const f = folded(`message ${from + i}`, m.text);
+      return el("div", { class: `pr-msg ${m.role === "assistant" ? "hers" : ""}`.trim() },
+        el("span", { class: "role" }, m.role),
+        el("div", {}, el("pre", { lang: "uk" }, f.text), f.more,
+          m.images ? el("span", { class: "dim" }, plural("prompt.images", m.images, { n: m.images })) : "",
+          m.cut ? el("p", { class: "dim" }, t("prompt.cut")) : ""));
+    }));
+}
+
+function drawPrompt() {
+  const d = pv.data, name = pv.instance;
+  if (!d || name !== state.instance) return;
+  const view = t("nav.views.prompt");
+  const put = (...nodes) => $("#prompt").replaceChildren(...nodes);
+  if (d.old) { put(emptyState("terminal-window", t("prompt.old", { instance: name }), t("prompt.oldSub"))); return; }
+  if (d.error) { put(errorState(view, t("prompt.unreachable", { instance: name, error: d.error }))); return; }
+  if (!d.prompt) {
+    put(emptyState("terminal-window", t("prompt.noTurn"),
+                   t(d.started_at ? "prompt.noTurnSince" : "prompt.noTurnSub", { instance: name, time: localStamp(d.started_at) })));
+    return;
+  }
+  const p = d.prompt, at = splitAt(p), k = p.tokens || {};
+  put(promptStrip(p, d.cost),
+    el("div", { class: "pr-layout" }, promptOutline(p),
+      el("div", { class: "pr-body" },
+        p.sections.map((s, i) => [i === at ? el("div", { class: "pr-split" }, icon("git-diff", 13),
+          t("prompt.cacheSplit", { read: count(k.cache_read), write: count(k.cache_write) })) : "", promptSection(s)]),
+        promptMessages(p))));
+}
+
+async function renderPrompt() {
+  const name = state.instance;
+  const data = await api(`/api/agents/${state.agent}/${name}/prompt`);
+  if (state.instance !== name) return;
+  const same = pv.instance === name && pv.data && pv.data.prompt && data.prompt && pv.data.prompt.at === data.prompt.at;
+  if (!same) { pv.open = new Set(); pv.copied = null; }  // another turn: folded again
+  Object.assign(pv, { instance: name, data });
+  drawPrompt();
+}
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------
 // One instance (the switcher; prod red): her timetable as rows (/api/agents/<agent>/<instance>/schedule, LUMI-363) —

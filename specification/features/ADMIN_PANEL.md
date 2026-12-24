@@ -133,8 +133,8 @@ episode — one failing message, one recovery, at most one failing message per i
   explorer and alert rules, the audit of every change; then her schedule and models, her authored texts and the
   prompt, her state, the conversation history, her memory (the summaries, the facts), thoughts, gallery, journal,
   files and their edits.
-- Editing her canon and other authored texts: planned in **v5.6** as an instance's own copy (the owner, 2026-11-20,
-  replacing "not planned").
+- Editing her canon and other authored texts: **v5.6**, as an instance's own copy over the release's file, and the
+  prompt of her last turn beside it ([ADMIN_PANEL_II.md](ADMIN_PANEL_II.md), the owner, 2026-11-20).
 - Users, the allowlist, invites, consent, other users' memory — **v7.4**, which extends this panel.
 - TLS, public exposure, security scans — **v7.1**.
 

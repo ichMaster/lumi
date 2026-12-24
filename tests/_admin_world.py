@@ -79,6 +79,7 @@ class FakeServers:
         self.busy: set[str] = set()  # v5.5: the instances whose turn holds the lock (a command → 409)
         self.schedules: dict[str, dict] = {}  # v5.5 (LUMI-363): each GET /v1/schedule answer (absent → 404, off)
         self.directives: list[tuple[str, dict]] = []  # v5.5 (LUMI-363): each POST /v1/directive's (instance, body)
+        self.prompts: dict[str, dict | None] = {}  # v5.6 (LUMI-370): each GET /v1/prompt's prompt (absent → 404, old)
 
     def __call__(self, url: str, headers: dict):
         self.urls.append(url)
@@ -99,6 +100,10 @@ class FakeServers:
             if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
                 return 401, None, 10.0
             return (200, self.schedules[name], 10.0) if name in self.schedules else (404, None, 10.0)
+        if url.endswith("/v1/prompt"):  # v5.6 (LUMI-370): the last turn's prompt, behind the token
+            if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
+                return 401, None, 10.0
+            return (200, {"prompt": self.prompts[name]}, 10.0) if name in self.prompts else (404, None, 10.0)
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
 
     def post(self, url: str, headers: dict, body: dict | None = None, timeout: float = 90.0):
@@ -136,6 +141,24 @@ class FakeServers:
                          "error": "LLMError"}, 30000.0
         return 200, {"ok": True, "model": "gemini-3.1-pro-preview", "ms": 4100, "answer": "Так, я тут.",
                      "error": None}, 4100.0
+
+
+def prompt_answer(**over) -> dict:
+    """A turn's prompt as ``Core.prompt_view`` gives it (the real builder over an authored turn): a long canon, the
+    cached prefix and the per-turn tail, nine messages, one of them with a picture."""
+    from core.prompt import join_sections, prompt_view, system_sections
+
+    canon = "# Я\nТи — Лілі.\n\n# Голос\n" + "\n".join(f"Рядок канону номер {i} — тепло й коротко." for i in range(90))
+    sections = system_sections([("canon", canon), ("inner_voice", "# Думка\nСпершу <think>, тоді слова.")],
+                               facts=["любить каву"], mood="тиша", ambient="четвер, вечір", closeness="близько",
+                               style="коротко")
+    messages = [{"role": "assistant" if i % 2 else "user", "content": f"репліка {i}"} for i in range(8)]
+    messages.append({"role": "user", "content": [{"type": "text", "text": "що тут?"}, {"type": "image", "source": {}}]})
+    system, cache_prefix = join_sections(*sections)
+    return prompt_view({"system": system, "cache_prefix": cache_prefix, "sections": sections, "messages": messages,
+                        "at": "2026-11-10T14:58:00+00:00", "origin": "turn", "channel": "window", "cache": True,
+                        "status": "done", "model": "claude-haiku-4-5", "latency_ms": 4200,
+                        "tokens": {"input": 1200, "cache_read": 20000, "cache_write": 300, "output": 500}} | over)
 
 
 def redact_all(cfg: AdminConfig, text: str) -> str:

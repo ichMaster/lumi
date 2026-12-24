@@ -3278,6 +3278,164 @@ def test_v5_6_the_texts_view_is_in_the_rail_and_its_strings_and_icons_exist():
     assert "innerHTML" not in section
 
 
+# --- v5.6 (LUMI-370): the Prompt view -----------------------------------------------------------------------------------
+
+def _prompt_section() -> str:
+    js = _js()
+    return js[js.index("// --- the Prompt view"):js.index("// --- the Schedule view")]
+
+
+def _prompt_eval(tmp_path, body):
+    """The Prompt view in node over the panel's real answers: dev's turn, and each state without one; ``COPY`` is what the
+    browser answers to a copy, ``copied`` what it was given."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, build_world, prompt_answer
+
+    app, _cfg, _runner, servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+
+    def get():
+        r = client.get("/api/agents/lili/dev/prompt", headers=AUTH)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    answers = {"old": get()}
+    servers.prompts["dev"] = None
+    answers["none"] = get()
+    servers.prompts["dev"] = served = prompt_answer()
+    answers["turn"] = get()
+    servers.prompts["dev"] = prompt_answer(cache=False)
+    answers["uncached"] = get()
+    servers.prompts["dev"] = prompt_answer(status="running", tokens=None, model=None, latency_ms=None)
+    answers["running"] = get()
+    servers.down.add("dev")
+    answers["down"] = get()
+    js = _js()
+    line = js[js.index("const kb = "):]
+    script = (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+              + f"\nconst STRINGS = {json.dumps(_strings())};\nconst A = {json.dumps(answers)};\n"
+              + """
+const state = { view: "prompt", instance: "dev", agent: "lili", token: "TOKEN-XYZ-123" };
+const SECTION = new N("section"), copied = [], toasts = [], calls = [], jumps = [];
+let ANSWER = "turn", COPY = true;
+const $ = (sel) => sel === "#prompt" ? SECTION
+  : { scrollIntoView: () => jumps.push([sel, SECTION.all().some((n) => `#${n.attrs.id}` === sel)]) };
+const pad2 = (n) => String(n).padStart(2, "0"), clock = (d) => d.toTimeString().slice(0, 8);
+const showToast = (m, tone) => toasts.push([m, tone || "ok"]);
+const copyText = async (text) => { copied.push(text); return COPY; };
+const retryNow = () => {}, renderView = () => {};
+const api = async (path) => { calls.push(path); return A[ANSWER]; };
+""" + line[:line.index("\n") + 1] + _view_helpers("t", "el", "plural", "emptyState", "errorState", "localStamp")
+              + _prompt_section() + """
+const all = () => SECTION.all();
+const byClass = (c) => all().filter((n) => (n.className || "").split(" ").includes(c));
+const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
+const texts = (c) => byClass(c).map(words);
+const button = (text) => all().find((n) => n.tag === "button" && words(n).startsWith(text));
+const nodes = (c) => byClass(c)[0].children.filter((n) => n instanceof N);  // without the empty text nodes
+const pre = (id) => all().find((n) => n.attrs.id === id).all().find((n) => n.tag === "pre").textContent;
+const out = {};
+(async () => {
+""" + body + """
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+""")
+    return served, _node_eval(script)
+
+
+def test_v5_6_the_prompt_view_shows_the_turn_its_sections_and_the_split_between_the_right_ones(tmp_path):
+    served, got = _prompt_eval(tmp_path, """
+  await renderPrompt();
+  Object.assign(out, { strip: texts("cell"), turn: texts("pr-turn")[0], outline: nodes("pr-outline").map(words),
+    body: nodes("pr-body").map((n) => n.attrs.id || n.className), split: texts("pr-split"), calls,
+    figures: texts("figures"), folded: pre("pr-canon"), facts: pre("pr-facts"), more: words(button("Show the remaining")),
+    roles: texts("role"), msg: words(byClass("pr-msg").at(-1)), html: words(SECTION) });
+  button("The canon").on.click(); out.jumps = jumps;
+  button("Show the remaining").on.click(); out.canon = pre("pr-canon");
+  button("Show 3 earlier").on.click(); out.all = texts("role").length;
+  await renderPrompt(); out.kept = pre("pr-canon") === out.canon;
+  A.turn = { ...A.turn, prompt: { ...A.turn.prompt, at: "2026-11-10T15:10:00+00:00" } };  // the next turn
+  await renderPrompt(); out.refolded = pre("pr-canon") === out.folded;
+""")
+    names = [s["name"] for s in served["sections"]]
+    first_new = next(i for i, s in enumerate(served["sections"]) if not s["cached"])
+    assert 0 < first_new < len(names)
+    assert got["body"] == [*[f"pr-{n}" for n in names[:first_new]], "pr-split", *[f"pr-{n}" for n in names[first_new:]],
+                           "pr-messages"]
+    assert got["outline"][1 + first_new] == "cache split" and got["outline"][1].startswith("The canon")
+    assert len(got["split"]) == 1 and "20,000 tokens read, 300 written" in got["split"][0]
+    assert [c.split()[-1] for c in got["strip"][:4]] == ["1,200", "20,000", "300", "500"]
+    assert got["strip"][4] == f"system {served['system_bytes'] / 1024:.1f} KB"
+    assert "window" in got["turn"] and "claude-haiku-4-5 · $0.00" in got["turn"] and "4.2 s" in got["turn"]
+    canon = served["sections"][0]["text"]
+    assert canon.startswith(got["folded"]) and 800 < len(got["folded"]) <= 1600 and got["canon"] == canon
+    assert "tokens" in got["figures"][0] and got["facts"] == next(s["text"] for s in served["sections"] if s["name"] == "facts")
+    assert len(got["roles"]) == 6 and got["all"] == 9 and got["msg"].endswith("[1 image]")
+    assert got["jumps"] == [["#pr-canon", True]] and got["kept"] is True and got["refolded"] is True
+    assert got["calls"][0] == "/api/agents/lili/dev/prompt" and "TOKEN-XYZ" not in got["html"]
+
+
+def test_v5_6_both_copies_are_the_exact_text_folded_parts_included_and_a_refusal_is_said(tmp_path):
+    served, got = _prompt_eval(tmp_path, """
+  await renderPrompt();
+  await button("Copy the system part").on.click(); out.system = copied.at(-1); out.done = texts("done");
+  await button("Copy the whole prompt").on.click(); out.whole = copied.at(-1); out.doneAll = texts("done");
+  await new Promise((r) => setTimeout(r, COPIED_MS + 60)); out.after = texts("done");
+  COPY = false; await button("Copy the whole prompt").on.click(); out.refused = texts("done"); out.toasts = toasts;
+""")
+    system = "\n\n".join(s["text"] for s in served["sections"])
+    assert got["system"] == system and len(system.encode()) == served["system_bytes"]
+    lines = [f"{m['role']}: {m['text']}" for m in served["messages"]]
+    assert got["whole"] == "\n".join(["[SYSTEM]", system, "", "[MESSAGES]", *lines]) + " [1 image]"
+    assert got["done"] == [f"Copied — {len(system.encode()) / 1024:.1f} KB"]
+    assert got["doneAll"] == [f"Copied — {len(got['whole'].encode()) / 1024:.1f} KB"]
+    assert got["after"] == [] and got["refused"] == [] and [t[1] for t in got["toasts"]] == ["bad"]
+
+
+def test_v5_6_the_prompt_view_without_a_turn_an_older_server_one_down_and_a_turn_still_running(tmp_path):
+    _served, got = _prompt_eval(tmp_path, """
+  for (const k of ["none", "old", "down", "running", "uncached"]) {
+    ANSWER = k; await renderPrompt();
+    out[k] = words(SECTION); out[`${k} split`] = byClass("pr-split").length + byClass("pr-cut").length;
+  }
+  state.instance = "prod"; SECTION.replaceChildren(); drawPrompt(); out.other = SECTION.children.length;
+""")
+    assert got["none"].startswith("No turn yet since the restart") and "dev" in got["none"]
+    assert "older" not in got["none"] and "runs a version without this view" in got["old"]
+    assert "didn't answer: unreachable" in got["down"]
+    assert "still running" in got["running"] and got["running"].count("—") >= 4 and "$" not in got["running"]
+    assert got["uncached split"] == 0 and got["running split"] == 2  # prompt caching off: no split to show
+    assert got["other"] == 0  # dev's prompt is never drawn on prod's page
+
+
+def test_v5_6_the_prompt_view_is_in_the_rail_and_its_strings_and_icons_exist():
+    import re
+
+    from core.prompt import system_sections
+
+    js, strings, section = _js(), _strings(), _prompt_section()
+    assert "prompt: renderPrompt" in js[js.index("const VIEWS = "):]
+    assert '{ id: "prompt", label: "nav.views.prompt", icon: "terminal-window", section: "prompt" }' in js
+    assert '<section id="prompt" class="view" hidden></section>' in (STATIC / "index.html").read_text(encoding="utf-8")
+    keys = set(re.findall(r'"((?:prompt|texts|nav\.views)\.[\w.]+)"', section)) | {"prompt.imagesOne"}
+    keys |= {f"prompt.counts.{k}" for k in strings["prompt"]["counts"]}
+    assert not [k for k in keys if not _has(strings, k)]
+    unused = {f"prompt.{k}" for k in strings["prompt"]} - keys - {"prompt.counts", "prompt.sections"}
+    assert not unused, unused
+    prefix, tail = system_sections([("canon", "C")], ["с"], ["д"], ["т"], ["ф"], "к", "стиль", True, True, True, "зараз",
+                                   "настрій", "близько", "думки", "було", "факт", "Агора")
+    names = {n for n, _ in [*prefix, *tail]} | {"inner_voice", "news_rule", "web_rule", "journal_rule", "voice_tags"}
+    assert set(strings["prompt"]["sections"]) == names  # each of her prompt's sections has its label
+    icons = (STATIC / "icons.js").read_text(encoding="utf-8")
+    assert not [i for i in re.findall(r'(?:icon|emptyState)\("([a-z-]+)"', section) if f'"{i}":' not in icons
+                and f"  {i}:" not in icons]
+    assert "innerHTML" not in section and "state.token" not in section and "Authorization" not in section
+
+
 def test_v5_5_the_schedule_view_is_in_the_rail_and_every_schedule_string_it_uses_exists():
     import re
 

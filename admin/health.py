@@ -330,12 +330,15 @@ def evaluate(f: Facts) -> list[CheckResult]:
 # --- gathering the facts ----------------------------------------------------------------------------------------
 
 
+HTTP_MAX_BYTES = 4_000_000  # v5.6: her prompt is up to 1 MB of text, more as JSON
+
+
 def urllib_http(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, Any, float]:
     """A GET with a short timeout → ``(status, json or None, elapsed ms)``; any failure → status 0."""
     start = time.monotonic()
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
-            body = resp.read(1_000_000)
+            body = resp.read(HTTP_MAX_BYTES)
             status = resp.status
     except urllib.error.HTTPError as exc:
         return exc.code, None, (time.monotonic() - start) * 1000
