@@ -233,6 +233,20 @@ def test_the_replay_is_bounded():
     assert [d["text"] for _, d in _drain(bus.subscribe(replay=True))] == ["3", "4"]
 
 
+def test_v5_6_a_voice_doesnt_take_a_lines_place_in_the_replay():
+    """v5.6 code review #12: a voiced line is two events, so a new window was given half of the lines."""
+    bus = EventBus(replay_max=3)
+    for n in range(5):
+        bus.publish("thought", {"text": str(n), "voice": f"v{n}"})
+        bus.publish("voice", {"message": f"v{n}", "ready": True})
+    got = _drain(bus.subscribe(replay=True))
+    assert [d["text"] for e, d in got if e == "thought"] == ["2", "3", "4"]
+    assert [d["message"] for e, d in got if e == "voice"] == ["v2", "v3", "v4"]  # each line with its own, no other
+    for n in range(9):
+        bus.publish("voice", {"message": f"late{n}", "ready": True})  # voices of lines long gone stay bounded
+    assert len(_drain(bus.subscribe(replay=True))) == 6
+
+
 def _listen(client, headers):
     bus = client.app.state.service.bus
     got: dict = {}

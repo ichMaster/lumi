@@ -222,7 +222,8 @@ class EventBus:
     ``publish`` never blocks (a full queue drops its oldest event); ``close`` ends every stream — the
     server's shutdown, so a listening client never holds a graceful stop open. v2.5: every event gets an
     SSE id ``<boot>-<seq>``, and the last ``REPLAY_MAX`` conversation events (``message`` / ``thought``) are
-    kept for listeners that ask for a replay — what happened meanwhile, or what a dropped stream missed."""
+    kept for listeners that ask for a replay — what happened meanwhile, or what a dropped stream missed. A line's
+    ``voice`` event is kept as long as the line is, and doesn't count (v5.6: every line of hers has one)."""
 
     def __init__(self, maxsize: int = EVENT_QUEUE_MAX, replay_max: int = REPLAY_MAX) -> None:
         self._maxsize = maxsize
@@ -231,7 +232,8 @@ class EventBus:
         self._closed = False
         self.boot = uuid.uuid4().hex[:8]  # another boot's id → the listener starts over (the whole buffer)
         self._seq = 0
-        self._replay: deque[_Item] = deque(maxlen=replay_max)
+        self._replay: deque[_Item] = deque()
+        self._replay_max = replay_max
 
     def _seq_after(self, last_event_id: str | None) -> int:
         """The sequence a resuming listener saw last — 0 (replay everything) for none / another boot."""
@@ -276,9 +278,22 @@ class EventBus:
             self._seq += 1
             item = _Item(event, data, f"{self.boot}-{self._seq}", self._seq)
             if event in _REPLAYABLE:
-                self._replay.append(item)
+                self._keep(item)
             for sub in self._subs:
                 _offer(sub, item)
+
+    def _keep(self, item: _Item) -> None:  # the caller holds the lock
+        """One more event for the replay; past ``replay_max`` lines the oldest line goes, its voice with it (and past
+        as many voices the oldest voice: one whose line is no longer here)."""
+        self._replay.append(item)
+        lines = [i for i in self._replay if i[0] != "voice"]
+        voices = [i for i in self._replay if i[0] == "voice"]
+        if len(lines) > self._replay_max:
+            gone = [lines[0], *(v for v in voices if v[1].get("message") == lines[0][1].get("voice"))]
+        else:
+            gone = voices[:max(0, len(voices) - self._replay_max)]
+        for i in gone:
+            self._replay.remove(i)
 
     def close(self) -> None:
         with self._lock:
