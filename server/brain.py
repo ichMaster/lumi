@@ -191,10 +191,9 @@ class BrainHost:
                         self._spoken_turn(spoken_seed(thought.text), source="thought")
                         result = "spoken"
                     else:
-                        self._push_thought(thought)
-                        if self._cfg.sched_show_to_outbox:  # a shown thought reaches Telegram / the voicer
-                            self._service.her_thought(thought.text, thought.emotion,
-                                                      getattr(self._core, "last_speech", None))
+                        self._service.show_thought(  # the window's chat, voiced (v5.6); Telegram only when asked
+                            {"kind": thought.kind, "text": thought.text, "emotion": thought.emotion,
+                             "when": thought.when}, to_outbox=self._cfg.sched_show_to_outbox)
                         result = "shown"
             except Exception as exc:  # noqa: BLE001 — a scheduled act never takes the host down
                 log.exception("scheduled %s failed", name)
@@ -261,10 +260,6 @@ class BrainHost:
         self._service.publish_message("lili", state.reply, source, state=state,
                                       pictures=turn_pictures(self._core), voice=voice_id)  # v4.2: what she made or sent
         self._service.her_line(state, getattr(self._core, "last_speech", None), voice_id)  # Telegram too
-
-    def _push_thought(self, thought: Any) -> None:
-        self._service.bus.publish("thought", {"kind": thought.kind, "text": thought.text,
-                                              "emotion": thought.emotion, "when": thought.when, "origin": None})
 
     # --- the thread -------------------------------------------------------------------------------------
     def start(self) -> bool:

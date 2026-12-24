@@ -246,7 +246,7 @@ class LineVoicer:
         return bool(self.switch is not None and self.switch.active and self.store is not None and self.tts is not None)
 
     # --- the queue --------------------------------------------------------------------------------------------
-    def write(self, fn: _Write, *args: Any, **fields: Any) -> None:
+    def write(self, fn: _Write | None, *args: Any, **fields: Any) -> None:
         """One outbox write in its turn. Run in the caller's thread when nothing is ahead of it — holding the queue's
         lock, so nothing else appends meanwhile; queued behind a line still being voiced otherwise."""
         with self._cv:
@@ -257,10 +257,10 @@ class LineVoicer:
         ``message`` push names the id and the ``voice`` push always comes after it."""
         return uuid.uuid4().hex if self.active else None
 
-    def line(self, fn: _Write, *args: Any, text: str, emotion: str | None, voice_id: Any = AUTO) -> str | None:
+    def line(self, fn: _Write | None, *args: Any, text: str, emotion: str | None, voice_id: Any = AUTO) -> str | None:
         """Her line's outbox record and, with a voice id, its voice. ``voice_id`` from :meth:`new_id` (``AUTO``: take
         one now). Returns the voice id, or ``None`` (the switch off — the record is written as any other, with
-        ``voice: null``)."""
+        ``voice: null``). v5.6: ``fn`` ``None`` — a line shown in the window only: voiced, no outbox record."""
         if voice_id is AUTO:
             voice_id = self.new_id()
         if voice_id is None:
@@ -275,7 +275,7 @@ class LineVoicer:
             self._enqueue(("line", fn, args, voice_id, text, emotion))
         return voice_id
 
-    def write_locked(self, fn: _Write, args: tuple[Any, ...], fields: dict[str, Any]) -> None:
+    def write_locked(self, fn: _Write | None, args: tuple[Any, ...], fields: dict[str, Any]) -> None:
         """``write`` for a caller that holds the queue's lock."""
         if self._queue or self._busy:
             self._enqueue(("write", fn, args, fields))
@@ -363,16 +363,16 @@ class LineVoicer:
             self._append(fn, args, fields)
 
     # --- the work ---------------------------------------------------------------------------------------------
-    def _append(self, fn: _Write, args: tuple[Any, ...], fields: dict[str, Any]) -> None:
+    def _append(self, fn: _Write | None, args: tuple[Any, ...], fields: dict[str, Any]) -> None:
         """One append — best-effort: a full disk never fails a turn."""
-        if self.outbox is None:
+        if self.outbox is None or fn is None:
             return
         try:
             fn(self.outbox, *args, **fields)
         except OSError:
             log.warning("outbox write failed", exc_info=True)
 
-    def _voice(self, fn: _Write, args: tuple[Any, ...], voice_id: str, text: str, emotion: str | None) -> None:
+    def _voice(self, fn: _Write | None, args: tuple[Any, ...], voice_id: str, text: str, emotion: str | None) -> None:
         spoken = voice_text(text, self.max_chars)
         started = self._timer()
         ok = False

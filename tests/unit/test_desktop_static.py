@@ -921,6 +921,10 @@ def test_v46_a_line_shows_voicing_then_play_or_nothing():
     js = _js()
     assert "voiceLine(her, result.voice);" in _fn("turn")  # your turn's outcome names it
     assert "voiceLine(hers, data.voice);" in _fn("onPush")  # a line from elsewhere too
+    assert "voiceLine(hers, data.voice);" in _fn("onThought")  # v5.6 (the owner): a thought she shows
+    assert "voiceLine(shown, res.voice);" in _fn("directive") and "return r;" in _fn("addCommand")  # and one he asked for
+    calls = [line for line in js.splitlines() if "addHers(" in line and not line.startswith("function ")]
+    assert len(calls) == 3  # every place her words enter the chat: a turn, a push, a thought — each voiced above
     assert 'if (event === "voice") {' in _fn("onPush")
     line = _fn("voiceLine")
     assert "VOICE_ID.test(vid)" in line and 'text: t("voice.voicing")' in line

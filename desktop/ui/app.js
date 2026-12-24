@@ -443,6 +443,7 @@ function addCommand(line, result) {
   }
   r.content.append(block);
   append(r.node);
+  return r;
 }
 
 function addNote(text) {
@@ -649,8 +650,9 @@ function onThought(data) {
   renderThoughts();
   countMissed(data);
   const kind = String(data.kind || "");
-  addHers(String(data.text || ""), { time: pushedStamp(data), first: true, emotion: data.emotion,
+  const hers = addHers(String(data.text || ""), { time: pushedStamp(data), first: true, emotion: data.emotion,
     label: t("her.thought", { kind: (S.thoughtKinds && S.thoughtKinds[kind]) || kind }) });
+  voiceLine(hers, data.voice);  // v5.6: voiced as her other lines
 }
 
 function thoughtTime(when) {
@@ -1550,7 +1552,8 @@ async function directive(line, queuedRow) {
     const res = await api("/v1/directive", { line });
     if (res.state) absorb(res.state);
     const thought = res.thought;
-    addCommand(line, { text: thought ? thought.text : t("note.directive", { kind: line.split(/\s+/, 1)[0], mode: res.mode || "" }) });
+    const shown = addCommand(line, { text: thought ? thought.text : t("note.directive", { kind: line.split(/\s+/, 1)[0], mode: res.mode || "" }) });
+    voiceLine(shown, res.voice);  // v5.6: her thought, voiced as her other lines
   } catch (e) {
     if (e.kind === "token_refused" || e.kind === "no_server") { showScreen(e.kind, e.message); return; }
     addNote(t("note.failed", { detail: e.message }));

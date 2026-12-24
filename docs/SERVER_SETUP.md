@@ -279,7 +279,8 @@ The Gallery leaves out what is in the trash. `GET /v1/state.features` says `acti
 download into `~/Downloads` and opens an http(s) link in the default browser itself, behind its key.
 
 **v4.6 (her voice — the server's side).** While the switch is on, the server voices each of her lines **once**,
-after the line is shown: a reply in the window, a Telegram turn, a nudge, a spoken or shown thought. It uses the box's
+after the line is shown: a reply in the window, a Telegram turn, a nudge, a spoken or shown thought (a shown one also
+while `scheduler.show_to_outbox` is off, since v5.6: the window shows it in the chat). It uses the box's
 ElevenLabs key and voice (`voice.elevenlabs_api_key`, `voice.voice_id`, `voice.model`), her voice tags and the
 emotion's voice settings.
 - The file goes to `<data root>/voice/<user_id>/<id>.mp3` and is removed after 30 days (checked at start and daily).

@@ -163,6 +163,37 @@ def test_a_shown_thought_goes_out_only_when_asked(tmp_path):
     assert _outbox(other) == [("lili", THOUGHT)]
 
 
+def test_v56_a_shown_thought_is_voiced_for_the_window_even_when_telegram_doesnt_get_it(tmp_path):
+    """The owner, 2026-12-24: every line of hers in the window's chat has a voice — the shown thoughts too."""
+    from server.app import create_app as make
+    from server.voice import VoiceSetup
+    from voice.tts import MockTTS
+
+    every = '[[schedule]]\ndirective = "think"\nevery = "10m"\nshow = true\n'
+    for name, to_outbox in (("window", False), ("both", True)):
+        root = tmp_path / name
+        root.mkdir()
+        host, _app, core, now = _setup(root, schedule=every, sched_show_to_outbox=to_outbox)
+        core._llm, core._voice_tags = MockLLMClient(f"[sighs] {THOUGHT}\nЕМОЦІЯ: tender"), "палітра"
+        tts = MockTTS()
+        service = make(core, token=TOKEN, env="dev", version="5.6.0", outbox=Outbox(root / "outbox.jsonl"),
+                       voice=VoiceSetup(tts=tts, root=root / "voice", switch_path=root / "voice.json", first=True)
+                       ).state.service
+        host._service = service
+        sub = service.bus.subscribe()
+        host.scheduler_tick(now)
+        assert service.voicer.drain(5)
+        events = [(e, d) for e, d in _drain(sub) if e in {"thought", "voice"}]
+        assert [e for e, _ in events] == ["thought", "voice"]  # the line first, then its audio
+        vid = events[0][1]["voice"]
+        assert events[1][1] == {"message": vid, "ready": True} and events[0][1]["text"] == THOUGHT
+        assert tts.calls == [(f"[sighs] {THOUGHT}", "tender")]  # once, with her voice tags
+        records = fifo.read_since(root / "outbox.jsonl", 0)
+        assert [r["voice"] for r in records] == ([f"{vid}.mp3"] if to_outbox else [])
+        replayed = [(e, d.get("voice") or d.get("message")) for e, d in _drain(service.bus.subscribe(replay=True))]
+        assert replayed == [("thought", vid), ("voice", vid)]  # a window opened later gets its ▶ too
+
+
 def test_the_server_wiring_helpers(tmp_path):
     cfg = dataclasses.replace(load_config(load_env=False), outbox_path=tmp_path / "o.jsonl")
     assert outbox_of(dataclasses.replace(cfg, bridge=False, voice=False)) is None

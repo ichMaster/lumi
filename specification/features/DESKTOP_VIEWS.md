@@ -168,6 +168,8 @@ spoken thought that arrives meanwhile marks the Chat tab as unread.
   - Each item shows the time, the kind, the text, and the emotion's caption, as the strip does.
   - The strip beside the portrait stays as it is. v5.5.2 (the owner, 2026-12-24): a thought she shows is a line of the
     chat too, labelled with its kind, and every chat line carries its date and time.
+  - v5.6 (the owner, 2026-12-24): that line has her voice (▶) as every other line of hers in the chat, also while
+    Telegram doesn't get the shown thoughts; the thought of a `%directive` typed in the window too.
   - v5.5.2: "Latest day" keeps the view on the newest day by itself; a chosen date or a scrolled list is never moved.
   - v5.5.2: a thought's text carries no reply tags (`<emotion>`, `<intent>`, `<style>`, her voice tags); the old ones are
     cleaned as they are read, the stored records unchanged.

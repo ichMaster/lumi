@@ -1198,6 +1198,31 @@ def test_v46_the_state_carries_the_switch_only_where_the_server_can_voice(tmp_pa
     assert keyless.get("/v1/state", headers=AUTH).json()["voice"] == {"enabled": False, "available": False}
 
 
+def test_v56_a_directives_thought_is_voiced_where_a_window_shows_it(tmp_path):
+    def fire(line, client_id, **kw):
+        root = tmp_path / f"{client_id}{len(line)}{len(kw)}"
+        setup, tts = _voice_setup(root, **kw)
+        core = Core(llm=MockLLMClient("море\nЕМОЦІЯ: calm"), repository=JsonRepository(root / "s.json"), canon="C",
+                    model="m", thoughts_enabled=True)
+        service = (client := TestClient(create_app(core, token=TOKEN, env="dev", version="5.6.0", voice=setup))
+                   ).app.state.service
+        sub = service.bus.subscribe()
+        res = client.post("/v1/directive", json={"line": line}, headers={**AUTH, "X-Lumi-Client": client_id}).json()
+        assert service.voicer.drain(5) and res["thought"]["text"] == "море"
+        return res, [(e, d) for e, d in _bus_events(sub) if e in {"thought", "voice"}], tts
+
+    res, events, tts = fire("%think!", "tui-1")  # open: pushed to every window, naming its voice
+    assert [e for e, _ in events] == ["thought", "voice"] and events[0][1]["voice"] == res["voice"]
+    assert events[1][1] == {"message": res["voice"], "ready": True} and tts.calls == [("море", "calm")]
+    res, events, tts = fire("%think", "desktop-1")  # silent: only the asking window shows it
+    assert [e for e, _ in events] == ["voice"] and events[0][1]["message"] == res["voice"] and len(tts.calls) == 1
+    res, events, tts = fire("%think", "tui-1")  # silent elsewhere: no window shows it, nothing is paid
+    assert events == [] and tts.calls == [] and "voice" not in res
+    res, events, tts = fire("%think!", "desktop-1", first=False)  # the switch off: as before v5.6
+    assert [set(d) for _, d in events] == [{"kind", "text", "emotion", "when", "origin"}] and tts.calls == []
+    assert "voice" not in res
+
+
 def test_v46_a_client_turn_names_its_voice_and_the_voice_push_follows_the_message(tmp_path):
     client, tts = _voice_client(tmp_path)
     service = client.app.state.service

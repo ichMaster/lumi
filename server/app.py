@@ -527,10 +527,19 @@ class _Service:
         return self.voicer.line(mirror_reply, state, speech, text=speech or state.reply,
                                 emotion=state.emotion.value, voice_id=voice_id)
 
-    def her_thought(self, text: str, emotion: str, speech: str | None = None) -> str | None:
-        """v4.6: a shown thought to the outbox (``scheduler.show_to_outbox``), voiced like her lines while on.
-        v5.5.2: ``speech`` — the thought with her voice tags (``Core.last_speech``), for the voice only."""
-        return self.voicer.line(mirror_thought, text, emotion, 0.5, speech, text=speech or text, emotion=emotion)
+    def show_thought(self, thought: dict[str, Any], *, origin: str | None = None, push: bool = True,
+                     to_outbox: bool = False) -> str | None:
+        """v5.6 (the owner, 2026-12-24): a thought a window shows in its chat — a line of hers, so it is voiced as her
+        lines are while the switch is on, whether or not Telegram gets it. ``push`` — the ``thought`` event to every
+        listener, naming the ``voice`` whose push follows; ``to_outbox`` — Telegram and the voicer get it too
+        (``scheduler.show_to_outbox``). The voice speaks the thought with her voice tags (``Core.last_speech``).
+        Returns its voice id, or ``None``."""
+        text, emotion = thought["text"], thought["emotion"]
+        speech, voice_id = getattr(self.core, "last_speech", None), self.voicer.new_id()
+        if push:
+            self.bus.publish("thought", {**thought, **({"voice": voice_id} if voice_id else {}), "origin": origin})
+        record = (mirror_thought, text, emotion, 0.5, speech) if to_outbox else (None,)
+        return self.voicer.line(*record, text=speech or text, emotion=emotion, voice_id=voice_id)
 
     def publish_message(self, role: str, text: str, source: str, *, state: Any = None,
                         origin: str | None = None, pictures: list[str] | None = None,
@@ -1259,7 +1268,8 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
     @app.post("/v1/directive", dependencies=guarded)
     def directive(req: DirectiveRequest, x_lumi_client: str | None = Header(default=None)) -> dict[str, Any]:
         """v2.4: a typed ``%directive`` runs here, one at a time like a turn. An **open** thought is pushed
-        to every listener as ``thought``; a silent one only lands in her diary. Not a known directive →
+        to every listener as ``thought``; a silent one only lands in her diary. v5.6: ``voice`` — the thought's voice
+        id, while the switch is on and a window shows it. Not a known directive →
         ``is_directive: false`` (the client sends the line as chat, as in-process)."""
         origin = origin_of(x_lumi_client)
         parsed = parse_directive(req.line)
@@ -1271,9 +1281,13 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
             with usage_origin.usage_origin(usage_origin.directive(parsed.name) if parsed else "",
                                            usage_origin.channel_of(origin)):
                 outcome = service.core.run_directive(req.line, service.session)
-            payload = directive_payload(outcome)
-            if outcome.is_directive and outcome.mode == "open" and payload["thought"] is not None:
-                service.bus.publish("thought", {**payload["thought"], "origin": origin})
+                payload = directive_payload(outcome)
+                shown = outcome.is_directive and outcome.mode == "open"
+                # v5.6: voiced where a window shows it — an open one in every window, a silent one in the asking one
+                if payload["thought"] is not None and (shown or usage_origin.channel_of(origin) == "window"):
+                    voice_id = service.show_thought(payload["thought"], origin=origin, push=shown)
+                    if voice_id:
+                        payload["voice"] = voice_id
             snap = service.publish_state(origin)
         except Exception:  # think() is best-effort already; anything else is one readable line
             log.exception("directive failed")
