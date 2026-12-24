@@ -241,11 +241,12 @@ def test_an_ordinary_regex_runs(pattern):
 def test_every_pattern_the_check_lets_through_is_fast_on_its_worst_line(pattern):
     # v5.3 code review #1: whatever passes runs in bounded time on lines built to make it backtrack (a line is cut
     # to LINE_MAX first) — Python's re holds the GIL, so a slow one would stop the panel's every thread.
+    # The thread's own CPU time: on a busy machine the wall clock also counts what others ran meanwhile.
     test = lg.matcher(pattern, True)
     for line in ("a" * 5000, " " * 5000, "1." * 2500, "ab" * 2500, "ERROR " * 900, "x1:" * 1700):
-        started = time.monotonic()
+        started = time.thread_time()
         test(line)
-        assert time.monotonic() - started < 0.25, (pattern, line[:6])
+        assert time.thread_time() - started < 0.25, (pattern, line[:6])
 
 
 def test_a_one_megabyte_line_is_matched_in_bounded_time():
