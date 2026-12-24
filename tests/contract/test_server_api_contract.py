@@ -45,6 +45,7 @@ def test_the_route_set_is_pinned(tmp_path):
         ("WS", "/v1/dictation"),  # v4.7: dictation — the owner's audio in, the words out
         ("POST", "/v1/probe"),  # v5.2: the admin panel's model probe — owner only, one call
         ("GET", "/v1/models"),  # v5.5: the model each role runs now — owner only, read-only
+        ("GET", "/v1/prompt"),  # v5.6: the last turn's prompt — owner only, read-only
     }
 
 
@@ -1564,3 +1565,54 @@ def test_v55_a_runtime_switch_shows_in_the_reply_stack_at_once(tmp_path):
     assert out["profile"] == "gemini"
     assert by["reply"] == {"role": "reply", "provider": "gemini", "model": "gemini-3.1-pro-preview", "on": True}
     assert by["housekeeping"]["model"] == "gemini-2.5-flash-lite"
+
+
+# --- v5.6 LUMI-367: the last turn's prompt — owner only, read-only, never the turn lock, bounded ----------------------
+
+
+def test_v56_prompt_shape_and_the_cache_split(tmp_path):
+    client = _client(tmp_path)
+    assert client.get("/v1/prompt", headers=AUTH).json() == {"prompt": None}  # no turn since the start
+    client.post("/v1/turn", json={"text": "привіт"}, headers=AUTH | {"X-Lumi-Client": "desk-1"})
+    answer = client.get("/v1/prompt", headers=AUTH)
+    assert answer.headers["cache-control"] == "no-store"
+    out = answer.json()["prompt"]
+    assert set(out) == {"at", "origin", "channel", "status", "model", "latency_ms", "tokens", "cache", "system_bytes",
+                        "sections", "messages", "cut"}
+    assert set(out["tokens"]) == {"input", "cache_read", "cache_write", "output"} and out["status"] == "done"
+    assert all(set(s) == {"name", "cached", "text", "bytes", "cut"} for s in out["sections"])
+    assert all(set(m) == {"role", "images", "text", "bytes", "cut"} for m in out["messages"])
+    cached = [s["cached"] for s in out["sections"]]
+    assert out["sections"][0]["name"] == "canon" and cached == sorted(cached, reverse=True)  # the split: one place
+    assert out["messages"][-1]["role"] == "user" and "привіт" in out["messages"][-1]["text"]
+
+
+def test_v56_prompt_is_the_owners_only(tmp_path):
+    from tests._agora_world import OWNER_AUTH, ROOM_AUTH, agora_client
+
+    assert _client(tmp_path).get("/v1/prompt").status_code == 401
+    room = agora_client(tmp_path / "room")
+    assert room.get("/v1/prompt", headers=ROOM_AUTH).status_code == 403  # the room never reads his prompt
+    assert room.get("/v1/prompt", headers=OWNER_AUTH).status_code == 200
+
+
+def test_v56_prompt_is_bounded(tmp_path, monkeypatch):
+    from core import prompt as pr
+
+    client = _client(tmp_path)
+    client.post("/v1/turn", json={"text": "слово " * 2000}, headers=AUTH)
+    monkeypatch.setattr(pr.prompt_view, "__defaults__", (4096,))
+    out = client.get("/v1/prompt", headers=AUTH).json()["prompt"]
+    texts = [x["text"] for x in [*out["sections"], *out["messages"]]]
+    assert out["cut"] is True and sum(len(t.encode("utf-8")) for t in texts) <= 4096
+    assert out["messages"][-1]["cut"] is True and out["messages"][-1]["bytes"] > 4096  # its whole size is still said
+
+
+def test_v56_prompt_never_waits_for_the_turn_lock(tmp_path):
+    client = _client(tmp_path)
+    service = client.app.state.service
+    assert service.lock.acquire(timeout=1)
+    try:
+        assert client.get("/v1/prompt", headers=AUTH).status_code == 200
+    finally:
+        service.lock.release()

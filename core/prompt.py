@@ -13,8 +13,12 @@ v0.5) without the core's callers changing.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
+
+Section = tuple[str, str]  # v5.6: (name, text) — a named part of the system prompt
+SECTION_GAP = "\n\n"
 
 # Keep the model's *reasoning* out of the visible reply, parseably. Opus 4.8 will
 # otherwise narrate its planning into the answer text ("думаю. Це гра слів…"); a
@@ -199,8 +203,24 @@ def load_inner_voice(path: str | Path) -> str | None:
     return text or None
 
 
-def build_system_prompt(
-    canon: str,
+def build_system_prompt(canon: str, summaries: Sequence[str] | None = None, **overlays: Any) -> tuple[str, str]:
+    """Assemble the system prompt, ordered for **prompt caching** (v0.15): a **stable prefix**
+    then a **per-turn tail**. Returns ``(system, cache_prefix)`` where ``cache_prefix`` is the
+    stable head and ``system.startswith(cache_prefix)`` always holds.
+
+    The text is :func:`system_sections` joined (:func:`join_sections`) — its arguments are described there. With no
+    overlays the result is the canon verbatim (the v0.1 behavior): ``(canon, canon)``.
+    """
+    return join_sections(*system_sections([("canon", canon)], summaries, **overlays))
+
+
+def join_sections(prefix: Sequence[Section], tail: Sequence[Section]) -> tuple[str, str]:
+    """``(system, cache_prefix)`` — the sections' texts, a blank line between them."""
+    return SECTION_GAP.join(text for _, text in [*prefix, *tail]), SECTION_GAP.join(text for _, text in prefix)
+
+
+def system_sections(
+    head: Sequence[Section],
     summaries: Sequence[str] | None = None,
     day_summaries: Sequence[str] | None = None,
     week_summaries: Sequence[str] | None = None,
@@ -217,14 +237,14 @@ def build_system_prompt(
     recall: str | None = None,
     fact_recall: str | None = None,
     space_today: str | None = None,
-) -> tuple[str, str]:
-    """Assemble the system prompt, ordered for **prompt caching** (v0.15): a **stable prefix**
-    then a **per-turn tail**. Returns ``(system, cache_prefix)`` where ``cache_prefix`` is the
-    stable head and ``system.startswith(cache_prefix)`` always holds.
+) -> tuple[list[Section], list[Section]]:
+    """The system prompt as named sections ``(name, text)`` (v5.6): ``(prefix, tail)``, joined by
+    :func:`join_sections` into the exact text the model gets. The names are what ``GET /v1/prompt`` shows; the texts
+    can't be split by their headings afterwards, because the canon and the inner voice hold headings of their own.
 
-    - **Stable prefix** (cacheable — byte-identical within a session): the canon (persona) as
-      prose, then `# Як відповідати` (emotion + relational read), `# Памʼять про цю людину`
-      (the date-based memory layers coarse→fine + `## Про Віталія`), and `# Настрій дня` (locked per local
+    - **Stable prefix** (cacheable — byte-identical within a session): ``head`` (the canon and the authored
+      instructions that ride with it) as prose, then `# Як відповідати` (emotion + relational read), `# Памʼять про
+      цю людину` (the date-based memory layers coarse→fine + `## Про Віталія`), and `# Настрій дня` (locked per local
       day). The in-session digest is **not** here — it changes on compaction (see the tail), so
       keeping it off the prefix means a compaction never re-writes the static head.
     - **Per-turn tail** (recomputed each turn → never cached): `# Раніше в цій розмові` (the
@@ -234,11 +254,10 @@ def build_system_prompt(
       rebuilds it each turn), `# Що в мене на думці` (the last-24h thoughts), and finally — kept
       **last + most salient** — `# Стиль відповіді` (the :data:`STYLE_HEADER`; *form*, never competence).
 
-    With no overlays the result is the canon verbatim (the v0.1 behavior): ``(canon, canon)``.
     All overlay args are plain strings so this stays a pure string assembler.
     """
     # PREFIX — stable within a session (canon + instructions + memory + mood). Cacheable.
-    prefix = [canon]
+    prefix: list[Section] = list(head)
 
     fmt = []
     if emotion:
@@ -248,48 +267,84 @@ def build_system_prompt(
     if intent:  # v1.1: the arbiter's chosen style (off → absent, byte-identical)
         fmt.append(INTENT_INSTRUCTION)
     if fmt:
-        prefix.append("# Як відповідати\n\n" + "\n\n".join(fmt))
+        prefix.append(("answer_rules", "# Як відповідати\n\n" + "\n\n".join(fmt)))
 
     # Short memory grouped under one section, coarse → fine: weeks → days → recent sessions,
     # then long-term facts and the in-session digest.
-    mem = []
+    mem: list[Section] = []
     if week_summaries:
-        mem.append("## Останні тижні\n" + "\n".join(f"- {w}" for w in week_summaries))
+        mem.append(("weeks", "## Останні тижні\n" + "\n".join(f"- {w}" for w in week_summaries)))
     if day_summaries:
-        mem.append("## Останні дні\n" + "\n".join(f"- {d}" for d in day_summaries))
+        mem.append(("days", "## Останні дні\n" + "\n".join(f"- {d}" for d in day_summaries)))
     if summaries:
-        mem.append("## Останні розмови (детально)\n" + "\n".join(f"- {s}" for s in summaries))
+        mem.append(("sessions", "## Останні розмови (детально)\n" + "\n".join(f"- {s}" for s in summaries)))
     if facts:
-        mem.append("## Про Віталія\n" + "\n".join(f"- {f}" for f in facts))
-    if mem:
-        prefix.append("# Памʼять про цю людину\n\n" + "\n\n".join(mem))
+        mem.append(("facts", "## Про Віталія\n" + "\n".join(f"- {f}" for f in facts)))
+    if mem:  # the memory's heading stands above its first layer
+        mem[0] = (mem[0][0], "# Памʼять про цю людину\n\n" + mem[0][1])
+        prefix += mem
 
     if mood:
-        prefix.append("# Настрій дня\n\n" + f"{MOOD_HEADER}\n{mood}")
+        prefix.append(("mood", "# Настрій дня\n\n" + f"{MOOD_HEADER}\n{mood}"))
 
     # TAIL — recomputed each turn (digest, recall, ambient timestamp, closeness, thoughts); style last.
-    tail = []
+    tail: list[Section] = []
     if digest:  # the in-session compaction grows with the conversation (every LUMI_COMPACTION_BATCH
         # messages) — kept OFF the cached prefix so a compaction never re-writes the static head.
-        tail.append("# Раніше в цій розмові\n\n" + digest)
+        tail.append(("digest", "# Раніше в цій розмові\n\n" + digest))
     if recall:  # v0.17: the per-turn "relevant past moments" RAG block (query-relevant → never cached)
-        tail.append("# Релевантні моменти минулого\n\n" + recall)
+        tail.append(("recall", "# Релевантні моменти минулого\n\n" + recall))
     if fact_recall:  # v0.36: the per-turn fact-RAG push — top-K relevant non-core facts (never cached)
-        tail.append("# Релевантні факти\n\n" + fact_recall)
+        tail.append(("fact_recall", "# Релевантні факти\n\n" + fact_recall))
     if space_today:  # v3.2: «Агора сьогодні» — the room's day, in the tail so a new room line never moves the prefix
-        tail.append("# Агора сьогодні\n\n" + space_today)
+        tail.append(("room", "# Агора сьогодні\n\n" + space_today))
     if ambient:
-        tail.append("# Зараз\n\n" + ambient)
+        tail.append(("now", "# Зараз\n\n" + ambient))
     if closeness:  # v0.10: the active relationship level's block — rebuilt every turn
-        tail.append("# Близькість\n\n" + closeness)
+        tail.append(("closeness", "# Близькість\n\n" + closeness))
     if thoughts:  # v0.12: the last-24h dated diary — what's been on her mind (tone, not a report)
-        tail.append("# Що в мене на думці (за останню добу)\n\n" + thoughts)
+        tail.append(("thoughts", "# Що в мене на думці (за останню добу)\n\n" + thoughts))
     if style:  # kept last — most salient (recency); shapes form, never competence
-        tail.append("# Стиль відповіді\n\n" + f"{STYLE_HEADER}\n{style}")
+        tail.append(("style", "# Стиль відповіді\n\n" + f"{STYLE_HEADER}\n{style}"))
+    return prefix, tail
 
-    cache_prefix = "\n\n".join(prefix)
-    system = "\n\n".join(prefix + tail)
-    return system, cache_prefix
+
+# --- v5.6 (LUMI-367): the last turn's prompt as data, for GET /v1/prompt -------------------------------------------
+
+PROMPT_VIEW_MAX_BYTES = 1024 * 1024  # the most text one answer carries (her prompt is 30–80 KB)
+
+
+def message_text(content: Any) -> tuple[str, int]:
+    """A prompt message's text and the number of its images (their data never leaves the core)."""
+    if isinstance(content, str):
+        return content, 0
+    blocks = [b for b in content or () if isinstance(b, dict)]
+    return ("\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text"),
+            sum(1 for b in blocks if b.get("type") != "text"))
+
+
+def prompt_view(last: Mapping[str, Any], max_bytes: int = PROMPT_VIEW_MAX_BYTES) -> dict[str, Any]:
+    """What ``Core.last_prompt`` holds, safe to send: the sections and the messages in order, each with its whole size
+    in bytes; past ``max_bytes`` of text the rest is cut (``cut`` on the item and on the answer)."""
+    left = max_bytes
+
+    def fit(text: str) -> dict[str, Any]:
+        nonlocal left
+        raw = text.encode("utf-8")
+        kept = text if len(raw) <= left else raw[:left].decode("utf-8", errors="ignore")
+        left -= len(kept.encode("utf-8"))
+        return {"text": kept, "bytes": len(raw), "cut": len(kept) < len(text)}
+
+    prefix, tail = last["sections"]
+    sections = [{"name": name, "cached": cached} | fit(text)
+                for part, cached in ((prefix, True), (tail, False)) for name, text in part]
+    messages = []
+    for m in last["messages"]:
+        text, images = message_text(m["content"])
+        messages.append({"role": m["role"], "images": images} | fit(text))
+    return {**{k: last.get(k) for k in ("at", "origin", "channel", "status", "model", "latency_ms", "tokens", "cache")},
+            "system_bytes": len(last["system"].encode("utf-8")),
+            "sections": sections, "messages": messages, "cut": any(x["cut"] for x in [*sections, *messages])}
 
 
 # A visible divider for the /prompt dump — shows where the cached prefix ends (v0.15).

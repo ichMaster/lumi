@@ -109,13 +109,16 @@ from core.nudge import should_nudge
 from core.placeholders import resolve_placeholders
 from core.prompt import (
     REASONING_DIRECTIVE,
-    build_system_prompt,
+    Section,
+    join_sections,
     load_canon,
     load_inner_voice,
+    prompt_view,
     split_emotion,
     split_intent,
     split_reasoning,
     split_style,
+    system_sections,
 )
 from core.repository import (
     Closeness,
@@ -838,7 +841,8 @@ class Core:
         # v1.4: time-to-first-symbol — ms from the model call to the first SHOWN prose delta (streaming
         # only; None on a blocking turn or a reply that was all reasoning). Reset per reply turn.
         self.last_ttft_ms: int | None = None
-        # The exact prompt sent on the last turn, for inspection ({system, messages}).
+        # The exact prompt sent on the last turn, for inspection ({system, cache_prefix, messages}; v5.6: + its
+        # sections, time, channel and that turn's own figures — ``prompt_view``).
         self.last_prompt: dict | None = None
         # How many messages the last turn folded into the session digest (0 if none).
         self.last_compaction: int = 0
@@ -1698,6 +1702,13 @@ class Core:
         directive entirely — the voice turn streams prose immediately instead of a think block;
         everything else in the prompt is identical.
         """
+        return join_sections(*self._system_sections(session, recall, fact_recall, reasoning=reasoning))
+
+    def _system_sections(
+        self, session: Session, recall: str | None = None, fact_recall: str | None = None,
+        *, reasoning: bool = True,
+    ) -> tuple[list[Section], list[Section]]:
+        """:meth:`_system_prompt` as named sections (v5.6) — ``(prefix, tail)``, joined by ``join_sections``."""
         # date-based recall three date-based layers (cumulative): per-WEEK digests (last week_days) →
         # per-DAY digests (last day_days) → per-SESSION detail (last session_days). Coarse → fine.
         today = self._clock().date()
@@ -1765,26 +1776,28 @@ class Core:
         # v0.38: this is the generic REASONING_DIRECTIVE, or her authored inner_voice.md when on.
         # v0.25: when the news tool is on, add the authored "how she delivers news" line (EN→UK, cited).
         directive = self._reasoning_directive if reasoning else ""  # v1.6.2: voice register drops it
-        canon = f"{self._canon}\n\n{directive}" if directive else self._canon
+        head: list[Section] = [("canon", self._canon)]
+        if directive:
+            head.append(("inner_voice", directive))
         if self._news_enabled:
             from core.news import NEWS_DIRECTIVE
 
-            canon = f"{canon}\n\n{NEWS_DIRECTIVE}"
+            head.append(("news_rule", NEWS_DIRECTIVE))
         # v0.27: when the web tool is on, add the authored "how she delivers a web answer" line.
         if self._web_lookup_enabled:
             from core.weblookup import WEB_LOOKUP_DIRECTIVE
 
-            canon = f"{canon}\n\n{WEB_LOOKUP_DIRECTIVE}"
+            head.append(("web_rule", WEB_LOOKUP_DIRECTIVE))
         # v0.28: when the journal tool is on, add the authored "how she keeps her diary" line.
         if self._journal_enabled:
             from core.journal import JOURNAL_DIRECTIVE
 
-            canon = f"{canon}\n\n{JOURNAL_DIRECTIVE}"
+            head.append(("journal_rule", JOURNAL_DIRECTIVE))
         # v2.7.1: her voice performs audio tags — the palette verified for it (core/voice_tags.md).
         if self._voice_tags:
-            canon = f"{canon}\n\n{self._voice_tags}"
-        return build_system_prompt(
-            canon,
+            head.append(("voice_tags", self._voice_tags))
+        return system_sections(
+            head,
             summaries=summaries,
             day_summaries=day_summaries,
             week_summaries=week_summaries,
@@ -2679,6 +2692,12 @@ class Core:
         except Exception:  # noqa: BLE001 — tracing must never break a turn
             _usage_log.warning("tool log failed", exc_info=True)
 
+    def prompt_view(self) -> dict | None:
+        """v5.6 (LUMI-367): the last turn's prompt as ``GET /v1/prompt`` serves it (``core.prompt.prompt_view``), or
+        ``None`` before the first turn since the start. A read: no lock, no model call."""
+        last = self.last_prompt
+        return prompt_view(last) if last is not None else None
+
     def prompt_snapshot(self, session: Session) -> str:
         """v1.6.1 (LUMI-196): the assembled system prompt as a reply turn would carry it — WITHOUT
         running a turn. Runs the same lazy ensures as ``reply()`` (mood once per local day, the
@@ -2796,12 +2815,20 @@ class Core:
 
         # v0.17: automatic per-turn RAG — the incoming message is the query; inject the relevant past
         # (deduped against the live window so it never repeats a line already in context).
-        system, cache_prefix = self._system_prompt(
+        sections = self._system_sections(
             session, recall=self._recall_block(user_text, live),
             fact_recall=self._fact_recall_block(user_text),  # v0.36: top-K relevant non-core facts
             reasoning=(register != "voice"),  # v1.6.2: the talking register drops the think directive
         )
-        self.last_prompt = {"system": system, "cache_prefix": cache_prefix, "messages": list(messages)}
+        system, cache_prefix = join_sections(*sections)
+        # v5.6 (LUMI-367): with the prompt — its sections and this turn's own figures, filled when its call ends
+        # (``last_stats`` is overwritten by the next call of any kind: a thought, the housekeeping)
+        started = _usage_origin.current()
+        self.last_prompt = prompt = {
+            "system": system, "cache_prefix": cache_prefix, "messages": list(messages), "sections": sections,
+            "at": self._clock().isoformat(timespec="seconds"), "origin": started.origin or None,
+            "channel": started.channel or None, "cache": bool(self._prompt_cache), "status": "running",
+            "model": None, "latency_ms": None, "tokens": None}
         self._active_cache_prefix = cache_prefix if self._prompt_cache else None  # fingerprinted for the cache monitor
         # v0.31: the recall tool dedups its moments against what's already in the prompt — the live
         # window + the moments the v0.17 auto-RAG block just surfaced (set in _recall_block above).
@@ -2844,6 +2871,9 @@ class Core:
                     system=system, messages=messages, model=turn_model, cache_prefix=_cache_bp,
                     tools=tools, tool_executor=tool_executor, max_steps=self._tool_max_steps,
                 )
+        except BaseException:
+            prompt["status"] = "failed"
+            raise
         finally:
             if register == "voice":
                 if prev_thinking:
@@ -2891,6 +2921,11 @@ class Core:
             _think_log.info("think: %s", self.last_thinking)
         # S0: fold the stats/totals now, but DEFER the cache-log record to turn-end so it carries post_ms.
         self._accumulate_stats(turn=True, log_cache=False)
+        prompt["status"] = "done"
+        if (stats := getattr(self._llm, "last_stats", None)) is not None:
+            prompt |= {"model": stats.model, "latency_ms": stats.latency_ms,
+                       "tokens": {"input": stats.input_tokens, "cache_read": stats.cache_read_tokens,
+                                  "cache_write": stats.cache_write_tokens, "output": stats.output_tokens}}
 
         # Merge emotion sources: the structured tool wins when present; otherwise the
         # inline <emotion> tag (the reliable path when the tool can't be forced —

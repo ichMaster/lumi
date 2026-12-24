@@ -820,6 +820,16 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
         return JSONResponse(models_answer(roles(), config, room=space is not None, voice=voice_on,
                                           dictation=dictation is not None), headers=FILES_JSON_HEADERS)
 
+    # --- v5.6 LUMI-367: the prompt of her last turn — owner only, read-only, never the turn lock, no model call ---
+    @app.get("/v1/prompt", dependencies=guarded)
+    def prompt() -> JSONResponse:
+        """``{prompt}`` — the last turn's system prompt by section with the cache split, its messages and that turn's
+        own figures (``Core.prompt_view``); ``null`` before the first turn since the start."""
+        view = getattr(core, "prompt_view", None)
+        if not callable(view):
+            raise HTTPException(status_code=404, detail="the prompt is not served")
+        return JSONResponse({"prompt": view()}, headers=FILES_JSON_HEADERS)
+
     # --- v4.1 LUMI-302: her sandbox for the window's views — read-only, never the turn lock, never a model call ---
     def _files_root() -> Path:
         root = getattr(core, "files_root", None)
