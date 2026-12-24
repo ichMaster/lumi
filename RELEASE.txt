@@ -1,6 +1,10 @@
 Lumi — Release notes
 ====================
 
+Version 5.5.3 (2026-12-24)
+---------------------------
+- The Thoughts view's "Spoken" filter finds the scheduled thoughts she spoke: whether a thought becomes her spoken line is now decided before the thought is recorded, so its record says so (and the header's share of spoken ones counts it). Which thoughts she speaks and how often is unchanged; the ones recorded before 5.5.3 stay as they are.
+
 Version 5.5.2 (2026-12-24)
 ---------------------------
 - The window's chat shows the thoughts she shows: a thought the scheduler shows stood only in the strip beside the portrait; it is now a line of the chat too, labelled with its kind ("thought · news"). Her silent thoughts stay in the Thoughts view only.
