@@ -12,7 +12,16 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.5.3 — The schedule and the models** (version 5; version 4 complete, last 4.8.1).
+**5.6.0 — Her texts and the prompt** (version 5; version 4 complete, last 4.8.1).
+- **Texts:** twelve of her authored texts — the canon, the inner voice, the closeness levels, the seeds and others —
+  edited in the panel for one instance, as its own copy beside its settings: checked while you type, saved as a plan
+  with its diff and restart, rolled back from the history, copied from dev to prod, downloaded as a patch. When a
+  release changes a file you changed, the panel shows both differences and three ways out.
+- **Prompt:** the prompt of her last turn, section by section with its sizes and the cache split, that turn's tokens and
+  price, and two copy buttons.
+- **Her voice:** a thought she shows in the window's chat is voiced as her other lines are.
+
+**5.5.3 — The schedule and the models** (version 5).
 - **Schedule:** her timetable in a form in the panel — each row's trigger in words, where it comes from, its last
   firing and what came of it, the missed ones and the next five, previewed live while a row is edited; a save is a
   plan with its diff and restart, a row can be reset or copied to prod, and Run now fires one row once.

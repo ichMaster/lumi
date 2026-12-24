@@ -1,6 +1,18 @@
 Lumi — Release notes
 ====================
 
+Version 5.6.0 (2026-12-25)
+---------------------------
+- v5.6 — her texts and the prompt: her authored texts edited from the panel, and the last turn's prompt with a copy button; the sixth phase of v5, the admin panel II (the owner, 2026-11-20).
+- The overlay: an instance may carry its own copy of an authored text in ~/lumi/<instance>/authored/<path>, mounted read-only into its containers and read instead of the image's file; twelve texts, never code; a path setting still wins; without a copy every prompt is byte for byte the one before (LUMI-366).
+- GET /v1/prompt (owner only, no turn lock, no model call): the last turn's system prompt by section with the cache split, its messages, tokens, model, time and channel, at most 1 MB (LUMI-367).
+- The panel's texts: a save is a v2.11 plan — the text's own loader checks it, the previous copy goes to the history, prod asks for the typed "prod", the running services restart, the audit says how many lines changed and never the text; reset to the release, copy from dev to prod, a patch for git apply; a copy whose release changed since is marked as drifted, with both differences and three ways out; a copy changed by hand on the box is recorded as an outside change (LUMI-368).
+- The Texts view from the v5 design: the files with their marks, an editor with the live check and the change in tokens, the diff before saving, the drift panel, the file's history with its rollback (LUMI-369).
+- The Prompt view from the v5 design: the turn's figures and price, the outline, the sections and messages with long ones folded, and two copy buttons that work over plain http (LUMI-370).
+- A thought she shows in the window's chat is voiced as her other lines are, whether or not Telegram gets it (the owner, 2026-12-24).
+- Code review: twenty-five findings fixed — a release that lands while a text is edited or merged refuses the save instead of being undone by it (HIGH); a copy broken by hand is not read and never stops her server or her schedule, a rollback before v5.6 says that the copies aren't read, a failed merge keeps the drift mark, one unreadable copy leaves the other files in place, "Keep mine" keeps the guard against another tab's change, a refused save reads the file again, a done save never looks failed, typing and dialogs leave the cursor and the scroll where they are, a late failure of one instance never replaces the other's page, voiced thoughts no longer halve a new window's lines (MEDIUM); thirteen LOW ones. One LOW goes to the backlog.
+- Update order: the deploy agent and deploy/compose/ of this release go on the box before the first v5.6 image (docs/LINUX_DEPLOY.md).
+
 Version 5.5.3 (2026-12-24)
 ---------------------------
 - The Thoughts view's "Spoken" filter finds the scheduled thoughts she spoke: whether a thought becomes her spoken line is now decided before the thought is recorded, so its record says so (and the header's share of spoken ones counts it). Which thoughts she speaks and how often is unchanged; the ones recorded before 5.5.3 stay as they are.

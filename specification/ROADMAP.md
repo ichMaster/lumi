@@ -17,7 +17,7 @@ started. Each version and each phase carries its own **Status:** line under its 
 | v2 — Client/server split | ✅ Closed | `2.1.0`–`2.12.3` |
 | v3 — Agora | ✅ Closed | `3.1.0`–`3.4.1` |
 | v4 — The window | ✅ Closed | `4.1.0`–`4.8.1` |
-| v5 — The admin panel II | 🟡 In progress | `5.1.0`–`5.5.3` |
+| v5 — The admin panel II | 🟡 In progress | `5.1.0`–`5.6.0` |
 | v6 — Personality | 🔲 Planned | — |
 | v7 — Server platform | 🔲 Planned | — |
 | v8 — Face, voice, shared mind, dictation | 🔲 Planned | — |
@@ -2110,7 +2110,7 @@ the tool descriptions unchanged.
 
 ## v5 — The admin panel II: the server and the agent
 
-**Status:** 🟡 In progress — the design is in [design/v5/handoff/](../design/v5/handoff/README.md) (2026-11-21); v5.1 released `5.1.0`, v5.2 released `5.2.0`, v5.3 released `5.3.0`–`5.3.1`, v5.4 released `5.4.0`, v5.5 released `5.5.0`–`5.5.3`.
+**Status:** 🟡 In progress — the design is in [design/v5/handoff/](../design/v5/handoff/README.md) (2026-11-21); v5.1 released `5.1.0`, v5.2 released `5.2.0`, v5.3 released `5.3.0`–`5.3.1`, v5.4 released `5.4.0`, v5.5 released `5.5.0`–`5.5.3`, v5.6 released `5.6.0`.
 
 The v2.10–v2.11 panel (`lumi-admin` on the box, port 8767) watches and configures both instances: eight health
 checks, the containers' start / stop / restart, a 7-day usage table, a log tail, the settings editor with history and
@@ -2430,7 +2430,7 @@ through the command on a fake server.
 
 ### v5.6 — Her texts and the prompt
 
-**Status:** 🟡 In progress — LUMI-366…370 ([v5.6-issues.md](roadmap/implementation/v5.6-issues.md)).
+**Status:** ✅ Closed — released `5.6.0`.
 
 **Goal:** the owner edits her authored texts — the canon and the other `core/*.md` files — for either instance from
 the panel, and sees the prompt she was given on the last turn, with a copy button.
