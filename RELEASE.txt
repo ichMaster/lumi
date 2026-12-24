@@ -1,6 +1,13 @@
 Lumi — Release notes
 ====================
 
+Version 5.5.2 (2026-12-24)
+---------------------------
+- The window's chat shows the thoughts she shows: a thought the scheduler shows stood only in the strip beside the portrait; it is now a line of the chat too, labelled with its kind ("thought · news"). Her silent thoughts stay in the Thoughts view only.
+- Every line of the window's chat carries its date and time ("24 Dec 17:31"); a message event on /v1/events carries `when`, so a line that came while the window was closed says when it was.
+- The Thoughts view follows the latest day: "Latest day" (on by default) brings in new thoughts and a new day by itself, once a minute and when the window gets the focus; a chosen date or a scrolled list is never moved.
+- Her thoughts carry no reply tags: <emotion>, <intent>, <style> and her voice tags are taken off a thought as they are off a reply, in the window, in Telegram and in her prompt; the voice still gets her voice tags. The thoughts already stored are cleaned as they are read, the records unchanged. A thought without the emotion line takes its <emotion> tag's emotion instead of "calm".
+
 Version 5.5.1 (2026-12-12)
 ---------------------------
 - The schedule preview says when a save's restart fires a row at once (code review #10, the harden sweep): the restart's start-up catch-up fires an at/cron row whose most recent minute within scheduler.catchup_h is after its last firing — a paid act the preview didn't show. The catch-up rule is now one pure function the scheduler runs and the panel asks; the live preview shows a warning line with the minute, and the save's confirm dialog carries it as a note. The scheduler's behaviour is unchanged.
