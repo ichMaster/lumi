@@ -401,6 +401,7 @@ class Config:
     # v5.6: the instance's own copies of her authored texts (`authored/` beside its settings files; None → none is
     # looked for). The paths here and below already point at a copy when there is one (core/authored.py).
     authored_dir: Path | None = None
+    authored_named: tuple[str, ...] = ()  # the texts a path setting names (persona.canon_path …): no copy is read
     voice_tags_path: Path = DEFAULT_VOICE_TAGS_PATH
     agora_room_path: Path = DEFAULT_AGORA_ROOM_PATH
     agora_initiative_path: Path = DEFAULT_AGORA_INITIATIVE_PATH
@@ -716,8 +717,13 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
     if authored_dir is not None and not authored_dir.is_dir():
         authored_dir = None  # no folder — no copies
 
+    authored_named: list[str] = []
+
     def _text_path(path: str, named: str | None = None) -> Path:
-        return Path(named) if named else _authored.resolve(path, authored_dir)
+        if named:
+            authored_named.append(path)
+            return Path(named)
+        return _authored.resolve(path, authored_dir)
 
     canon_path = _text_path("core/canon/lili.md", _get("LUMI_CANON_PATH"))
     inner_voice_path = _text_path("core/inner_voice.md", _get("LUMI_INNER_VOICE_FILE"))
@@ -925,6 +931,7 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
         natal_path=_text_path("core/natal.md", _get("LUMI_NATAL_PATH")),
         closeness_path=_text_path("core/closeness.md", _get("LUMI_CLOSENESS_PATH")),
         authored_dir=authored_dir,
+        authored_named=tuple(authored_named),
         voice_tags_path=_text_path("core/voice_tags.md"),
         agora_room_path=_text_path("core/agora_room.md"),
         agora_initiative_path=_text_path("core/agora_initiative.md"),

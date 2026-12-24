@@ -170,7 +170,12 @@ class BrainHost:
 
     def _run_scheduled(self, entry: Any) -> None:
         row = getattr(entry, "name", "") or entry.directive
-        text = scheduled_text(entry, self._seed_idx, authored=self._authored)
+        try:
+            text = scheduled_text(entry, self._seed_idx, authored=self._authored)
+        except Exception as exc:  # noqa: BLE001 — an unreadable seeds file costs its own row, never the ones after it
+            log.exception("scheduled %s: its seeds can't be read", row)
+            sched_log.info("fired %s → failed: %s", row, type(exc).__name__)
+            return
         if not text:  # a seeds row whose file is empty/missing → nothing to fire
             sched_log.info("fired %s → nothing", row)
             return

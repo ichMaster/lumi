@@ -212,6 +212,11 @@ def load_levels(path: str | Path) -> dict[int, tuple[str, str]]:
     return parse_levels(p.read_text(encoding="utf-8")) if p.is_file() else {}
 
 
+def level_numbers(text: str) -> list[int]:
+    """The numbers of a file's ``## N. name`` lines in order, a repeated one repeated (v5.6: the panel's check)."""
+    return [int(m.group(1)) for line in text.splitlines() if (m := _LEVEL_RE.match(line))]
+
+
 def parse_levels(text: str) -> dict[int, tuple[str, str]]:
     """The levels in a file's text (v5.6: the panel checks a text before it is a file)."""
     levels: dict[int, tuple[str, str]] = {}

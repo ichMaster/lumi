@@ -3,6 +3,7 @@ check each text must pass (its own loader's)."""
 
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -57,15 +58,59 @@ def test_an_instances_copy_is_read_instead_of_the_codes_file(tmp_path, f):
         return str(getattr(load_config(load_env=False, settings_dir=tmp_path, environ={}), f.config_field))
 
     assert used() == str(au.REPO_ROOT / f.path)  # no copy
-    target = copy(tmp_path / "authored", f.path, "copy")
+    target = copy(tmp_path / "authored", f.path, shipped(f.path) + "\n")
     assert used() == str(target)
     target.unlink()  # the folder stays, empty
     assert used() == str(au.REPO_ROOT / f.path)
 
 
+def _broken_closeness() -> str:
+    return shipped("core/closeness.md").split("## 5.")[0]
+
+
+@pytest.mark.parametrize(("path", "data", "why"), [
+    ("core/canon/lili.md", "канон".encode("cp1251"), "isn't valid UTF-8"),
+    ("core/closeness.md", _broken_closeness().encode(), "no level 5"),
+])
+def test_a_copy_broken_by_hand_is_not_read_and_is_named_with_its_reason(tmp_path, path, data, why):
+    """Code review #2: such a copy stopped the server at boot, which then restarted in a loop."""
+    folder = tmp_path / "authored"
+    copy(folder, path, "").write_bytes(data)
+    cfg = load_config(load_env=False, settings_dir=tmp_path, environ={})
+    assert getattr(cfg, au.BY_PATH[path].config_field) == au.REPO_ROOT / path
+    (named, reason), = au.broken(cfg.authored_dir).items()
+    assert named == path and why in reason
+    copy(folder, path, shipped(path) + "\n")
+    assert au.broken(folder) == {} == au.broken(None)
+
+
+def test_a_copy_that_cant_be_read_is_not_read(tmp_path, monkeypatch):
+    folder = tmp_path / "authored"
+    target, real = copy(folder, "core/think_seeds.md", "%wonder про море\n"), Path.read_text
+
+    def read_text(self, *a, **kw):
+        if self == target:
+            raise PermissionError(13, "Permission denied")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert au.resolve_seeds("core/think_seeds.md", folder) == "core/think_seeds.md"
+    assert au.broken(folder) == {"core/think_seeds.md": "it can't be read: Permission denied"}
+
+
+def test_a_setting_that_names_the_releases_own_file_still_means_the_copy_isnt_read(tmp_path):
+    """Code review #22: `persona.canon_path: core/canon/lili.md` was taken for no setting at all."""
+    path = "core/canon/lili.md"
+    copy(tmp_path / "authored", path, shipped(path) + "\n")
+    (tmp_path / "settings.yaml").write_text(f"persona:\n  canon_path: {au.REPO_ROOT / path}\n", encoding="utf-8")
+    cfg = load_config(load_env=False, settings_dir=tmp_path, environ={})
+    assert cfg.canon_path == au.REPO_ROOT / path and "a setting names another file" in au.unread(path, cfg)
+    assert au.unread("core/styles.md", cfg) is None
+
+
 def test_a_path_setting_wins_over_the_copy(tmp_path):
     for path in PATHS:
-        copy(tmp_path / "authored", path, "copy")
+        copy(tmp_path / "authored", path, shipped(path) + "\n")
     (tmp_path / "settings.yaml").write_text(
         "persona:\n  canon_path: /x/canon.md\n  inner_voice_file: /x/iv.md\n  styles_path: /x/st.md\n"
         "  emoji_path: /x/em.md\nmood:\n  natal_path: /x/na.md\ncloseness:\n  path: /x/cl.md\n"
@@ -139,6 +184,14 @@ def test_a_broken_text_is_refused_with_its_reason(path, text, says):
     assert not c.ok and any(says in p for p in c.problems), c.problems
 
 
+def test_a_level_written_twice_is_refused_and_a_byte_order_mark_goes():
+    """Code review #23: the second one won without a word; the mark hid the first heading from the loader."""
+    text = shipped("core/closeness.md")
+    twice = text + "\n## 3. ще раз\nінший текст\n"
+    assert "level 3 is there more than once" in "; ".join(au.check("core/closeness.md", twice).problems)
+    assert au.check("core/closeness.md", text).problems == [] and au.normalize("\ufeff" + text) == text
+
+
 def test_the_missing_level_really_is_missing_for_the_loader(tmp_path):
     four = copy(tmp_path, "c.md", _without("core/closeness.md", "## 5."))
     assert sorted(load_levels(four)) == [1, 2, 3, 4]
@@ -167,7 +220,9 @@ def _cfg(**kw):
     ("core/inner_voice.md", _cfg(inner_voice=False), "persona.inner_voice is off"),
     ("core/inner_voice.md", _cfg(inner_voice=True, reasoning=False), "model.reasoning is off"),
     ("core/inner_voice.md", _cfg(inner_voice=True, reasoning=True), None),
-    ("core/natal.md", _cfg(mood=False), "mood.enabled is off"),
+    ("core/natal.md", _cfg(mood=False, biorhythms=False, cycle=False), "mood.enabled is off"),
+    ("core/natal.md", _cfg(mood=False, biorhythms=True, cycle=False), None),  # code review #21: they read its dates
+    ("core/natal.md", _cfg(mood=False, biorhythms=False, cycle=True), None),
     ("core/voice_tags.md", _cfg(telegram_voice=True, voice_model="eleven_multilingual_v2"), "doesn't perform tags"),
     ("core/voice_tags.md", _cfg(telegram_voice=True, voice_model="eleven_v4_turbo"), None),
     ("core/nudges.md", _cfg(idle_nudge=True, scheduler=True), "the scheduler runs instead"),

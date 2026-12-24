@@ -3,7 +3,8 @@ the check each must pass.
 
 An instance may carry **its own copy** of an authored file in ``authored/<path>`` beside its settings files (on the box
 ``~/lumi/<instance>/authored/``, mounted read-only at ``/settings/authored``). :func:`resolve` gives the copy when it is
-there, else the file of the running code; an explicit path setting (``persona.canon_path`` …) is applied by
+there **and passes its own check**, else the file of the running code: a copy broken by hand never stops her server
+(:func:`broken` names it, for the log). An explicit path setting (``persona.canon_path`` …) is applied by
 :func:`core.config.load_config` before either. The admin panel writes the copies; no container does.
 
 :data:`FILES` is the allowlist — texts only, never code. :func:`check` reads a text the way its own loader does, so a
@@ -59,21 +60,41 @@ FILES: tuple[AuthoredFile, ...] = (
 BY_PATH = {f.path: f for f in FILES}
 
 
+def _copy(path: str, folder: Path | None) -> tuple[Path | None, str | None]:
+    """The instance's copy of ``path`` and why it can't be used (``None`` — it can); ``(None, None)`` without one."""
+    if folder is None or not (copy := Path(folder) / path).is_file():
+        return None, None
+    try:
+        text = copy.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return copy, "it isn't valid UTF-8"
+    except OSError as exc:
+        return copy, f"it can't be read: {exc.strerror or type(exc).__name__}"
+    return copy, "; ".join(check(path, text).problems) or None
+
+
 def resolve(path: str, folder: Path | None) -> Path:
-    """The file an instance reads for the allowlisted ``path``: its copy in ``folder`` when there is one, else the
-    running code's."""
+    """The file an instance reads for the allowlisted ``path``: its copy in ``folder`` when there is one that passes its
+    check, else the running code's."""
     if path not in BY_PATH:
         raise ValueError(f"{path!r} is not one of her editable texts")
-    if folder is not None and (copy := Path(folder) / path).is_file():
-        return copy
-    return REPO_ROOT / path
+    copy, why = _copy(path, folder)
+    return copy if copy is not None and why is None else REPO_ROOT / path
 
 
 def resolve_seeds(seeds: str, folder: Path | None) -> str:
-    """The seeds file of a schedule row: the instance's copy of an allowlisted one, else the row's path as written."""
-    if folder is not None and seeds in BY_PATH and (copy := Path(folder) / seeds).is_file():
-        return str(copy)
-    return seeds
+    """The seeds file of a schedule row: the instance's copy of an allowlisted one that passes its check, else the row's
+    path as written."""
+    if seeds not in BY_PATH:
+        return seeds
+    copy, why = _copy(seeds, folder)
+    return str(copy) if copy is not None and why is None else seeds
+
+
+def broken(folder: Path | None) -> dict[str, str]:
+    """The instance's copies that aren't used, each with the reason — made or changed by hand, since the panel refuses
+    such a text."""
+    return {f.path: why for f in FILES if (why := _copy(f.path, folder)[1]) is not None}
 
 
 # --- the figures ---------------------------------------------------------------------------------------------------
@@ -85,8 +106,8 @@ def tokens(text: str) -> int:
 
 
 def normalize(text: str) -> str:
-    """A text as it is stored: ``\\n`` line ends, everything else as typed."""
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+    """A text as it is stored: ``\\n`` line ends, no byte-order mark, everything else as typed."""
+    return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
 # --- the checks ----------------------------------------------------------------------------------------------------
@@ -145,10 +166,13 @@ def _styles(text: str, c: Check) -> None:
 
 
 def _closeness(text: str, c: Check) -> None:
-    from core.closeness import LEVELS, parse_levels
+    from core.closeness import LEVELS, level_numbers, parse_levels
 
-    levels = parse_levels(text)
+    levels, numbers = parse_levels(text), level_numbers(text)
     c.found = _count(len(levels), "level")
+    twice = sorted({n for n in numbers if numbers.count(n) > 1})
+    if twice:
+        c.problems.append(f"level {', '.join(map(str, twice))} is there more than once — only the last one would count")
     missing = [n for n in range(1, LEVELS + 1) if n not in levels]
     extra = [n for n in sorted(levels) if not 1 <= n <= LEVELS]
     if missing or extra:
@@ -273,7 +297,8 @@ def unread(path: str, cfg: Any, rows: Any = ()) -> str | None:
     seeds = path in ("core/think_seeds.md", "core/think_seeds2.md")
     if f.config_field is not None and not (seeds and cfg.scheduler):  # a row names its seeds file itself
         used = Path(getattr(cfg, f.config_field))
-        if used not in {REPO_ROOT / path, resolve(path, getattr(cfg, "authored_dir", None))}:
+        if path in getattr(cfg, "authored_named", ()) or used not in {REPO_ROOT / path, resolve(
+                path, getattr(cfg, "authored_dir", None))}:
             return f"a setting names another file: {used}"
     off = "{} is off on this instance"
     if path == "core/inner_voice.md":
@@ -282,7 +307,7 @@ def unread(path: str, cfg: Any, rows: Any = ()) -> str | None:
                 return off.format(key)
     elif path == "core/closeness.md" and not cfg.closeness:
         return off.format("closeness.enabled")
-    elif path == "core/natal.md" and not cfg.mood:
+    elif path == "core/natal.md" and not (cfg.mood or cfg.biorhythms or cfg.cycle):  # both cycles start from its dates
         return off.format("mood.enabled")
     elif path == "core/voice_tags.md":
         if not (cfg.telegram_voice or cfg.voice):

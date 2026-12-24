@@ -325,6 +325,18 @@ def test_an_unnamed_row_is_named_by_its_directive_and_a_failure_by_its_type(tmp_
     assert _fired(caplog) == ["fired think → failed: RuntimeError", "fired think → silent"]
 
 
+def test_v5_6_a_seeds_file_that_cant_be_read_costs_its_own_row_only(tmp_path, caplog, monkeypatch):
+    """v5.6 code review #2: the exception left the tick, and no later row fired."""
+    caplog.set_level("INFO", logger="lumi.schedule")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "seeds.md").write_bytes("%wonder про море\n".encode("cp1251"))
+    (tmp_path / "s").mkdir()
+    host, app, core, clock = _setup(tmp_path / "s", '[[schedule]]\nname = "muse"\nseeds = "seeds.md"\nevery = "10m"\n'
+                                    '[[schedule]]\ndirective = "think"\nevery = "10m"\n')
+    host.scheduler_tick(clock())
+    assert _fired(caplog) == ["fired muse → failed: UnicodeDecodeError", "fired think → silent"]
+
+
 def test_an_empty_seeds_menu_fires_nothing_and_says_so(tmp_path, caplog, monkeypatch):
     caplog.set_level("INFO", logger="lumi.schedule")
     monkeypatch.chdir(tmp_path)  # a seeds path is relative to the app's folder (v5.5 review #13)

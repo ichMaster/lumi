@@ -459,9 +459,12 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real model)
     except ImportError as exc:
         raise SystemExit("The server needs the `server` extra: uv sync --extra server") from exc
     from core.agent import build_core
+    from core.authored import broken as broken_texts
     from core.llm import LLMError
 
     _setup_logging(cfg)
+    for path, why in broken_texts(cfg.authored_dir).items():  # v5.6: a copy broken by hand — the release's is read
+        log.warning("her text %s: this instance's own copy isn't used — %s", path, why)
     writer: dict[str, Any] = {}  # v4.6: the photo sink writes through the service's ordered writer, once it exists
     try:
         core = build_core(config=cfg, telegram_sink=telegram_sink_of(
