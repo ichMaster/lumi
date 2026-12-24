@@ -7,5 +7,6 @@ from core.scheduler import (  # noqa: F401
     graduates,
     is_loud,
     scheduled_text,
+    speaks,
     spoken_seed,
 )

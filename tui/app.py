@@ -1174,8 +1174,8 @@ class LumiApp(App[None]):
         a `Thought` silently; an outward one (`%share`, a pushing `%brief`) reaches the outbox via its own
         tool. Placeholders in the topic resolve at fire time inside `run_directive`→`resolve`."""
         from core.scheduler import (  # loads only when the scheduler is on
-            graduates,
             is_loud,
+            speaks,
             spoken_seed,
         )
 
@@ -1196,10 +1196,15 @@ class LumiApp(App[None]):
                 if self._thought_surface:
                     line = thought_meta_line(fired_name)
                     self._emit(line, Text(line, style=THINKING_COLOR))
+                # An idle-muse (%think/%wonder) graduates a FRACTION of its loud fires to a spoken turn —
+                # she speaks first (subsuming the v0.4 nudge). A genuine ~ratio random draw per fire (a
+                # monotonic seed used to make the first ~20 all graduate — the every-15-min flood). v5.5.3: drawn
+                # before the thought is made, so its record says it was spoken.
+                spoken = speaks(entry, fired, lambda: random.randint(0, 99), self._thoughts_spoken_ratio)
                 try:
                     # v5.1 (LUMI-340): the scheduled row is its calls' origin (its name, else its directive)
                     with usage_origin.usage_origin(usage_origin.schedule(entry.name or entry.directive)):
-                        outcome = await asyncio.to_thread(self._core.run_directive, text, self._session)
+                        outcome = await asyncio.to_thread(self._core.run_directive, text, self._session, spoken=spoken)
                 except Exception:  # noqa: BLE001 — a scheduled act must never crash the UI
                     _log.exception("scheduled directive failed: %s", fired_name)
                     continue
@@ -1209,11 +1214,7 @@ class LumiApp(App[None]):
                 # or the fired seed is open (a `%name!` line). A silent row (show=false, no `!`) is
                 # recorded only (→ /thoughts + her next reply), never shown, never spoken.
                 loud = is_loud(entry, outcome.mode)
-                # An idle-muse (%think/%wonder) graduates a FRACTION of its loud fires to a spoken turn —
-                # she speaks first (subsuming the v0.4 nudge). A genuine ~ratio random draw per fire (a
-                # monotonic seed used to make the first ~20 all graduate — the every-15-min flood).
-                if (loud and self._session is not None
-                        and graduates(fired_name, random.randint(0, 99), self._thoughts_spoken_ratio)):
+                if spoken and self._session is not None:
                     with usage_origin.usage_origin(usage_origin.schedule(entry.name or entry.directive)):
                         await self._run_turn(spoken_seed(outcome.thought.text), hidden=True)
                 # otherwise, if loud, show the 💭 line (the same a typed %catchup! shows)

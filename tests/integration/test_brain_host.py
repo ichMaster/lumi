@@ -282,6 +282,34 @@ def test_a_shown_and_a_spoken_firing_say_so(tmp_path, caplog):
     assert _fired(caplog) == ["fired muse → shown", "fired muse → spoken"]
 
 
+def test_a_spoken_firing_is_recorded_as_spoken(tmp_path):
+    # v5.5.3 (the owner, 2026-12-24): the record was written before the choice, so the Thoughts view's "Spoken" filter
+    # missed every scheduled thought she spoke
+    draws = [0, 99]  # the first fire speaks, the second is only shown
+    host, app, core, clock = _setup(tmp_path, NAMED.format(show="true"), rng=lambda a, b: draws.pop(0),
+                                    thoughts_spoken_ratio=0.5)
+    first = clock().strftime("%Y-%m-%dT%H:%M")
+    host.scheduler_tick(clock())
+    host.scheduler_tick(clock.advance(minutes=10))
+    second = clock().strftime("%Y-%m-%dT%H:%M")
+    client = TestClient(app)
+
+    def page(query: str) -> dict:
+        return client.get(f"/v1/thoughts{query}", headers=AUTH).json()
+
+    assert [(t["when"], t["spoken"]) for t in page("?spoken=true")["items"]] == [(first, True)]
+    assert [(t["when"], t["spoken"]) for t in page("?spoken=false")["items"]] == [(second, False)]
+    assert page("")["stats"]["spoken_share"] == 0.5
+
+
+def test_a_silent_firing_draws_nothing_and_is_never_spoken(tmp_path):
+    drawn = []
+    host, app, core, clock = _setup(tmp_path, NAMED.format(show="false"), rng=lambda a, b: drawn.append(1) or 0,
+                                    thoughts_spoken_ratio=1.0)
+    host.scheduler_tick(clock())
+    assert [t.spoken for t in core._repo.thoughts_since("2000-01-01")] == [False] and drawn == []
+
+
 def test_an_unnamed_row_is_named_by_its_directive_and_a_failure_by_its_type(tmp_path, caplog):
     caplog.set_level("INFO", logger="lumi.schedule")
     host, app, core, clock = _setup(tmp_path, EVERY.format(show="false"))

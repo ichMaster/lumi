@@ -1570,13 +1570,15 @@ class Core:
         *,
         is_owner: bool = True,
         rng_seed: int = 0,
+        spoken: bool = False,
     ) -> DirectiveOutcome:
         """Route a typed ``%directive`` (v0.12): parse → access-gate → fire → record.
 
         Returns a :class:`DirectiveOutcome`. ``is_directive=False`` means the input wasn't a known
         ``%directive`` (the client treats it as **plain chat**). Otherwise the thought is recorded
         (mode ``silent``/``open``); a **non-owner** can never fire silent (forced to ``open``). The
-        topic may carry ``{placeholders}`` (resolved by ``think``).
+        topic may carry ``{placeholders}`` (resolved by ``think``). ``spoken`` (v5.5.3) — the caller speaks this
+        thought (a scheduled muse that graduates), so it is recorded as spoken.
         """
         parsed = parse_directive(raw)
         if parsed is None:
@@ -1585,7 +1587,7 @@ class Core:
             return DirectiveOutcome(is_directive=False)  # family off / owner-gated → plain chat (absent)
         mode = directive_mode(parsed, is_owner=is_owner)
         thought = self.think(
-            parsed.name, topic=parsed.topic, session=session, rng_seed=rng_seed, sink=parsed.sink,
+            parsed.name, topic=parsed.topic, session=session, rng_seed=rng_seed, sink=parsed.sink, spoken=spoken,
             user_topic=True,  # the user typed this topic → its words survive the external-query de-id
         )
         saved_to = self._last_saved_to if thought is not None else None  # the path think() actually wrote

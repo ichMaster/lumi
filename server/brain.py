@@ -25,7 +25,7 @@ from typing import Any
 from core import usage_origin
 from core.nudge import load_nudges, pick_nudge_index, proactive_due
 from core.schedule import load_schedule
-from core.scheduler import Scheduler, TickService, graduates, is_loud, scheduled_text, spoken_seed
+from core.scheduler import Scheduler, TickService, is_loud, scheduled_text, speaks, spoken_seed
 from core.thoughts import parse_directive
 from server.app import turn_pictures
 from state import fifo
@@ -179,12 +179,13 @@ class BrainHost:
         # turn it may graduate to included
         with self._service.background(), usage_origin.usage_origin(usage_origin.schedule(row)):
             try:
-                outcome = self._core.run_directive(text, self._service.session)
+                spoken = speaks(entry, fired, lambda: self._rng(0, 99), self._cfg.thoughts_spoken_ratio)
+                outcome = self._core.run_directive(text, self._service.session, spoken=spoken)
                 thought = outcome.thought if outcome.is_directive else None
                 if thought is not None:
                     result = "silent"
                 if thought is not None and is_loud(entry, outcome.mode):
-                    if graduates(name, self._rng(0, 99), self._cfg.thoughts_spoken_ratio):
+                    if spoken:
                         self._spoken_turn(spoken_seed(thought.text), source="thought")
                         result = "spoken"
                     else:

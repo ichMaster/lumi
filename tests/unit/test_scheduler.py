@@ -188,6 +188,26 @@ def test_graduates_only_muse_family_and_respects_ratio():
     assert graduates("think", 10, 0.2) is True and graduates("think", 30, 0.2) is False
 
 
+def test_speaks_needs_a_loud_fire_and_draws_only_then():
+    from core.thoughts import parse_directive
+    from tui.scheduler import speaks
+
+    shown = ScheduleEntry("think", Trigger("every", interval_s=1), show=True)
+    quiet = ScheduleEntry("think", Trigger("every", interval_s=1), show=False)
+    drawn: list[int] = []
+
+    def draw() -> int:
+        drawn.append(1)
+        return 0
+
+    assert speaks(shown, parse_directive("%think"), draw, 1.0) is True
+    assert speaks(quiet, parse_directive("%think!"), draw, 1.0) is True  # an open seed is loud by itself
+    assert speaks(shown, parse_directive("%brief"), draw, 1.0) is False  # not an idle muse
+    drawn.clear()
+    assert speaks(quiet, parse_directive("%think"), draw, 1.0) is False
+    assert speaks(shown, None, draw, 1.0) is False and drawn == []  # not a directive
+
+
 def test_migrated_schedule_has_idle_seeds_row():
     # Structural — core/schedule.yaml is user-editable, so assert the migration SHAPE (an idle seeds
     # menu), not the enabled-state (the owner may enable rituals / tune rows).
@@ -301,7 +321,7 @@ async def test_silent_row_never_shows_or_speaks_even_at_max_ratio(tmp_path, monk
         # a silent row (show=false, no !) surfaces nothing — no 💭 line and no spoken turn — even at ratio 1
         assert not any("💭" in line for line in app.transcript)
         assert not any("тиха думка" in line for line in app.transcript[before:])  # no graduated reply
-        assert core.recent_thoughts()  # but the Thought is still recorded (/thoughts + feedback)
+        assert [t.spoken for t in core.recent_thoughts()] == [False]  # still recorded (/thoughts + feedback), as silent
 
 
 async def test_loud_row_graduates_to_a_spoken_turn_at_max_ratio(tmp_path, monkeypatch):
@@ -323,6 +343,7 @@ async def test_loud_row_graduates_to_a_spoken_turn_at_max_ratio(tmp_path, monkey
         # graduation ran (a spoken self-turn) instead of the 💭 line
         assert any("течію" in line for line in app.transcript)  # her spoken reply reached the chat
         assert not any("💭" in line for line in app.transcript)  # graduated → not the 💭 branch
+        assert [t.spoken for t in core.recent_thoughts()] == [True]  # v5.5.3: its record says so
 
 
 # --- v0.42: surface each scheduled execution in the chat (LUMI_THOUGHT_SURFACE) --------------------

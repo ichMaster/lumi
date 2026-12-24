@@ -8,7 +8,7 @@ path). On startup a **catch-up pass** fires fixed-time entries missed while the 
 window).
 
 The planning here is **pure and stateful-but-testable** (no Textual, no timers, no model), and so are the act
-decisions both hosts share (:func:`scheduled_text`, :func:`is_loud`, :func:`spoken_seed`, :func:`graduates`):
+decisions both hosts share (:func:`scheduled_text`, :func:`is_loud`, :func:`spoken_seed`, :func:`speaks`):
 a host's glue is just ``tick → scheduler.due_now() → run_directive`` off its own thread. See
 features/THOUGHT_SCHEDULER.md.
 """
@@ -31,7 +31,7 @@ from core.schedule import (
     save_state,
     trigger_view,
 )
-from core.thoughts import should_graduate
+from core.thoughts import ParsedDirective, directive_mode, should_graduate
 
 _log = logging.getLogger("lumi.scheduler")
 
@@ -65,6 +65,14 @@ def is_loud(entry: ScheduleEntry, mode: str | None) -> bool:
     """Does a scheduled act surface? Only when the row asks (``show = true``) or the fired seed is open (a
     ``%name!`` line). A silent act is recorded only (→ ``/thoughts`` + her next reply)."""
     return entry.show or mode == "open"
+
+
+def speaks(entry: ScheduleEntry, fired: ParsedDirective | None, draw: Callable[[], int], ratio: float) -> bool:
+    """Whether this fire becomes a spoken turn: it is loud and it graduates. Decided **before** the thought is made
+    (v5.5.3), so the record says it was spoken. ``draw`` (0..99) is asked only for a loud fire."""
+    if fired is None or not is_loud(entry, directive_mode(fired, is_owner=True)):
+        return False
+    return graduates(fired.name, draw(), ratio)
 
 
 def spoken_seed(thought: str) -> str:
