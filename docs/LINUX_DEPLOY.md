@@ -492,6 +492,19 @@ refused — preview again.
   and its confirmation names them (dev asks too). The newest 200 entries are kept.
 - **Schedule & models** — the instance's `schedule:` / `models:` sections of `settings.yaml`, edited as YAML, with the
   merged result (the authored rows / profiles of the panel's image plus the instance's changes) beside them.
+- **Texts** (v5.6) — twelve of her authored texts (the canon, the inner voice, the closeness levels, the seeds …), an
+  instance's own copy of each: edited with a live check, saved as a plan with its diff and restart, reset to the
+  release, copied to prod, downloaded as a patch for the repository. The copies are in
+  `~/lumi/<instance>/authored/<path>`, each with the release's text it was made from in `authored/.release/`; the
+  panel is the only writer, and her containers mount the folder read-only.
+  - A copy marked **drifted**: a release changed the same file after you did. Take the release, keep yours, or merge
+    by hand — until then your copy is the one she reads.
+  - A copy marked **not used**: it was changed by hand on the box and can't be read, or its check refuses it. She
+    reads the release's text, her server's log says why at each start, and "Reset to the release" removes it. By
+    hand, on the box: `rm ~/lumi/<instance>/authored/<path>`, then restart the instance.
+  - After a rollback to an image before v5.6 the copies stay on the disk and nothing reads them; the view says so.
+- **Prompt** (v5.6) — the prompt of her last turn on the instance, section by section with sizes, that turn's tokens and
+  price, and two copy buttons. Read-only: it asks the running server and makes no model call.
 - **Promote** — the settings and sections where dev and prod differ; pick some → the prod diff → apply with `prod`.
   Secrets and the per-instance keys (`instance.*`, `server.host` / `port` / `client_mode`) never move.
 - **Audit** — `~/lumi/admin/audit.jsonl`: every action the panel took **or refused** (`{ts, action, instance, target,
