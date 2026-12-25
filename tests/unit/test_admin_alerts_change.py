@@ -61,6 +61,7 @@ def entry(source: str, action: str, target: str = "", result: str = "done", **ch
     (entry("panel", "settings", "x", "done; restart {'server': 'failed: x'}"), rl.DEFAULT_SOURCES, True),
     (entry("panel", "probe", "model"), rl.DEFAULT_SOURCES, False),
     (entry("panel", "stop", "server"), rl.DEFAULT_SOURCES, False),  # a service action: not a write of her files
+    (entry("panel", "fact corrected", "facts", text=["a", "b"]), rl.SOURCES, False),  # v5.8: her facts stay on the box
     (entry("outside", "settings changed", "settings.yaml"), rl.DEFAULT_SOURCES, True),
     (entry("outside", "settings changed", "settings.yaml", "failed: unreadable"), rl.DEFAULT_SOURCES, True),
     (entry("agent", "deploy", "v5.4.0"), rl.DEFAULT_SOURCES, True),

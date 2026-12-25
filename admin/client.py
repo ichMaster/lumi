@@ -1,8 +1,9 @@
-"""v5.7 (LUMI-373): the one way the panel reads an instance's owner routes.
+"""v5.7 (LUMI-373): the one way the panel reaches an instance's owner routes.
 
 The instance's token is read from its ``secrets.yaml`` here, on the panel's side, and goes into the request's header
-only: it is never in an answer, an error line, an address or a log. Only GETs — a read never takes the instance's turn
-lock and makes no model call; the panel's few POSTs (the probe, a switch, Run now) stay where their audit entries are.
+only: it is never in an answer, an error line, an address or a log. A GET never takes the instance's turn lock and makes
+no model call. v5.8 (LUMI-378): a POST too — the corrections of the facts, named as the panel's (``X-Lumi-Client:
+admin``), each with its audit entry in ``admin/app.py``; the probe, a switch and Run now keep their own calls there.
 """
 
 from __future__ import annotations
@@ -16,7 +17,10 @@ from admin import readers as rd
 
 Http = Callable[[str, dict], tuple[int, Any, float]]  # admin.health.urllib_http: (status, json or None, ms)
 Raw = Callable[[str, dict], tuple[int, bytes, str]]  # admin.health.urllib_raw: (status, bytes, media type)
+Post = Callable[..., tuple[int, Any, float]]  # admin.health.urllib_post: (url, headers, timeout=, body=)
 Params = Sequence[tuple[str, str]]
+CLIENT_ID = "admin"  # what the instance's logs name the panel's writes by
+WRITE_TIMEOUT_S = 20.0  # the server waits up to 2 s for a turn to end, then writes one file
 
 
 @dataclass(frozen=True)
@@ -36,8 +40,8 @@ class Answer:
 
 
 class InstanceClient:
-    def __init__(self, http: Http, raw: Raw) -> None:
-        self._http, self._raw = http, raw
+    def __init__(self, http: Http, raw: Raw, post: Post) -> None:
+        self._http, self._raw, self._post = http, raw, post
 
     @staticmethod
     def _url(inst: rd.Instance, path: str, params: Params) -> str:
@@ -48,6 +52,20 @@ class InstanceClient:
         if not token:
             return Answer(0, why=f"{inst.name} has no server.token")
         status, body, _ms = self._http(self._url(inst, path, params), {"Authorization": f"Bearer {token}"})
+        return self._answer(status, body)
+
+    def post(self, inst: rd.Instance, path: str, body: dict) -> Answer:
+        """A write on the instance. Status 0 with ``why`` "unreachable" doesn't say that nothing was written: the answer
+        alone may be lost."""
+        token = rd.server_token(inst)
+        if not token:
+            return Answer(0, why=f"{inst.name} has no server.token")
+        status, got, _ms = self._post(self._url(inst, path, ()), {"Authorization": f"Bearer {token}", "X-Lumi-Client": CLIENT_ID},
+                                      timeout=WRITE_TIMEOUT_S, body=body)
+        return self._answer(status, got)
+
+    @staticmethod
+    def _answer(status: int, body: Any) -> Answer:
         if status == 200 and isinstance(body, dict):
             return Answer(status, body)
         detail = body.get("detail") if isinstance(body, dict) else None

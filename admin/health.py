@@ -378,7 +378,8 @@ def urllib_raw(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, b
 
 def urllib_post(url: str, headers: dict, *, timeout: float = 90.0, body: Any = None) -> tuple[int, Any, float]:
     """v5.2: a POST → ``(status, json or None, elapsed ms)``; any failure → status 0. The model probe sends no body;
-    v5.5's switch "now" sends ``body`` as JSON (``POST /v1/command``)."""
+    v5.5's switch "now" sends ``body`` as JSON (``POST /v1/command``). v5.8: a refusal's own JSON body (``{"detail": …}``)
+    comes with its status, as in :func:`urllib_http`."""
     start = time.monotonic()
     try:
         data = b"" if body is None else json.dumps(body).encode("utf-8")
@@ -389,14 +390,12 @@ def urllib_post(url: str, headers: dict, *, timeout: float = 90.0, body: Any = N
             body = resp.read(100_000)
             status = resp.status
     except urllib.error.HTTPError as exc:
+        with exc, contextlib.suppress(OSError):
+            return exc.code, _json_or_none(exc.read(REFUSAL_MAX_BYTES)), (time.monotonic() - start) * 1000
         return exc.code, None, (time.monotonic() - start) * 1000
     except (OSError, ValueError):
         return 0, None, (time.monotonic() - start) * 1000
-    try:
-        data = json.loads(body)
-    except ValueError:
-        data = None
-    return status, data, (time.monotonic() - start) * 1000
+    return status, _json_or_none(body), (time.monotonic() - start) * 1000
 
 
 def _when(ts: Any) -> datetime | None:

@@ -49,6 +49,7 @@ from admin import logs as lg
 from admin import readers as rd
 from admin import texts as tx
 from admin.audit import Audit
+from admin.client import CLIENT_ID
 from admin.registry import AdminConfig
 from core import settings as st
 
@@ -523,6 +524,8 @@ class Watchers:
                 except ValueError:
                     continue
                 if not isinstance(line, dict) or not isinstance(line.get("action"), str):
+                    continue
+                if line.get("client") == CLIENT_ID:  # v5.8: the panel's own write — its entry is there already
                     continue
                 target = str(line.get("path") or "") + (f" → {line['to']}" if line.get("to") else "")
                 changes = {"size": line["size"]} if isinstance(line.get("size"), int) else {}

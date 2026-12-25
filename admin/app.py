@@ -62,6 +62,7 @@ from core.scheduler import catch_up_occurrence
 
 STATIC = Path(__file__).resolve().parent / "static"
 INCIDENT_RANGES = {"30d": 30, "90d": 90}
+FACT_ASKED_MAX = 600  # v5.8: characters of a refused fact's text the audit keeps (the server takes up to 500)
 EVENT_HOURS_MAX = 168  # v5.2: /api/events looks back at most a week
 LOG_STREAMS_MAX = 4  # v5.3: the live tails open at once
 LOG_BEAT_S = 15.0  # v5.3: a comment on a quiet stream, so a proxy keeps it open
@@ -91,6 +92,32 @@ def _dict(payload: Any, key: str) -> dict:
     return value
 
 
+# v5.8 (LUMI-378): a correction of the facts → its audit entry
+FACT_ENTRIES = {"add": "fact added", "correct": "fact corrected", "obsolete": "fact obsolete", "restore": "fact restored",
+                "pin": "fact pinned", "unpin": "fact unpinned"}
+
+
+def fact_changes(before: Any, after: Any) -> dict[str, Any]:
+    """What the audit keeps of a correction made: ``text``, ``confidence`` and ``core`` — ``[old, new]`` where it changed,
+    else the value (``core`` only when it changed or a new fact went into the identity core)."""
+    before, after = before if isinstance(before, dict) else {}, after if isinstance(after, dict) else {}
+    out = {k: [before[k], after.get(k)] if before and before.get(k) != after.get(k) else after.get(k)
+           for k in ("text", "confidence", "core")}
+    if not isinstance(out["core"], list) and (before or not out["core"]):
+        del out["core"]
+    return out
+
+
+def fact_asked(asked: dict[str, Any]) -> dict[str, Any]:
+    """What the audit keeps of a correction that was not made: what was asked, its texts cut."""
+    def cut(value: Any) -> Any:
+        return value if isinstance(value, bool | int | float) else str(value)[:FACT_ASKED_MAX]
+
+    fact, text = asked.get("fact"), asked.get("text")
+    out = {"text": [cut(fact), cut(text)] if fact and text and fact != text else cut(text or fact or "")}
+    return out | {k: cut(asked[k]) for k in ("confidence", "core") if k in asked}
+
+
 def _str(payload: Any, key: str) -> str | None:
     value = payload.get(key) if isinstance(payload, dict) else None
     if value is not None and not isinstance(value, str):
@@ -109,7 +136,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     audit = audit or Audit(cfg.home / AUDIT_FILE, clock=clock)
     # v5.4 (LUMI-358): the four watchers — run after each health run; the panel's own writes teach the outside one
     watchers = watchers or wt.Watchers(cfg, audit, runner, clock=clock, redact=lambda text: redact_logs(text))
-    owner_api = cl.InstanceClient(http, raw)  # v5.7: an instance's owner routes, its token on this side only
+    owner_api = cl.InstanceClient(http, raw, post)  # v5.7: an instance's owner routes, its token on this side only
     rollups = rollups or us.Rollups(cfg.home, cfg.instances, clock=clock)  # v5.1: the usage + tool rollups
     samples = samples or sm.Samples(cfg.home, runner, cfg.instances, clock=clock, proc=proc)  # v5.2: the containers
     @contextlib.asynccontextmanager
@@ -1160,20 +1187,25 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                             "last_error": None if page.missing else page.why,
                             "state": {k: state.body.get(k) for k in ("last_emotion", "theme")}})
 
+    def owner_page(agent: str, instance: str, path: str, params: list[tuple[str, str]]) -> dict:
+        """One page an instance's own route answers: ``{instance, old, error, page}``; a refused question → 422 with the
+        server's line."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        answer = owner_api.get(inst, path, params)
+        if answer.status in (400, 422):
+            raise HTTPException(status_code=422, detail=answer.detail or "the server refused the question")
+        return scrub({"instance": inst.name, "old": answer.missing, "error": None if answer.missing else answer.why,
+                      "page": answer.body})
+
     @app.get("/api/agents/{agent}/{instance}/history", dependencies=guarded)
     def agent_history(agent: str, instance: str, before: str = "", limit: int = 60, date: str = "",
                       channel: list[str] = Query(default=[]), q: str = "",  # noqa: B008
                       all_time: bool = Query(default=False, alias="all")) -> dict:
         """One page of the conversation, as ``GET /v1/history`` answers it (the server checks the question; its refusal
         → 422 with its own line), with ``old`` for a server older than v5.7 and ``error`` for one that didn't answer."""
-        inst = agent_instance_or_404(agent, instance)[0]
         params = [("limit", str(limit)), *(("channel", c) for c in channel)]
         params += [(k, v) for k, v in (("before", before), ("date", date), ("q", q)) if v]
-        answer = owner_api.get(inst, "/v1/history", params + ([("all", "true")] if all_time else []))
-        if answer.status in (400, 422):
-            raise HTTPException(status_code=422, detail=answer.detail or "the server refused the question")
-        out = {"instance": inst.name, "old": answer.missing, "error": None if answer.missing else answer.why, "page": answer.body}
-        return scrub(out)
+        return owner_page(agent, instance, "/v1/history", params + ([("all", "true")] if all_time else []))
 
     @app.get("/api/agents/{agent}/{instance}/thumb", dependencies=guarded)
     def agent_thumb(agent: str, instance: str, path: str) -> Response:
@@ -1185,6 +1217,56 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                                 detail=f"{inst.name} gave no picture")
         return Response(content=data, media_type=media, headers={"Cache-Control": "no-store",
                                                                  "X-Content-Type-Options": "nosniff"})
+
+    # --- v5.8: her memory (LUMI-378) — the summaries read, the facts read and corrected ------------------------------
+
+    @app.get("/api/agents/{agent}/{instance}/summaries", dependencies=guarded)
+    def agent_summaries(agent: str, instance: str, before: str = "", limit: int = 50,
+                        tier: list[str] = Query(default=[]), since: str = "", until: str = "", q: str = "") -> dict:  # noqa: B008
+        """One page of what she wrote down, every layer on one timeline (``GET /v1/summaries``)."""
+        params = [("limit", str(limit)), *(("tier", t) for t in tier)]
+        return owner_page(agent, instance, "/v1/summaries", params + [
+            (k, v) for k, v in (("before", before), ("since", since), ("until", until), ("q", q)) if v])
+
+    @app.get("/api/agents/{agent}/{instance}/facts", dependencies=guarded)
+    def agent_facts(agent: str, instance: str, before: str = "", limit: int = 100, show: str = "all",
+                    obsolete: bool = False, q: str = "") -> dict:
+        """One page of the facts she keeps about the owner (``GET /v1/facts``)."""
+        params = [("limit", str(limit)), ("show", show), ("obsolete", str(obsolete).lower())]
+        return owner_page(agent, instance, "/v1/facts", params + [(k, v) for k, v in (("before", before), ("q", q)) if v])
+
+    @app.post("/api/agents/{agent}/{instance}/facts/{action}", dependencies=guarded)
+    def agent_fact_edit(agent: str, instance: str, action: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """One correction (``POST /v1/facts/<action>``: ``add`` / ``correct`` / ``obsolete`` / ``restore`` / ``pin`` /
+        ``unpin``) → ``{instance, before, after, counts}``. The server decides and writes; the panel passes its refusal on
+        (a running turn → 409, no such fact → 404, a bad correction → 422) and audits each one with both texts."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        if action not in FACT_ENTRIES:
+            raise HTTPException(status_code=404, detail="no such action")
+        asked = {k: payload[k] for k in ("fact", "text", "confidence", "core") if payload.get(k) is not None}
+        entry = FACT_ENTRIES[action]
+
+        def refuse(status: int, result: str, line: str) -> HTTPException:
+            record(entry, inst.name, "facts", result, fact_asked(asked))
+            return HTTPException(status_code=status, detail=redact_logs(line))
+
+        answer = owner_api.post(inst, f"/v1/facts/{action}", asked)
+        if answer.body is not None:
+            record(entry, inst.name, "facts", "done", fact_changes(answer.body.get("before"), answer.body.get("after")))
+            return scrub({"instance": inst.name} | answer.body)
+        if answer.status == 0:
+            if not rd.server_token(inst):
+                raise refuse(409, "refused: no server.token", answer.why)
+            raise refuse(502, "failed: no answer, the fact may be changed",
+                         f"{inst.name} didn't answer — look at the list before trying again")
+        if answer.status == 409:
+            raise refuse(409, "refused: busy", f"{inst.name} is busy — a turn is running; try again")
+        if answer.missing and answer.detail in (None, "Not Found"):  # the route itself isn't there
+            raise refuse(409, "refused: its server is older than v5.8", f"{inst.name}'s server is older than v5.8")
+        line = answer.detail or answer.why
+        if answer.status in (400, 404, 422):
+            raise refuse(404 if answer.missing else 422, f"refused: {line}", line)
+        raise refuse(502, f"failed: {line}", f"{inst.name}: {line}")
 
     # --- v5.3: the log explorer (LUMI-352) — every log on the box, merged, filtered, followed ---------------------
 

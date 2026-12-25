@@ -1425,3 +1425,154 @@ def test_v5_7_an_older_an_unreachable_and_a_tokenless_server_say_so(her_world, t
     (tmp_path / "dev" / "secrets.yaml").unlink()
     assert client.get(base + "history", headers=AUTH).json()["error"] == "dev has no server.token"
 
+
+# --- v5.8 LUMI-378: her memory — the summaries, the facts and a correction in the audit, over a real server ----------
+
+
+def _entries(tmp_path) -> list[dict]:
+    path = tmp_path / "admin" / "audit.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_v5_8_the_summaries_and_the_facts_are_the_servers_own_pages(her_world):
+    from tests._admin_world import SECRETS, all_secret_values
+
+    client, servers = her_world
+    token = {"Authorization": f"Bearer {SECRETS['prod']['server.token']}"}
+    for panel, query in (("summaries", ""), ("summaries", "?tier=day&tier=week&limit=1"), ("facts", ""),
+                         ("facts", "?show=core&obsolete=true&q=чай")):
+        r = client.get(f"/api/agents/lili/prod/{panel}{query}", headers=AUTH)
+        got = r.json()
+        assert (r.status_code, got["instance"], got["old"], got["error"]) == (200, "prod", False, None)
+        assert got["page"] == servers.apps["prod"].get(f"/v1/{panel}{query}", headers=token).json() and got["page"]["items"]
+        assert not any(v in r.text for v in all_secret_values())
+    page = client.get("/api/agents/lili/prod/summaries", headers=AUTH).json()["page"]
+    assert {i["tier"] for i in page["items"]} == {"session", "digest", "day", "week", "facts"}
+    facts = client.get("/api/agents/lili/prod/facts?show=core", headers=AUTH).json()["page"]
+    assert [f["in_prompt"] for f in facts["items"]] == [True, True, False]
+    for bad in ("summaries?since=20.11.2026", "summaries?tier=dream", "facts?show=mine", "facts?limit=0"):
+        refused = client.get(f"/api/agents/lili/prod/{bad}", headers=AUTH)
+        assert refused.status_code == 422 and refused.json()["detail"], bad
+
+
+def test_v5_8_a_correction_is_one_audit_entry_with_both_texts(her_world, tmp_path):
+    client, _servers = her_world
+    url = "/api/agents/lili/prod/facts/"
+
+    def edit(action, **body):
+        return client.post(url + action, headers=AUTH, json=body)
+
+    done = edit("correct", fact="працює вночі", text="працює вранці й удень", confidence=0.9)
+    assert done.status_code == 200 and set(done.json()) == {"instance", "before", "after", "counts"}
+    assert done.json()["before"]["text"] == "працює вночі" and done.json()["counts"]["obsolete"] == 2
+    assert edit("add", text="грає на гітарі", confidence=0.7, core=True).status_code == 200
+    assert edit("unpin", fact="любить дощ").status_code == 200
+    assert edit("pin", fact="ходить пішки").status_code == 200
+    assert edit("obsolete", fact="живе з котом").status_code == 200
+    assert edit("restore", fact="живе з котом").status_code == 200
+    got = [(e["source"], e["action"], e["instance"], e["target"], e["result"], e["changes"]) for e in _entries(tmp_path)]
+    assert got == [("panel", action, "prod", "facts", "done", changes) for action, changes in (
+        ("fact corrected", {"text": ["працює вночі", "працює вранці й удень"], "confidence": [0.6, 0.9]}),
+        ("fact added", {"text": "грає на гітарі", "confidence": 0.7, "core": True}),
+        ("fact unpinned", {"text": "любить дощ", "confidence": 0.8, "core": [True, False]}),
+        ("fact pinned", {"text": "ходить пішки", "confidence": 0.55, "core": [False, True]}),
+        ("fact obsolete", {"text": "живе з котом", "confidence": 0.7}),
+        ("fact restored", {"text": "живе з котом", "confidence": 0.7}))]
+    lines = (tmp_path / "server-prod" / "actions.jsonl").read_text(encoding="utf-8")
+    assert len(lines.splitlines()) == 6 and "гітарі" not in lines and '"client": "admin"' in lines
+    kept = client.get("/api/agents/lili/prod/facts?obsolete=true", headers=AUTH).json()["page"]["items"]
+    assert {"працює вночі", "працює вранці"} <= {f["text"] for f in kept if f["obsolete"]}
+
+
+def test_v5_8_a_refused_and_a_failed_correction_are_in_the_audit_with_the_reason(her_world, tmp_path):
+    from tests._admin_world import SECRETS, all_secret_values
+
+    client, servers = her_world
+    prod, dev = "/api/agents/lili/prod/facts/", "/api/agents/lili/dev/facts/"
+    before = client.get("/api/agents/lili/prod/facts?obsolete=true", headers=AUTH).json()["page"]
+    secret = SECRETS["prod"]["server.token"]
+
+    def refused(url, status, **body):
+        r = client.post(url, headers=AUTH, json=body)
+        assert r.status_code == status and not any(v in r.text for v in all_secret_values()), r.text
+        return r.json()["detail"], _entries(tmp_path)[-1]
+
+    line, entry = refused(prod + "correct", 422, fact="любить дощ", text="п'є чай, не каву")
+    assert line == "she already keeps this fact"
+    assert (entry["result"], entry["changes"]) == (f"refused: {line}", {"text": ["любить дощ", "п'є чай, не каву"]})
+    line, entry = refused(prod + "obsolete", 404, fact=f"нема {secret}")
+    assert "no such fact" in line and entry["changes"] == {"text": "нема •••"} and entry["action"] == "fact obsolete"
+    line, entry = refused(prod + "add", 422, text="х" * 5000)
+    assert "at most 500" in line and len(entry["changes"]["text"]) == 600
+    line, entry = refused(prod + "add", 422, text="факт", confidence="багато")
+    assert entry["result"].startswith("refused: ") and entry["changes"]["confidence"] == "багато"
+    servers.busy.add("prod")
+    line, entry = refused(prod + "pin", 409, fact="працює вночі")
+    assert line == "prod is busy — a turn is running; try again" and entry["result"] == "refused: busy"
+    servers.busy.clear()
+    servers.slow.add("prod")  # no answer within the time asked: it may have been written
+    line, entry = refused(prod + "pin", 502, fact="працює вночі")
+    assert "didn't answer" in line and entry["result"] == "failed: no answer, the fact may be changed"
+    assert servers.timeouts[-1] == 20.0
+    servers.slow.clear()
+    assert client.get("/api/agents/lili/prod/facts?obsolete=true", headers=AUTH).json()["page"] == before
+    line, entry = refused(dev + "add", 409, text="факт")  # dev here is a server older than v5.8
+    assert line == "dev's server is older than v5.8" and entry["result"] == "refused: its server is older than v5.8"
+    (tmp_path / "dev" / "secrets.yaml").unlink()
+    line, entry = refused(dev + "add", 409, text="факт")
+    assert line == "dev has no server.token" and entry["result"] == "refused: no server.token"
+    count = len(_entries(tmp_path))
+    assert client.post(prod + "delete", headers=AUTH, json={"fact": "любить дощ"}).status_code == 404
+    assert len(_entries(tmp_path)) == count  # no such action: nothing was asked of her server
+
+
+def test_v5_8_a_server_that_couldnt_write_is_a_failure_with_its_own_line(her_world, tmp_path, monkeypatch):
+    from core.agent import Core
+
+    client, _servers = her_world
+    monkeypatch.setattr(Core, "edit_fact", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    r = client.post("/api/agents/lili/prod/facts/pin", headers=AUTH, json={"fact": "працює вночі"})
+    assert r.status_code == 502 and "nothing is changed" in r.json()["detail"]
+    assert _entries(tmp_path)[-1]["result"] == "failed: the facts could not be written — nothing is changed"
+
+
+def test_v5_8_an_older_and_an_unreachable_server_say_so_for_the_memory(her_world):
+    client, servers = her_world
+    for view in ("summaries", "facts"):
+        url = f"/api/agents/lili/dev/{view}"
+        assert client.get(url, headers=AUTH).json() == {"instance": "dev", "old": True, "error": None, "page": None}
+        servers.down.add("dev")
+        assert client.get(url, headers=AUTH).json()["error"] == "unreachable"
+        servers.down.clear()
+        assert client.get(f"/api/agents/lili/nope/{view}", headers=AUTH).status_code == 404
+
+
+def test_v5_8_a_posts_refusal_keeps_its_line():
+    """``urllib_post`` over a real socket: a refusal's JSON body comes with its status, a dropped answer is status 0."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from admin.health import urllib_post
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/drop":
+                return
+            self.send_response(400 if self.path == "/no" else 502)
+            self.end_headers()
+            self.wfile.write('{"detail": "вже є"}'.encode() if self.path == "/no" else b"<html>")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        assert urllib_post(base + "/no", {}, body={})[:2] == (400, {"detail": "вже є"})
+        assert urllib_post(base + "/html", {}, body={})[:2] == (502, None)
+        assert urllib_post(base + "/drop", {}, body={})[:2] == (0, None)
+    finally:
+        server.shutdown()
+        server.server_close()

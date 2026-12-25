@@ -91,7 +91,7 @@ class FakeServers:
         if name in self.apps:  # v5.7: the real server app answers
             r = self.apps[name].get(url.split("/", 3)[3], headers=headers)
             return r.status_code, r.json(), 10.0
-        if "/v1/history" in url or url.endswith("/v1/today"):  # v5.7: a server older than these routes
+        if any(r in url for r in ("/v1/history", "/v1/today", "/v1/summaries", "/v1/facts")):  # an older server
             return 404, {"detail": "Not Found"}, 10.0
         if url.endswith("/v1/state"):
             if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
@@ -133,8 +133,13 @@ class FakeServers:
             return 0, None, timeout * 1000
         if name in self.down:
             return 0, None, 5000.0
+        if name in self.apps and "/v1/facts/" in url and name not in self.busy:  # v5.8: the real server app writes
+            r = self.apps[name].post(url.split("/", 3)[3], headers=headers, json=body)
+            return r.status_code, r.json(), 10.0
         if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
             return 401, None, 5.0
+        if name in self.busy and "/v1/facts/" in url:
+            return 409, {"detail": "busy"}, 2000.0
         if url.endswith("/v1/command"):
             if name in self.busy:
                 return 409, {"detail": "busy"}, 5.0
@@ -151,7 +156,7 @@ class FakeServers:
                                                        "emotion": "calm", "when": "2026-11-10T15:00"},
                          "state": {}}, 900.0
         if not url.endswith("/v1/probe"):
-            return 404, None, 5.0
+            return 404, {"detail": "Not Found"}, 5.0
         if name in self.probe_fails:
             return 200, {"ok": False, "model": "gemini-3.1-pro-preview", "ms": 30000, "answer": "",
                          "error": "LLMError"}, 30000.0
@@ -177,6 +182,39 @@ def prompt_answer(**over) -> dict:
                         "tokens": {"input": 1200, "cache_read": 20000, "cache_write": 300, "output": 500}} | over)
 
 
+HER_FACTS = (("п'є чай, не каву", 0.9, True), ("любить дощ", 0.8, True), ("живе з котом", 0.7, True),
+             ("працює вночі", 0.6, False), ("ходить пішки", 0.55, False))
+
+
+def remember(repo, session_id: str) -> None:
+    """v5.8 (LUMI-378): what she wrote down — a session's digest and summary, a day, a week, the facts digest, five facts
+    and one obsolete that the fourth took the place of."""
+    from core.repository import (
+        DaySummary,
+        FactsDigest,
+        LongTermFact,
+        SessionDigest,
+        ShortSummary,
+        WeekSummary,
+    )
+
+    def at(**ago) -> str:
+        return (NOW - timedelta(**ago)).isoformat()
+
+    repo.set_digest(SessionDigest(session_id, "Говорили про птахів і про дощ.", 6, at(minutes=12)))
+    repo.add_summary(ShortSummary("owner", session_id, "Увечері він питав про мій день.\n\nЯ сказала, що думала про нього.",
+                                  "Тихий вечір, одне жовте вікно.", at(minutes=2)))
+    day = (NOW - timedelta(days=1)).date()
+    repo.set_day_summary(DaySummary("owner", day.isoformat(), "Дощ за вікном і птахи.", 2, at(hours=10)))
+    monday = day - timedelta(days=day.weekday())
+    repo.set_week_summary(WeekSummary("owner", monday.isoformat(), "Тиждень про зорі та дощ.", 3, at(hours=9)))
+    for n, (text, confidence, is_core) in enumerate(HER_FACTS):
+        repo.add_fact(LongTermFact("owner", text, "session one" if n else "", confidence, at(days=30 - n), core=is_core))
+    repo.add_fact(LongTermFact("owner", "працює вранці", "session one", 0.6, at(days=40), obsolete=True,
+                               replaced_by="працює вночі", obsolete_ts=at(days=27)))
+    repo.set_facts_digest(FactsDigest("owner", "чай; дощ; кіт; ніч", 5, at(days=3)))
+
+
 def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood: bool = True):
     """v5.7 (LUMI-373): a real server app over a fixture conversation — the ``TestClient`` to put into
     ``FakeServers.apps[name]``. ``turns``: ``{ago (minutes before NOW), asked, reply, …}``, oldest first; the defaults are
@@ -200,7 +238,7 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
     core = Core(llm=MockLLMClient(reading), repository=repo, canon="C", model="m", clock=lambda: NOW, mood_enabled=mood,
                 natal="Народження: 14.03.2001\nЦикл: день 1 — 25.05.2026, довжина 28 днів.", biorhythms_enabled=True,
                 cycle_enabled=True, theme_descriptions={"quiet-collapse": "вигорання"},
-                files_dir=home / "files", tools_ledger_path=home / "tools.jsonl")
+                files_dir=home / "files", tools_ledger_path=home / "tools.jsonl", facts_enabled=True, facts_core_max=2)
     calls = [("news_search", "ok", 412), ("web_lookup", "error:TimeoutError", 15000), ("web_lookup", "ok", 3940),
              ("wiki_search", "not_found", 220), ("journal_write", "ok", 31)]
     turns = turns if turns is not None else [
@@ -225,8 +263,9 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
                   for k, (n, o, ms) in enumerate(t.get("tools", ()))]
     (home / "tools.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     core.ensure_mood()
-    return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.7.0",
-                                 thumbs_dir=home / "thumbs"))
+    remember(repo, session.id)
+    return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.8.0",
+                                 thumbs_dir=home / "thumbs", actions_log=home / "actions.jsonl"))
 
 
 def redact_all(cfg: AdminConfig, text: str) -> str:

@@ -366,6 +366,21 @@ def test_window_each_action_line_is_one_entry_with_its_source_and_agent(tmp_path
     assert [(r["action"], r["target"]) for r in rows(audit)][-1] == ("restore", ".trash/b.md")
 
 
+def test_window_the_panels_own_line_is_no_second_entry(tmp_path):
+    """v5.8: the panel's correction of a fact is in the audit already; one sent past the panel is still an entry."""
+    watchers, cfg, _runner, audit, _clock = world(tmp_path)
+    actions = cfg.instances[0].data / "actions.jsonl"
+    watchers.run()
+    line = {"ts": "2026-11-10T14:40:00+02:00", "action": "fact-correct", "size": 12}
+    append(actions, json.dumps(line | {"client": "admin"}), json.dumps(line | {"action": "fact-pin", "client": "cli/5.8.0"}))
+    watchers.run()
+    assert [(r["source"], r["action"], r["client"]) for r in rows(audit)] == [("window", "fact-pin", {"app": "cli/5.8.0"})]
+    append(actions, json.dumps(line | {"client": "admin"}))
+    watchers.run()
+    watchers.run()
+    assert len(rows(audit)) == 1
+
+
 # --- docker ----------------------------------------------------------------------------------------------------------
 
 
