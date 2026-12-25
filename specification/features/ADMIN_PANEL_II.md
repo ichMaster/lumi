@@ -153,7 +153,7 @@ No message text, no prompt and no audio enter either ledger.
 
 ### The panel's rollups
 
-The ledgers are trimmed to 10 days by `core/logtrim.py`. The panel rolls each instance's ledgers up into its own
+The model-call ledger is trimmed to 10 days by `core/logtrim.py`, the other two to 400 (v5.9.2). The panel rolls each instance's ledgers up into its own
 folder after every health run, so the history outlives the trim:
 
 - `~/lumi/admin/usage/<instance>.jsonl`: one row per **closed** local day × provider × service × model × kind ×
@@ -370,6 +370,33 @@ One stream, `~/lumi/admin/audit.jsonl`, with a `source` on every entry, and the 
   `actions.jsonl` with `origin: admin`; the panel records it in its audit. "Show this to her" is not included: it
   starts a turn.
 
+## v5.11 — the review of the facts
+
+Prod kept 846 current facts in the identity core on 2026-12-25, and her prompt takes the first 50
+(`memory.facts_core_max`). The `/review-facts` skill can clean and rank them, but only an agent can run it, with every
+Lumi process stopped, over `store.json`. v5.11 moves the review into the server and gives it a button.
+
+- **The review is code** (`core/facts_review.py`) with its rules in an authored text (`core/facts_review.md`). The model
+  gets the current facts as a numbered list and answers with numbers and short reasons only, so it can't rewrite a
+  fact; a number that isn't in the list, or one named twice, is dropped by the code.
+- **It proposes four lists:** duplicates (each with the fact that stays), outdated ones (each with the newer fact),
+  irrelevant ones, and the new identity core in its order (as many as `memory.facts_core_max`). A core fact that looks
+  outdated is in a list of its own, "Core — your call", and is never ticked beforehand.
+- **Nothing changes until Apply.** The proposal is a file in the instance's data root; each line has a tick box. Apply is
+  one change under the turn lock, through the v5.8 rules (nothing deleted, `replaced_by` for a duplicate and an outdated
+  one, the digest stale, the vectors replaced); a running turn → 409. A fact changed since the proposal is skipped and
+  named.
+- **Undo** puts back what the last applied review changed (the marks and the order of the core), except the facts
+  changed after it.
+- **The routes** (owner only, user-scoped): `POST /v1/facts/review` starts one (a second start while one runs → 409),
+  `GET /v1/facts/review` answers its state and the proposal, `POST /v1/facts/review/apply` and `…/undo`. The model works
+  without the turn lock, so she answers as usual meanwhile.
+- **The button** is in the Facts view. Its dialog names the model, the number of facts and the estimated cost, because it
+  is a paid call; prod needs the typed `prod`, as "Run now" does. The panel's audit records the start, the apply with its
+  counts and the undo. The call is in the usage ledger with its own origin.
+- **The script** `scripts/review_facts.py` does the same from a terminal over the same routes (propose, show, apply,
+  undo). It replaces the skill, which is removed.
+
 ## The page map
 
 | Area | Group | Views |
@@ -398,6 +425,10 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
 - **The models are shown per role and switched from the panel** (the owner, 2026-11-20).
 - **The server and the agent are separate areas** of the panel, its API and its registry, because the next version
   adds a second agent like Лілі (the owner, 2026-11-20).
+- **The facts are reviewed from the panel** with a button, and the `/review-facts` skill becomes a script (the owner,
+  2026-12-25): v5.11.
+- **The logs keep 10 days on the server too** (the owner, 2026-12-25; v5.9.2). `media-ledger.jsonl` and `tools.jsonl` keep
+  400 days, because the Gallery and the History read them.
 - **The look and the font are the mockup's** (the owner, 2026-11-21): the Nocturne system as the design made it
   denser (radii of 4–8 px, fading rules, outlined primary buttons) and Inter. Nothing loads from the network, so
   Inter's font file (the variable woff2, with its OFL license) ships in `admin/static/`.
@@ -423,11 +454,14 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
 6. **The allowlist of her texts** (v5.6): the list above. **Decided (the owner, 2026-12-24): twelve files, without the
    diagnostic `core/inner_voice_trace.md`**, which stays in the repository only.
 7. **Pinning a fact in the identity core from the panel** (v5.8): proposed. The `review-facts` skill re-ranks the core
-   too, so a later run of it may unpin a fact the owner pinned, unless pins made in the panel are kept by it.
+   too, so a later run of it may unpin a fact the owner pinned, unless pins made in the panel are kept by it. For v5.11:
+   proposed — a fact the owner pinned in the panel stays in the core, first, and the model fills the rest.
 8. **Retention:** usage and tool rollups 400 days, the health hourly rollup and container figures 90 days,
    incidents and alert history 400 days, the audit 12 × 2 MB. Proposed. **Resolved for v5.2's stores (2026-12-06):**
    the health minute rows 48 hours, the health hourly rollup and the container figures 90 days, incidents and
    container events 400 days (each alert is kept on its incident). The audit's retention stays open for v5.4.
+9. **The model of the review** (v5.11): proposed — Claude Opus, as the skill's rule was (a cheap model under-returned and
+   lost a curated core before), chosen by a setting like the other roles.
 
 ## Not here
 

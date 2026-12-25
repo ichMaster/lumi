@@ -2123,7 +2123,7 @@ origin and her tools, and the panel's new shell (v5.1); the health monitor with 
 texts (the canon and the other `core/*.md`) edited per instance, and the last turn's prompt with a copy button
 (v5.6); her state and the conversation history (v5.7); her memory — every summary by tier and time, and the facts
 about the owner, read and corrected (v5.8); her thoughts, gallery, journal and files (v5.9); the window's edits of her
-files (v5.10). The owner placed it as v5 on 2026-11-20, and the later versions moved up by one.
+files (v5.10); the review of the facts with a button (v5.11). The owner placed it as v5 on 2026-11-20, and the later versions moved up by one.
 
 The concept, the new records and the open questions are in [ADMIN_PANEL_II.md](features/ADMIN_PANEL_II.md). **The
 design** was made in Claude Design from [design/v5/BRIEF.md](../design/v5/BRIEF.md); its handoff is in
@@ -2617,6 +2617,44 @@ overwritten.
 **Tests:** integration — each action through the panel to a real server over a fixture sandbox (create-only, the cap,
 `.trash/` and restore); unit — the origin on the action record; contract — the panel never writes the sandbox
 directly (no write path into a data root).
+
+### v5.11 — The review of the facts from the panel
+
+**Status:** 🔲 Planned.
+
+**Goal:** the owner cleans and ranks her facts with a button in the panel; the `/review-facts` skill becomes a script
+(the owner, 2026-12-25).
+
+Prod keeps 846 current facts in the identity core and her prompt takes the first 50, so which facts she always has with
+her is decided by their order. Today only the skill can review them: an agent reads `store.json` with every Lumi process
+stopped. In v5.11 the review runs inside the instance's server: the model gets the facts as a numbered list and answers
+with numbers and reasons, the code checks the answer and keeps a **proposal** — duplicates, outdated ones, irrelevant
+ones, the core facts that need the owner's own decision, and the new identity core in its order. The owner ticks what
+to accept and applies it; nothing is deleted, and the last review can be undone. The details are in
+[ADMIN_PANEL_II.md](features/ADMIN_PANEL_II.md) §"v5.11 — the review of the facts".
+
+**Tasks:**
+- `core/facts_review.py` (the numbered list, the batches when it is too long for one call, the check of the answer, the
+  plan, the apply and the undo over the v5.8 rules) and its authored rules in `core/facts_review.md`; the review's model
+  as a setting; its calls in the usage ledger with their own origin.
+- The routes `POST` / `GET /v1/facts/review`, `…/apply`, `…/undo` (owner only; the model works without the turn lock,
+  the apply and the undo take it briefly, 409 while a turn runs) + the API contract; ARCHITECTURE §Server API v1 "v5.11
+  (additive)".
+- The panel: the button in the Facts view with the model, the number of facts and the estimated cost (prod with the
+  typed `prod`), the progress, the proposal with its tick boxes, Apply and Undo; the audit lines.
+- `scripts/review_facts.py` over the same routes (propose, show, apply, undo); the skill `.claude/skills/review-facts/` is
+  removed, and every document that names it points to the button and the script.
+
+**DoD:** a review started on dev from the panel shows its cost before it starts and its proposal after; nothing in the
+store changes before Apply; after Apply the core is exactly the chosen facts in the chosen order and her next prompt has
+them; no fact is deleted, and Undo gives back the marks and the order; a core fact is never made obsolete unless the
+owner ticked it; a fact corrected between the proposal and Apply is skipped and named; she answers a turn while the model
+reads the facts; the script gives the same proposal and the same result.
+
+**Tests** (the model mocked, no paid call): unit — the answer's check (an unknown number, one named twice, a core fact
+in the wrong list, a cut answer), the plan, the apply and the undo, the batches; contract — the routes (owner only, 401 /
+403 / 409), the isolation (a second user's facts never read or changed), nothing deleted; integration — a review through
+the panel to a real server over a fixture store → the next prompt carries the new core; the script over the same server.
 
 ---
 
