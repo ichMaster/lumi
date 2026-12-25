@@ -12,7 +12,15 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.8.0 — Her memory: the summaries and the facts about you** (version 5; version 4 complete, last 4.8.1).
+**5.9.0 — Her thoughts, gallery, journal and files in the panel** (version 5; version 4 complete, last 4.8.1).
+- **Thoughts:** her thought stream by day, with the kinds and their counts, spoken or silent, and what each thought started from.
+- **Gallery:** her pictures and the trash's, each whole in a lightbox with its size, pixels, time, and — for the ones made since
+  v5.1 — the model and when it went to Telegram.
+- **Journal:** the days with their mood line, a day's stamp and its entries by time.
+- **Files:** her sandbox by folders with the window's own markdown reader; a link inside a file opens inside her sandbox only.
+  All of it is read-only, for prod and for dev.
+
+**5.8.0 — Her memory: the summaries and the facts about you** (version 5).
 - **Summaries:** the panel shows every layer of what she wrote down on one timeline — the weeks, the days, the sessions with
   their gists and detailed summaries, the running digests, the facts digest, the room's own digests apart — by date and by
   search.

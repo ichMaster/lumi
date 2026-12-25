@@ -1,6 +1,15 @@
 Lumi — Release notes
 ====================
 
+Version 5.9.0 (2026-12-25)
+---------------------------
+- v5.9 — the window's views in the panel, for both instances: her thoughts, gallery, journal and files, read-only; the ninth phase of v5, the admin panel II (the owner, 2026-11-20).
+- What the four views need from the server's routes: each thought's seeds and the kinds' counts, a picture's full time, the pictures of the trash that the actions log knows, a journal day's entry count and mood line (LUMI-381).
+- One safe markdown reader for the window and the panel (desktop/ui/reader.js): her text never becomes HTML, a relative link or picture stays inside her sandbox (LUMI-382).
+- The panel's routes over /v1/thoughts, /v1/images, /v1/journal and /v1/files with the instance's own token on the panel's side; a picture's model, origin and sending joined from the v5.1 ledgers; what the server refuses comes through as its own readable line (LUMI-383).
+- The Thoughts and Journal views (LUMI-384), the Gallery with its lightbox and the Trash (LUMI-385) and the Files view with the reader, its contents and the address of the open file (LUMI-386), from the v5 design.
+- Code review: twenty findings fixed — a long line no longer holds the reader's page (in the window too), a renamed picture keeps the record of when she sent it and a picture that never went is not shown as sent, a damaged line in the actions log no longer disables the trash and the restore, an older server's answer is not shown as the trash, a click while a folder loads opens the right file, a link to a file opens on the chosen instance (MEDIUM); thirteen LOW ones. One stays in the backlog: a link to a folder without its final slash.
+
 Version 5.8.0 (2026-12-25)
 ---------------------------
 - v5.8 — her memory in the panel: the summaries by time and the facts about the owner, read and corrected; the eighth phase of v5, the admin panel II (the owner, 2026-11-20).
