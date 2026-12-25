@@ -2484,7 +2484,7 @@ outside `data/`; integration — an edit → the plan → the overlay file → t
 
 ### v5.7 — Лілі in the panel I: her state and the conversation history
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-371…375).
 
 **Goal:** from the panel, the owner sees her as the window shows her — her state now — and reads the conversation
 history of either instance.
