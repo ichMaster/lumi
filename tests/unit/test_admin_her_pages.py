@@ -22,12 +22,15 @@ READER = Path(__file__).resolve().parents[2] / "desktop" / "ui" / "reader.js"
 
 
 def _her_eval(tmp_path, view, body):
-    """The memory views' harness with the reader, the helpers of the other views and a window whose ``open`` is noted."""
+    """The memory views' harness with the reader, the helpers of the other views and a window whose ``open`` is noted; each
+    call has a world of its own."""
+    world = tmp_path / f"{view}-{len(list(tmp_path.iterdir()))}"
+    world.mkdir()
     sizes = "".join(m.group(0) + "\n" for m in re.finditer(r"^const (kb|sizeOf) = .*$", _js(), re.M))
     extra = ("const opened = [], window = { open: (...a) => opened.push(a) };\n" + READER.read_text(encoding="utf-8") + sizes
              + _whole("rhythm") + _whole("hashFor") + """
 const location = { hash: "#/agent/lili/files" }, trail = [location.hash];  // the browser's history: what was stepped through
-const history = { pushState: (s, n, h) => { location.hash = h; trail.push(h); }, replaceState: (s, n, h) => { location.hash = h; trail[trail.length - 1] = h; } };
+const history = { state: null, pushState: (s, n, h) => { history.state = s; location.hash = h; trail.push(h); }, replaceState: (s, n, h) => { history.state = s; location.hash = h; trail[trail.length - 1] = h; } };
 const press = async (n) => { n.focus(); n.on.click({ target: n }); await quiet(); };
 const pick = async (input, value) => { input.value = value; input.on.change({ target: input }); await quiet(); };
 N.prototype.remove = function () { const p = this.parent; if (p) p.children.splice(p.children.indexOf(this), 1); };
@@ -36,7 +39,7 @@ URL.createObjectURL = (b) => { blobs.push({ url: `blob:${blobs.length}`, ...b })
 URL.revokeObjectURL = (url) => revoked.push(url);
 const key = async (k, more = {}) => { const ev = { key: k, preventDefault() { ev.kept = true; }, stopPropagation() {}, ...more }; if (document.on && document.on.keydown) document.on.keydown(ev); await quiet(); return !!ev.kept; };
 """)
-    return _memory_eval(tmp_path, view, body, extra)[0]
+    return _memory_eval(world, view, body, extra)[0]
 
 
 # --- the Thoughts view ------------------------------------------------------------------------------------------------
@@ -402,12 +405,109 @@ def test_the_address_opens_the_place_and_an_instance_has_its_own(tmp_path):
     assert got["dev"] == ["", "", "#/agent/lili/files", "dev’s server doesn’t serve this yet It runs an older release."]
 
 
+def test_v5_9_review_a_place_belongs_to_the_instance_it_was_opened_on(tmp_path):
+    """A link opens its place on the instance chosen now; Back to a step of the other instance opens this one's top folder."""
+    js = _whole("applyHash") + _whole("parseHash") + _whole("areaOf") + _whole("navIds") + _whole("go")
+    got = _her_eval(tmp_path, "gallery", js + """
+  const NAV = { server: [], agent: [{ items: [{ id: "files" }, { id: "gallery" }] }] }, drawn = [], viewDef = (id) => ({ id }); state.agents = [{ id: "lili" }]; state.instance = "dev";
+  const savePrefs = () => {}, incidentQuery = () => "", alertQuery = () => "", renderFrame = () => {}, renderView = () => drawn.push(state.view === "files" ? renderFiles() : 0);
+  const $ = (sel) => (sel === "#scroll" ? {} : SECTION), asks = () => calls.slice(n).map((c) => c[1]).filter((c) => !c.includes("images"));
+  let n = 0;
+  const arrive = async (hash, on) => { location.hash = hash; history.state = on ? { on } : null; n = calls.length; applyHash(); await quiet(); return [asks(), location.hash, history.state && history.state.on]; };
+  flv.instance = "prod"; flv.dir = "notes"; rdv.path = "notes/birds.md";  // Files was open on prod, then Gallery and D
+  out.link = await arrive("#/agent/lili/files?dir=art");
+  out.within = await arrive("#/agent/lili/files?dir=notes", "prod");
+  state.view = "gallery"; out.back = await arrive("#/agent/lili/files?dir=notes&file=notes%2Fbirds.md", "prod");
+  state.view = "gallery"; out.own = await arrive("#/agent/lili/files?dir=notes", "dev");
+""")
+    assert got["link"] == [["dev/files?path=art"], "#/agent/lili/files?dir=art", "dev"]
+    assert got["within"] == [["dev/files?path="], "#/agent/lili/files", "dev"] == got["back"]
+    assert got["own"] == [["dev/files?path=notes"], "#/agent/lili/files?dir=notes", "dev"]
+
+
+def test_v5_9_review_a_row_pressed_while_the_next_folder_loads_is_the_listed_ones(tmp_path):
+    got = _her_eval(tmp_path, "files", FILES + """
+  const held = async (f) => { let open; GATE = new Promise((r) => { open = r; }); f(); out.mid = [byClass("fl-row").map((r) => r.dataset.key), flv.ui.rows.attrs["aria-busy"]]; GATE = null; open(); await quiet(); };
+  n = calls.length; const twice = row("notes"); await held(() => { twice.on.click(); twice.on.click(); }); out.twice = [asks(), hash(), rows().length, texts("state-error").length, trail.length];
+  await openDir(""); n = calls.length; const dir = row("notes"), file = row("readme.txt"); await held(() => { dir.on.click(); file.on.click(); });
+  out.file = [asks(), texts("p")[0], out.mid[0].every((k) => !k.startsWith("notes/")), out.mid[1], byClass("fl-row").map((r) => r.dataset.key)];
+  await openDir("notes"); await openFile("notes/birds.md"); const mode = (raw) => all(flv.ui.page).find((x) => x.dataset && x.dataset.key === `raw-${raw}`);
+  await held(() => { openFile("notes/дощ.md"); mode(true).on.change(); out.loading = [texts("p")[0], byClass("her-md").length, flv.ui.page.attrs["aria-busy"]]; }); out.raw = [texts("p")[0], byClass("tx")[0].textContent.startsWith("# Дощ")];
+""")
+    assert got["twice"] == [["prod/files?path=notes", "prod/files?path=notes"], "#/agent/lili/files?dir=notes", 2, 0, 2]
+    assert sorted(got["file"][0]) == ["prod/files/text?path=readme.txt", "prod/files?path=notes"] and got["file"][1] == "readme.txt"
+    assert got["file"][2:] == [True, "true", ["notes/birds.md", "notes/дощ.md"]]
+    assert got["loading"] == ["notes/birds.md", 1, "true"] and got["raw"] == ["notes/дощ.md", True]  # never one text under the other's name
+
+
+def test_v5_9_review_the_focus_stays_where_the_owner_is(tmp_path):
+    got = _her_eval(tmp_path, "files", FILES + """
+  await press(row("notes")); out.folder = document.activeElement === row("birds.md");
+  await press(crumb("")); await press(row("art")); await openFile("notes/дощ.md"); await quiet(); const from = link("вікно");
+  await press(from); await key("Escape"); out.link = document.activeElement === from;
+""")
+    assert got == {"folder": True, "link": True}
+    got = _her_eval(tmp_path, "journal", JOURNAL + """
+  const step = (k) => all().find((x) => x.dataset.key === k); await press(step("older")); await press(step("older"));
+  out.first = [title(), "disabled" in step("older").attrs, document.activeElement === pickDay("2026-10-31")];
+""")
+    assert got["first"][1:] == [True, True]
+    got = _her_eval(tmp_path, "thoughts", "LIMIT = 4;" + THOUGHTS + """
+  await press(button("Load earlier")); out.end = [!!button("Load earlier"), document.activeElement === thv.ui.pane];
+""")
+    assert got["end"] == [False, True]
+    got = _her_eval(tmp_path, "gallery", "LIMIT = 2;" + GALLERY + """
+  await press(button("Load earlier")); out.end = [!!button("Load earlier"), document.activeElement === tile("june.png")];
+""")
+    assert got["end"] == [False, True]
+
+
+def test_v5_9_review_a_large_picture_keeps_the_list_it_was_opened_from(tmp_path):
+    got = _her_eval(tmp_path, "gallery", GALLERY + """
+  const nextOne = () => all(box()).find((n) => n.attrs["aria-label"] === "Next picture");
+  let open; GATE = new Promise((r) => { open = r; });
+  gav.ui.tabs[1].input.on.change(); const old = tile("night.png"); old.on.click(); GATE = null; open(); await quiet();  // the trash came under it
+  out.under = [name(), place(), tiles().map((x) => x[0])]; await key("ArrowRight"); out.right = [name(), nextOne().disabled]; await key("Escape"); out.shut = [!!box(), APP.inert];
+  gav.ui.tabs[0].input.on.change(); await quiet(); await press(tile("june.png")); const asked = raws().length;
+  out.last = nextOne().disabled; await key("ArrowRight"); out.again = [raws().length - asked, name()];
+""")
+    assert got["under"] == ["night.png", "2 of 3", ["lost.png"]] and got["right"] == ["june.png", True] and got["shut"] == [False, False]
+    assert got["last"] is True and got["again"] == [0, "june.png"]  # the last one: nothing is asked again
+    got = _her_eval(tmp_path, "gallery", "LIMIT = 1;" + GALLERY + """
+  const real = api, nextOne = () => all(box()).find((n) => n.attrs["aria-label"] === "Next picture"); await press(tile("window.png")); const asked = raws().length;
+  api = async () => { throw new Error("busy"); }; await key("ArrowRight"); api = real; out.failed = [name(), nextOne().disabled || false, raws().length - asked, toasts];
+  await key("ArrowRight"); out.then = [name(), place()];
+""")
+    assert got["failed"] == ["window.png", False, 0, [["busy", "bad"]]] and got["then"] == ["night.png", "2 of 3"]
+
+
+def test_v5_9_review_an_older_servers_answers_say_nothing_false(tmp_path):
+    """v5.8's server serves the routes without v5.9's fields: no wrong date, no wrong "no mood", no wrong "she thought nothing"."""
+    got = _her_eval(tmp_path, "gallery", """
+  const real = api; api = async (p) => { const d = await real(p); if (p.includes("trash=true")) return { ...d, old: true, page: null };
+    delete d.page.bytes; delete d.page.recorded_from; d.page.items = d.page.items.map(({ ts, made, sent, recorded, ...x }) => x); return d; };
+""" + GALLERY + """
+  out.tiles = tiles().map((x) => x[1]); out.sum = words(gav.ui.sum); out.tabs = gav.ui.tabs.map((x) => words(x.n));
+  await press(tile("window.png")); out.facts = [Object.keys(facts()), notes()]; await key("Escape"); gav.ui.tabs[1].input.on.change(); await quiet(); out.trash = [texts("state-empty")[0], tiles().length];
+""")
+    assert all(re.match(r"2026-\d\d-\d\d \d\d:\d\d$", x) for x in got["tiles"]) and got["sum"] == "3 pictures" and got["tabs"] == ["· 3", ""]
+    assert got["facts"] == [["size", "pixels", "modified"], []] and got["trash"] == ["prod’s server doesn’t serve this yet It runs an older release.", 0]
+    got = _her_eval(tmp_path, "journal", """
+  const real = api; api = async (p) => { const d = await real(p); if (d.page && d.page.days) d.page.days = d.page.days.map(({ mood, ...x }) => x); return d; };
+""" + JOURNAL + "out.moods = texts('m');")
+    assert got["moods"][0] == "" and "no mood in the stamp" not in got["moods"]
+    got = _her_eval(tmp_path, "thoughts", """
+  const real = api; api = async (p) => { const d = await real(p); if (d.page) delete d.page.kind_counts; return d; };
+""" + THOUGHTS + "await pick(thv.ui.date, '2026-11-01'); out.before = [texts('state-empty').length, texts('tk-none')[0]];")
+    assert got["before"] == [0, "Nothing up to 2026-11-01 Latest"]
+
+
 def test_the_address_of_a_file_is_applied_and_kept():
     from tests.unit.test_admin_static import _whole as whole
 
     assert "filesQuery(def.id)" in whole("go")
-    assert "if (state.view === \"files\") showPlace(to); else setPlace(to);" in whole("applyHash")
-    assert "setPlace(filesFrom(location.hash))" in whole("enterApp")
+    assert "leavePictures(\"\");" in whole("logout")  # v5.9 review: a sign-out gives her pictures back
+    assert "setPlace(placeAsked())" in whole("enterApp")
     assert "leavePictures(def.id);" in whole("renderView")
 
 

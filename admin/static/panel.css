@@ -1607,7 +1607,7 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .fl-path button { padding: 2px 4px; border: 0; border-radius: 3px; background: none; color: var(--color-neutral-400); font: inherit; cursor: pointer; overflow-wrap: anywhere; }
 .fl-path button:hover { background: color-mix(in srgb, var(--color-text) 7%, transparent); } .fl-path button[aria-current="location"] { color: var(--color-text); }
 .fl-trash[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text); }
-.fl { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(320px, 1fr) minmax(0, 1.3fr); grid-template-rows: minmax(0, 1fr); }
+.fl { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(396px, 1fr) minmax(0, 1.3fr); grid-template-rows: minmax(0, 1fr); }
 .fl-side { min-width: 0; padding: 8px 16px 24px 24px; overflow-y: auto; border-right: 1px solid var(--color-divider); }
 .fl-rows { display: flex; flex-direction: column; } .fl-rows[aria-busy="true"] { opacity: .6; } .fl-rows .note { margin: 8px; color: var(--color-neutral-500); }
 .fl-head, .fl-row { display: grid; grid-template-columns: 20px minmax(100px, 1fr) 72px 116px; gap: 10px; align-items: center; padding: 2px 8px; }

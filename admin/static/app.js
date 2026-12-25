@@ -478,7 +478,8 @@ function go(view, { push = true } = {}) {
   const h = hashFor(def.id, areaOf(def.id), state.agent) + incidentQuery(def.id)
     + (def.id === "logs" ? logQuery(logv) : "") + alertQuery(def.id) + (def.id === "audit" ? auditQuery(auv.f) : "") + filesQuery(def.id);
   if (location.hash !== h) {
-    try { push ? history.pushState(null, "", h) : history.replaceState(null, "", h); } catch (e) { location.hash = h; }
+    const on = { on: state.instance };
+    try { push ? history.pushState(on, "", h) : history.replaceState(on, "", h); } catch (e) { location.hash = h; }
   }
   $("#scroll").scrollTop = 0;
   renderFrame();
@@ -515,7 +516,7 @@ function applyHash() {
     if (changed && state.view === "audit") renderView(true);
   }
   if (target && target.view === "files") {  // v5.9: the folder and the open file
-    const to = filesFrom(location.hash);
+    const to = placeAsked();
     if (state.view === "files") showPlace(to); else setPlace(to);
   }
   if (target && target.view !== state.view) go(target.view, { push: false });
@@ -4050,11 +4051,14 @@ function afterLine(last) {  // "after «…» · window", "she spoke first · wi
 }
 
 // A redraw replaces the pressed control: the focus goes to the one that took its place (the same data-key).
-function keepFocus(root, draw) {
+function keepFocus(root, draw, other = () => null) {  // `other`: who takes the focus when what had it is gone or switched off
   const on = document.activeElement, key = on && root.contains(on) ? on.dataset.key : null;
   draw();
-  const next = key ? [...root.querySelectorAll("[data-key]")].find((n) => n.dataset.key === key) : null;
+  if (!key) return;
+  const next = [...root.querySelectorAll("[data-key]")].find((n) => n.dataset.key === key);
   if (next) next.focus({ preventScroll: true });
+  const to = next && document.activeElement === next ? null : other();
+  if (to) to.focus({ preventScroll: true });
 }
 
 // One answer of an instance's route for the view whose state is `v` (its `seq` and `instance`): what the server says, { error }
@@ -5125,7 +5129,8 @@ function thoughtRows(items, today) {
 
 function thoughtNothing() {
   const filtered = thv.kinds.size || thv.spoken;
-  if (!Object.keys(thv.counts || {}).length) return emptyState("cloud", t("thoughts.empty"), t("thoughts.emptySub", { instance: thv.instance }));
+  const any = thv.counts ? Object.keys(thv.counts).length : filtered || thv.date;  // a server before v5.9 doesn't count the kinds
+  if (!any) return emptyState("cloud", t("thoughts.empty"), t("thoughts.emptySub", { instance: thv.instance }));
   return el("div", { class: "tk-none" }, icon("cloud", 26), el("span", { class: "t" }, t(thv.date && thv.stats.total ? "thoughts.noneBefore" : "thoughts.none", { day: thv.date })),
     el("div", { class: "acts" },
       filtered ? el("button", { class: "btn btn-secondary", type: "button", onclick: () => setThoughts({ kinds: new Set(), spoken: "" }) }, t("thoughts.clear")) : "",
@@ -5155,7 +5160,7 @@ function drawThoughts({ keep = false } = {}) {
   if (!thv.items.length) { list.replaceChildren(thoughtNothing()); return; }
   const more = !thv.next ? [] : [el("button", { class: "btn btn-secondary tk-more", type: "button", "data-key": "more", onclick: loadThoughtsEarlier },
                                     icon("arrow-down", 13), t("thoughts.loadEarlier"))];
-  keepFocus(list, () => list.replaceChildren(...thoughtRows(thv.items, isoLocal(Date.now()).slice(0, 10)), ...more));
+  keepFocus(list, () => list.replaceChildren(...thoughtRows(thv.items, isoLocal(Date.now()).slice(0, 10)), ...more), () => pane);
   pane.scrollTop = keep ? top : 0;
 }
 
@@ -5204,10 +5209,10 @@ function thoughtsFrame() {
                              onchange: (ev) => { if (ev.target.value >= "2000" || !ev.target.value) setThoughts({ date: ev.target.value }); } });
   const latest = el("button", { class: "btn btn-ghost", type: "button", onclick: () => { date.value = ""; setThoughts({ date: "" }); } }, t("thoughts.latest"));
   const list = el("div", { class: "th-list" }, loadingState(t("nav.views.thoughts"), thv.instance));
-  const pane = el("div", { class: "sm-pane" }, list);
+  const pane = el("div", { class: "sm-pane", tabindex: "-1" }, list);
   thv.ui = { chips, spoken, total, date, latest, list, pane };
   $("#thoughts").replaceChildren(el("div", { class: "tk-bar" }, chips,
-    el("div", { class: "seg", role: "radiogroup", "aria-label": t("thoughts.spokenLabel") }, spoken.map((r, i) => el("label", { class: "seg-opt" }, r, t(`thoughts.${["any", "said", "kept"][i]}`)))),
+    el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("thoughts.spokenLabel") }, spoken.map((r, i) => el("label", { class: "seg-opt" }, r, t(`thoughts.${["any", "said", "kept"][i]}`)))),
     total, el("div", { class: "tk-jump" }, latest, el("label", {}, t("history.jumpTo"), date), againButton(() => loadThoughts()))), pane);
   drawThoughtsBar();
 }
@@ -5239,7 +5244,7 @@ function journalDays() {
     month = m;
     out.push(el("button", { class: "jr-pick", type: "button", "data-key": `day-${d.date}`, "aria-current": String(d.date === jnv.day), onclick: () => openDay(d.date) },
       el("span", { class: "d" }, `${d.date.slice(5)} · ${weekdayName(d.date, "short")}`, el("span", { class: "n" }, plural("journal.entries", d.sections, { n: d.sections }))),
-      el("span", { class: "m", lang: d.mood ? "uk" : "en" }, d.mood || t(d.stamp ? "journal.noMood" : "journal.noStampShort"))));
+      el("span", { class: "m", lang: d.mood ? "uk" : "en" }, d.mood || (!d.stamp ? t("journal.noStampShort") : d.mood === undefined ? "" : t("journal.noMood")))));
   }
   if (jnv.truncated) out.push(el("p", { class: "note" }, t("journal.truncated", { n: count(jnv.days.length) })));
   return out;
@@ -5286,7 +5291,7 @@ function drawJournal() {
   keepFocus(root, () => {
     days.replaceChildren(...journalDays());
     page.replaceChildren(journalPage());
-  });
+  }, () => [...days.children].find((n) => n.dataset.key === `day-${jnv.day}`));
 }
 
 async function openDay(date) {  // the day it shows stays until the asked one is here
@@ -5384,9 +5389,10 @@ function pictureFacts(item) {  // [label, value] of one picture: what is known; 
   return rows;
 }
 
-// One picture over the page. `items()` is the list as it is now, `more()` loads its next page (→ whether it grew),
-// `thumb(item)` the small picture to show meanwhile, `back(item)` the node the focus returns to.
-function openLightbox({ instance, items, at, total, more, thumb, back, since }) {
+// One picture over the page. `items()` is the list it was opened from (it may grow, never change), `later.is()` whether it has a
+// next page and `later.load()` loads it (→ whether the list grew), `thumb(item)` the small picture to show meanwhile,
+// `back(item)` the node the focus returns to.
+function openLightbox({ instance, items, at, total, later, thumb, back, since }) {
   const full = pictureStore();
   let shown = 0, stepping = false, open = true;
   const button = (key, name, onclick) => el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t(`gallery.${key}`), title: t(`gallery.${key}`), onclick }, icon(name, 15));
@@ -5401,6 +5407,12 @@ function openLightbox({ instance, items, at, total, more, thumb, back, since }) 
     root.remove();
     const to = back(items()[at]);
     if (to) to.focus({ preventScroll: true });
+  };
+  const steps = () => {
+    const on = document.activeElement;
+    prev.disabled = at === 0;
+    next.disabled = at + 1 >= items().length && !(later && later.is());
+    if ((on === prev && prev.disabled) || (on === next && next.disabled)) shut.focus();
   };
   const draw = () => {
     const item = items()[at], turn = shown += 1, here = () => open && turn === shown;
@@ -5418,11 +5430,8 @@ function openLightbox({ instance, items, at, total, more, thumb, back, since }) 
     });
     stage.replaceChildren(img, note);
     facts();
-    place.replaceChildren(t("gallery.place", { i: count(at + 1), n: count(Math.max(total(), items().length)) }));
-    const on = document.activeElement;
-    prev.disabled = at === 0;
-    next.disabled = at + 1 >= items().length && !more;
-    if ((on === prev && prev.disabled) || (on === next && next.disabled)) shut.focus();
+    place.replaceChildren(t("gallery.place", { i: count(at + 1), n: count(Math.max(total, items().length)) }));
+    steps();
     if (thumb) thumb(item).then((url) => { if (here() && !img.dataset.full) img.setAttribute("src", url); }, () => {});
     full.url(instance, "files/raw", item.path).then((url) => {
       if (!here()) return;
@@ -5434,12 +5443,12 @@ function openLightbox({ instance, items, at, total, more, thumb, back, since }) 
   const step = async (by) => {
     if (stepping || at + by < 0) return;
     if (at + by >= items().length) {  // the last one listed: the next page
-      if (!more) return;
+      if (!later || !later.is()) return;
       stepping = true;
-      const grew = await more();
+      const grew = await later.load();
       stepping = false;
       if (!open) return;
-      if (!grew) { more = null; draw(); return; }
+      if (!grew) { steps(); return; }  // it said why; the next press asks again
     }
     at += by;
     draw();
@@ -5473,7 +5482,7 @@ function chosenFolder() { return gav.folder === null ? null : gav.folders.find((
 function galleryTotal() { const f = chosenFolder(); return f ? f.count : gav.total; }
 
 function pictureTile(item) {
-  const box = el("span", { class: "ga-pic" }), at = item.trashed ? minuteOf(item.trashed) : minuteOf(item.ts);
+  const box = el("span", { class: "ga-pic" }), at = minuteOf(item.trashed || item.ts || item.modified);
   const tile = el("button", { class: `ga-tile ${item.trashed ? "gone" : ""}`.trim(), type: "button", "data-key": item.path, title: item.path, onclick: () => openTile(item) },
     box, el("span", { class: "n" }, nameOf(item.path)), el("span", { class: "d" }, item.trashed ? t("gallery.movedAt", { when: at }) : at));
   const name = gav.instance;
@@ -5481,15 +5490,23 @@ function pictureTile(item) {
   return tile;
 }
 
-function openTile(item) {
-  openLightbox({ instance: gav.instance, items: () => gav.items, at: gav.items.indexOf(item), total: galleryTotal, since: gav.since,
-                 more: async () => { const had = gav.items.length; await loadGalleryEarlier(); return gav.items.length > had; },
+function openTile(item) {  // the list it stands in stays the picture's, whatever the grid asks for meanwhile
+  let list = gav.items;
+  const grown = () => gav.items[0] === list[0] && gav.items.length > list.length;
+  const load = async () => {
+    if (!grown()) await loadGalleryEarlier();
+    if (!grown()) return false;
+    list = gav.items;
+    return true;
+  };
+  openLightbox({ instance: gav.instance, items: () => list, at: list.indexOf(item), total: galleryTotal(), since: gav.since,
+                 later: { is: () => grown() || (gav.items === list && !!gav.next), load },
                  thumb: (x) => gav.thumbs.url(gav.instance, "thumb", x.path),
                  back: (x) => [...gav.ui.grid.children].find((n) => n.dataset.key === x.path) });
 }
 
 function drawGalleryBar() {
-  const { tabs, folder, sum, order } = gav.ui, ok = gav.phase === "ok", f = chosenFolder();
+  const { tabs, folder, sum, order } = gav.ui, ok = gav.phase === "ok", f = chosenFolder(), size = f ? f.bytes : gav.bytes;
   tabs.forEach(({ input, n }) => {
     const c = gav.counts[input.value];
     input.checked = (input.value === "trash") === gav.trash;
@@ -5500,7 +5517,7 @@ function drawGalleryBar() {
   const known = gav.folder === null || gav.folders.some((x) => x.folder === gav.folder) ? gav.folders : [...gav.folders, { folder: gav.folder, count: 0 }];
   folder.replaceChildren(el("option", { value: "*" }, t("gallery.allFolders")), ...known.map((x) => el("option", { value: `/${x.folder}` }, `${folderName(x.folder)} · ${count(x.count)}`)));
   folder.value = gav.folder === null ? "*" : `/${gav.folder}`;
-  sum.replaceChildren(!ok || !galleryTotal() ? "" : `${plural("gallery.count", galleryTotal(), { n: count(galleryTotal()) })} · ${fileSize(f ? f.bytes : gav.bytes)}`);
+  sum.replaceChildren(!ok || !galleryTotal() ? "" : `${plural("gallery.count", galleryTotal(), { n: count(galleryTotal()) })}${size == null ? "" : ` · ${fileSize(size)}`}`);
 }
 
 function watchTiles(tiles) {  // a thumbnail is asked for when its tile comes near the screen
@@ -5531,7 +5548,7 @@ function drawGallery(added = null) {  // the whole grid, or only the tiles of th
   keepFocus(list, () => {
     if (added) grid.append(...tiles); else grid.replaceChildren(...tiles);
     list.replaceChildren(grid, more, note);
-  });
+  }, () => tiles[0]);
   if (!added) pane.scrollTop = 0;
   watchTiles(tiles);
 }
@@ -5605,7 +5622,7 @@ async function renderGallery() {
 // Forward go through it. Read-only.
 const TRASH = ".trash";  // where the window's actions move a file (v4.5)
 const OUTLINE_FROM = 4;  // headings: a longer text lists its contents
-const flv = { instance: null, dir: "", entries: [], truncated: false, missing: false, phase: "loading", error: "", seq: 0, ui: null };
+const flv = { instance: null, dir: "", listed: "", entries: [], truncated: false, missing: false, phase: "loading", error: "", seq: 0, ui: null };
 const rdv = { instance: null, path: "", doc: null, kind: "", raw: false, anchor: "", heads: [], phase: "none", error: "", seq: 0, pictures: pictureStore() };
 
 function parentOf(path) { return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""; }
@@ -5625,14 +5642,20 @@ function filesFrom(hash) {
   return { dir: p.get("dir") || "", file: p.get("file") || "" };
 }
 
+function placeAsked() {  // the address's place; a step of the history made on the other instance → the top folder, its files aren't here
+  const on = (history.state || {}).on, other = on && on !== state.instance;
+  history.replaceState({ on: state.instance }, "", other ? hashFor("files", "agent", state.agent) : location.hash);
+  return other ? { dir: "", file: "" } : filesFrom(location.hash);
+}
+
 function keepPlace() {  // a step of the browser's history
   const h = hashFor("files", "agent", state.agent) + filesQuery("files");
-  if (location.hash !== h) history.pushState(null, "", h);
+  if (location.hash !== h) history.pushState({ on: state.instance }, "", h);
 }
 
 function setPlace({ dir, file }) {  // → [the folder is another one, the file is]
   const changed = [dir !== flv.dir, file !== rdv.path];
-  flv.dir = dir;
+  Object.assign(flv, { dir, instance: state.instance });
   if (changed[1]) Object.assign(rdv, { path: file, anchor: "", kind: "" });
   return changed;
 }
@@ -5640,7 +5663,7 @@ function setPlace({ dir, file }) {  // → [the folder is another one, the file 
 async function showPlace(to) {  // Back, Forward, a link: what the address says
   if (lightbox) lightbox();
   const [dir, file] = setPlace(to);
-  if (file && !dir) drawFolder({ keep: true });  // the open file's row
+  if (file) markOpen();
   await Promise.all([dir ? loadFolder() : null, file ? loadFile() : null]);
 }
 
@@ -5651,28 +5674,32 @@ function openDir(dir) {
 }
 
 function openFile(path, { kind = "", anchor = "" } = {}) {
-  if (path === rdv.path && rdv.phase === "ok") {  // it is open: the link goes to its heading
-    if (anchor) jumpTo(anchor);
+  if (path === rdv.path && (rdv.phase === "ok" || rdv.phase === "loading")) {  // it is open or on its way: the link goes to its heading
+    if (anchor && rdv.phase === "ok") jumpTo(anchor); else rdv.anchor = anchor || rdv.anchor;
     return Promise.resolve();
   }
   Object.assign(rdv, { path, kind, anchor });
   keepPlace();
-  drawFolder({ keep: true });
-  return loadFile();
+  markOpen();
+  return loadFile({ pressed: true });
+}
+
+function markOpen() {  // the open file's row
+  for (const n of flv.ui.rows.children) if (n.dataset.key) n.setAttribute("aria-current", String(n.dataset.key === rdv.path));
 }
 
 function openEntry(e) {
-  const path = inFolder(flv.dir, e.name);
+  const path = inFolder(flv.listed, e.name);
   if (e.kind === "dir") return openDir(path);
   if (e.type === "image") return openPictures(path);
   return openFile(path, { kind: e.type });
 }
 
 function openPictures(path) {  // a picture of the folder listed goes with the folder's others, any other one alone
-  const dir = flv.dir, here = flv.phase === "ok" ? flv.entries.filter((e) => e.type === "image").map((e) => ({ path: inFolder(dir, e.name), size: e.size, modified: e.modified })) : [];
+  const here = flv.entries.filter((e) => e.type === "image").map((e) => ({ path: inFolder(flv.listed, e.name), size: e.size, modified: e.modified }));
   const items = here.some((x) => x.path === path) ? here : [{ path }], from = document.activeElement;
-  openLightbox({ instance: flv.instance, items: () => items, at: items.findIndex((x) => x.path === path), total: () => items.length, more: null, thumb: null, since: null,
-                 back: (x) => [...flv.ui.rows.querySelectorAll("[data-key]")].find((n) => n.dataset.key === x.path && items === here) || from });
+  openLightbox({ instance: flv.instance, items: () => items, at: items.findIndex((x) => x.path === path), total: items.length, later: null, thumb: null, since: null,
+                 back: (x) => (x.path === path && flv.ui.page.contains(from) ? from : [...flv.ui.rows.children].find((n) => n.dataset.key === x.path) || from) });
 }
 
 function jumpTo(slug) {
@@ -5689,7 +5716,7 @@ function fileHost() {
 }
 
 function folderRow(e) {
-  const dir = e.kind === "dir", path = inFolder(flv.dir, e.name);
+  const dir = e.kind === "dir", path = inFolder(flv.listed, e.name);
   const name = dir ? "folder-simple" : e.type === "image" ? "image" : e.type === "text" ? "file-text" : "file";
   return el("button", { class: `fl-row ${dir ? "dir" : ""}`.trim(), type: "button", "data-key": path, "aria-current": String(path === rdv.path), title: e.name, onclick: () => openEntry(e) },
     icon(name, 15), el("span", { class: "n" }, dir ? `${e.name}/` : e.name), el("span", { class: "s" }, dir ? (e.count == null ? "" : plural("files.items", e.count, { n: count(e.count) })) : fileSize(e.size)),
@@ -5706,22 +5733,23 @@ function drawPath() {
   trash.setAttribute("aria-pressed", String(parts[0] === TRASH));
 }
 
-function drawFolder({ keep = false } = {}) {
+function drawFolder() {
   if (!flv.ui || state.view !== "files" || flv.instance !== state.instance) return;
-  const { rows, side } = flv.ui, top = side.scrollTop;
+  const { rows, side, crumbs } = flv.ui, keyed = (root) => [...root.children].filter((n) => n.dataset.key);
   rows.removeAttribute("aria-busy");
   drawPath();
-  const say = (name, title, sub) => rows.replaceChildren(emptyState(name, title, sub));
-  if (flv.phase === "old") { rows.replaceChildren(herOld("folder-simple", flv.instance)); return; }
+  const show = (...nodes) => keepFocus(rows, () => rows.replaceChildren(...nodes), () => keyed(rows)[0] || keyed(crumbs).pop());
+  const say = (name, title, sub) => show(emptyState(name, title, sub));
+  if (flv.phase === "old") { show(herOld("folder-simple", flv.instance)); return; }
   if (flv.phase === "error") {
     if (flv.dir === TRASH && flv.missing) say("trash", t("files.emptyTrash"), t("files.emptyTrashSub", { instance: flv.instance }));
-    else rows.replaceChildren(errorState(folderName(flv.dir), flv.error));
+    else show(errorState(folderName(flv.dir), flv.error));
     return;
   }
   if (!flv.entries.length) { say("folder-simple", t("files.empty"), t("files.emptySub")); return; }
-  keepFocus(rows, () => rows.replaceChildren(el("div", { class: "fl-head", "aria-hidden": "true" }, el("span", {}), ["name", "size", "modified"].map((k) => el("span", { class: k[0] }, t(`files.${k}`)))),
-    ...flv.entries.map(folderRow), flv.truncated ? el("p", { class: "note" }, t("files.truncated", { n: count(flv.entries.length) })) : ""));
-  side.scrollTop = keep ? top : 0;
+  show(el("div", { class: "fl-head", "aria-hidden": "true" }, el("span", {}), ["name", "size", "modified"].map((k) => el("span", { class: k[0] }, t(`files.${k}`)))),
+    ...flv.entries.map(folderRow), ...(flv.truncated ? [el("p", { class: "note" }, t("files.truncated", { n: count(flv.entries.length) }))] : []));
+  side.scrollTop = 0;
 }
 
 async function loadFolder() {
@@ -5732,7 +5760,7 @@ async function loadFolder() {
   const got = await askHer(flv, "files", new URLSearchParams({ path: flv.dir }));
   if (got.stop) return;
   const page = got.page || { entries: [], truncated: false };
-  Object.assign(flv, { entries: page.entries, truncated: page.truncated, missing: got.status === 404, phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
+  Object.assign(flv, { listed: flv.dir, entries: page.entries, truncated: page.truncated, missing: got.status === 404, phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
   drawFolder();
 }
 
@@ -5758,7 +5786,7 @@ function drawFile() {
   rdv.pictures.clear();
   page.removeAttribute("aria-busy");
   if (rdv.phase === "none") { page.replaceChildren(el("p", { class: "note" }, t("files.choose"))); return; }
-  const mode = (raw) => el("label", { class: "seg-opt" }, el("input", { type: "radio", name: "file-mode", checked: rdv.raw === raw ? "" : null, "data-key": `raw-${raw}`, onchange: () => { rdv.raw = raw; drawFile(); } }), t(raw ? "files.raw" : "files.formatted"));
+  const mode = (raw) => el("label", { class: "seg-opt" }, el("input", { type: "radio", name: "file-mode", checked: rdv.raw === raw ? "" : null, "data-key": `raw-${raw}`, onchange: () => { rdv.raw = raw; if (rdv.phase !== "loading") drawFile(); } }), t(raw ? "files.raw" : "files.formatted"));
   const head = el("div", { class: "fl-title" }, el("span", { class: "p" }, rdv.path), doc ? el("span", { class: "s" }, fileSize(doc.size)) : "",
     doc && doc.type === "markdown" ? el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("files.mode") }, mode(false), mode(true)) : "");
   const body = rdv.phase === "other" ? [emptyState("file", t("files.notShown"), t("files.notShownSub"))]
@@ -5767,12 +5795,18 @@ function drawFile() {
     doc && doc.cut ? el("p", { class: "fl-cut" }, t("files.cut", { size: fileSize(doc.size) })) : "", ...body)));
 }
 
-async function loadFile() {
+async function loadFile({ pressed = false } = {}) {
   rdv.seq += 1;
   rdv.instance = state.instance;
-  const { page } = flv.ui, draw = (patch) => { Object.assign(rdv, { doc: null, error: "" }, patch); drawFile(); page.scrollTop = 0; };
+  const { page, side } = flv.ui, draw = (patch) => {
+    Object.assign(rdv, { doc: null, error: "" }, patch);
+    drawFile();
+    page.scrollTop = 0;
+    if (pressed && page.offsetTop > side.offsetTop) page.scrollIntoView({ block: "start" });  // a narrow window: the reader is under the list
+  };
   if (!rdv.path) { draw({ phase: "none" }); return; }
   if (rdv.kind === "other") { draw({ phase: "other" }); return; }
+  rdv.phase = "loading";
   page.setAttribute("aria-busy", "true");
   const got = await askHer(rdv, "files/text", new URLSearchParams({ path: rdv.path }));
   if (got.stop) return;
@@ -5794,9 +5828,9 @@ async function renderFiles() {
   if (flv.instance && flv.instance !== state.instance) {  // the other instance has files of its own
     Object.assign(flv, { dir: "" });
     Object.assign(rdv, { path: "", kind: "", anchor: "" });
-    history.replaceState(null, "", hashFor("files", "agent", state.agent));
+    history.replaceState({ on: state.instance }, "", hashFor("files", "agent", state.agent));
   }
-  Object.assign(flv, { instance: state.instance, entries: [], truncated: false });
+  Object.assign(flv, { instance: state.instance, listed: flv.dir, entries: [], truncated: false });
   filesFrame();
   await Promise.all([loadFolder(), loadFile()]);
 }
@@ -6959,6 +6993,7 @@ function logout(reason) {
   stopFollow();  // v5.3: the live tail closes with the timers
   if (alv.ed) closeRule();  // v5.3: and the rule editor with its back-test
   if (dialogClose) dialogClose();  // v5.8: and an open dialog
+  leavePictures("");  // v5.9: her pictures leave the page's memory
   $("#app").hidden = true; $("#login").hidden = false;
   loginMessage(reason || "");
 }
@@ -6991,7 +7026,7 @@ async function enterApp() {
   if (state.view === "incidents") state.incident = hashId(location.hash);
   if (target && target.view === "logs") Object.assign(logv, logFilters(location.hash));
   if (target && target.view === "alerts") alv.open = ruleHashId(location.hash);  // v5.3: a rule's link opens it
-  if (target && target.view === "files") setPlace(filesFrom(location.hash));
+  if (target && target.view === "files") setPlace(placeAsked());
   try { await refreshData(); } catch (e) { if (e.message === "401") return; }
   clearInterval(ticker);
   ticker = setInterval(tick, REFRESH_MS);
