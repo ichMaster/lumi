@@ -455,11 +455,11 @@ def test_v42_the_gallery_routes_answer_with_their_shapes(tmp_path):
     res = client.get("/v1/images", headers=AUTH)
     assert res.status_code == 200 and res.headers["cache-control"] == "no-store"
     body = res.json()
-    assert set(body) == {"items", "next", "total", "folders", "truncated"}
+    assert set(body) == {"items", "next", "total", "bytes", "folders", "truncated"}  # bytes, ts: v5.9 (additive)
     assert [i["path"] for i in body["items"]] == ["art/q.png", "art/p.png"]  # newest first
-    assert set(body["items"][0]) == {"path", "folder", "size", "modified", "width", "height"}
+    assert set(body["items"][0]) == {"path", "folder", "size", "modified", "ts", "width", "height"}
     assert (body["items"][0]["width"], body["items"][0]["height"]) == (800, 200)
-    assert body["folders"] == [{"folder": "art", "count": 2}] and body["total"] == 2 and body["next"] is None
+    assert body["folders"] == [{"folder": "art", "count": 2, "bytes": body["bytes"]}] and body["total"] == 2 and body["next"] is None
     page = client.get("/v1/images", params={"limit": 1}, headers=AUTH).json()
     rest = client.get("/v1/images", params={"limit": 1, "before": page["next"]}, headers=AUTH).json()
     assert [i["path"] for i in page["items"] + rest["items"]] == ["art/q.png", "art/p.png"] and rest["next"] is None
@@ -681,8 +681,8 @@ def test_v43_the_journal_routes_answer_with_their_shapes(tmp_path):
     days = client.get("/v1/journal", headers=AUTH)
     assert days.status_code == 200 and days.headers["cache-control"] == "no-store"
     assert days.json() == {"truncated": False, "days": [
-        {"date": "2026-11-16", "sections": 2, "size": len(DAY.encode()), "stamp": True},
-        {"date": "2026-06-17", "sections": 1, "size": len(OLD_DAY.encode()), "stamp": False}]}
+        {"date": "2026-11-16", "sections": 2, "size": len(DAY.encode()), "stamp": True, "mood": "Тихо."},
+        {"date": "2026-06-17", "sections": 1, "size": len(OLD_DAY.encode()), "stamp": False, "mood": None}]}
     day = client.get("/v1/journal/2026-11-16", headers=AUTH)
     assert day.status_code == 200 and day.headers["cache-control"] == "no-store"
     body = day.json()
@@ -699,9 +699,10 @@ def test_v43_the_thoughts_route_answers_with_its_shape(tmp_path):
     res = client.get("/v1/thoughts", headers=AUTH)
     assert res.status_code == 200 and res.headers["cache-control"] == "no-store"
     body = res.json()
-    assert set(body) == {"items", "next", "stats", "days", "kinds"}
+    assert set(body) == {"items", "next", "stats", "days", "kinds", "kind_counts"}  # kind_counts, seeds: v5.9 (additive)
     assert [i["text"] for i in body["items"]] == ["owner 5", "owner 3", "owner 2", "owner 0"]
-    assert set(body["items"][0]) == {"when", "kind", "text", "emotion", "spoken"}
+    assert set(body["items"][0]) == {"when", "kind", "text", "emotion", "spoken", "seeds"} and body["items"][0]["seeds"] == ["mood"]
+    assert body["kind_counts"] == {"think": 2, "wonder": 1, "learn": 1}
     assert body["stats"] == {"total": 4, "per_day": 2.0, "spoken_share": 0.25}
     assert body["days"] == {"2026-11-17": 2, "2026-11-16": 2} and body["next"] is None
     assert body["kinds"] == ["think", "learn", "wonder"]
@@ -1014,6 +1015,29 @@ def test_v45_upload_is_create_only_and_logged(tmp_path):
     assert [line["action"] for line in lines] == ["upload", "upload"] and lines[0]["client"] == "w1"
     assert "Привіт" not in (tmp_path / "actions.jsonl").read_text(encoding="utf-8")  # no content in the log
     assert client.get("/v1/state", headers=AUTH).json()["features"]["actions"] is True
+
+
+def test_v59_the_images_route_shows_the_trash_the_log_knows(tmp_path):
+    """v5.9 LUMI-381: a picture moved through the window is in the trash's page with where it was and when; the
+    gallery's own page never shows it; restored, it is back. Read-only, owner-only."""
+    client, root, _ = _actions_client(tmp_path)
+    client.app.state.service.thumbs_dir = tmp_path / "cache"
+    first = client.get("/v1/images", headers=AUTH).json()["items"][0]["path"]
+    assert client.get("/v1/images", params={"trash": "true"}, headers=AUTH).json()["items"] == []
+    moved = client.post("/v1/files/trash", json={"path": first}, headers=AUTH).json()["to"]
+    before = _fingerprint(root)
+    page = client.get("/v1/images", params={"trash": "true"}, headers=AUTH).json()
+    assert set(page) == {"items", "next", "total", "bytes", "folders", "truncated"} and page["total"] == 1
+    assert set(page["items"][0]) == {"path", "folder", "size", "modified", "ts", "width", "height", "from", "trashed"}
+    assert (page["items"][0]["path"], page["items"][0]["from"]) == (moved, first)
+    assert page["items"][0]["trashed"] == _log_lines(tmp_path)[-1]["ts"]
+    assert first not in [i["path"] for i in client.get("/v1/images", headers=AUTH).json()["items"]]
+    assert client.get("/v1/images/thumb", params={"path": moved}, headers=AUTH).status_code == 200
+    assert _fingerprint(root) == before
+    assert client.get("/v1/images", params={"trash": "true"}).status_code == 401
+    assert client.get("/v1/images", params={"trash": "maybe"}, headers=AUTH).status_code == 422
+    client.post("/v1/files/restore", json={"path": moved}, headers=AUTH)
+    assert client.get("/v1/images", params={"trash": "true"}, headers=AUTH).json()["items"] == []
 
 
 def test_v45_upload_refusals(tmp_path, monkeypatch):

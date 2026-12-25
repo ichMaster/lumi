@@ -231,18 +231,25 @@ class ActionLog:
             with self._path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(line, ensure_ascii=False) + "\n")
 
-    def original_of(self, trashed: str) -> str | None:
-        """Where a trashed item came from: the ``path`` of the latest ``trash`` line whose ``to`` is ``trashed``."""
+    def trashed(self) -> dict[str, tuple[str, str]]:
+        """Every move into the trash: ``{to: (path, ts)}`` — where the item came from and when; the latest one of a name.
+        A line that isn't one is skipped; without a log it is empty."""
         try:
-            lines = self._path.read_text(encoding="utf-8").splitlines()
+            lines = self._path.read_text(encoding="utf-8").split("\n")  # a name may hold U+2028
         except OSError:
-            return None
-        for raw in reversed(lines):
+            return {}
+        moved: dict[str, tuple[str, str]] = {}
+        for raw in lines:
             try:
                 rec = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(rec, dict) and rec.get("action") == "trash" and rec.get("to") == trashed:
-                path = rec.get("path")
-                return path if isinstance(path, str) else None
-        return None
+            if isinstance(rec, dict) and rec.get("action") == "trash":
+                to, path = rec.get("to"), rec.get("path")
+                if isinstance(to, str) and isinstance(path, str):
+                    moved[to] = (path, str(rec.get("ts") or ""))
+        return moved
+
+    def original_of(self, trashed: str) -> str | None:
+        """Where a trashed item came from, or ``None`` when no line says it."""
+        return self.trashed().get(trashed, (None, ""))[0]

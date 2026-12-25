@@ -912,10 +912,13 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
 
     # --- v4.2 LUMI-306: her pictures for the Gallery — the same rules: read-only over the sandbox, never the lock ---
     @app.get("/v1/images", dependencies=guarded)
-    def images(before: str | None = None, limit: int = GALLERY_MAX_LIMIT, folder: str | None = None) -> JSONResponse:
-        """Her pictures, newest first: ``{items, next, total, folders, truncated}`` (``core.gallery.list_pictures``)."""
+    def images(before: str | None = None, limit: int = GALLERY_MAX_LIMIT, folder: str | None = None,
+               trash: bool = False) -> JSONResponse:
+        """Her pictures, newest first: ``{items, next, total, bytes, folders, truncated}``
+        (``core.gallery.list_pictures``); ``trash`` (v5.9) — those in the trash that the actions log knows."""
         root = _files_root()
-        return JSONResponse(_mapped(lambda: list_pictures(root, before=before, limit=limit, folder=folder)),
+        moved = None if not trash else service.actions_log.trashed() if service.actions_log is not None else {}
+        return JSONResponse(_mapped(lambda: list_pictures(root, before=before, limit=limit, folder=folder, trashed=moved)),
                             headers=FILES_JSON_HEADERS)
 
     @app.get("/v1/images/thumb", dependencies=guarded)
@@ -957,7 +960,7 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
     def thoughts(before: str | None = None, limit: int = THOUGHT_PAGE_MAX,
                  kind: Annotated[list[str] | None, Query()] = None,
                  spoken: str | None = None, date: str | None = None) -> JSONResponse:
-        """One page of her thought stream, newest first: ``{items, next, stats, days, kinds}``
+        """One page of her thought stream, newest first: ``{items, next, stats, days, kinds, kind_counts}``
         (``Core.thoughts_page`` — the surfacing filter, so a thought sparked with another user never shows)."""
         if not thoughts_served(core):
             raise HTTPException(status_code=404, detail="thoughts are not served")

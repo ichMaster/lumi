@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -98,7 +99,10 @@ def test_every_picture_newest_first_typed_by_its_bytes(tmp_path):
     assert got["total"] == 6 and got["next"] is None and got["truncated"] is False
     first = got["items"][0]
     assert first == {"path": "art/rooftop.png", "folder": "art", "size": (root / "art/rooftop.png").stat().st_size,
-                     "modified": first["modified"], "width": 400, "height": 300}
+                     "modified": first["modified"], "ts": first["ts"], "width": 400, "height": 300}
+    made = datetime.fromisoformat(first["ts"])  # v5.9: to the second, with the zone
+    assert made.timestamp() == 1_700_000_500 and made.utcoffset() is not None
+    assert got["bytes"] == sum(i["size"] for i in got["items"])
     assert len(first["modified"]) == 16  # "YYYY-MM-DD HH:MM", as in the Files view
     by = {i["path"]: i for i in got["items"]}
     assert by["top.png"]["folder"] == "" and by["art/sketches/cat.gif"]["folder"] == "art/sketches"
@@ -111,7 +115,8 @@ def test_folders_and_the_total_count_the_whole_sandbox_whatever_the_filter(tmp_p
                 {"folder": "notes", "count": 1}, {"folder": "pictures", "count": 1}]
     for kw in ({}, {"folder": "art"}, {"limit": 1}):
         got = list_pictures(root, **kw)
-        assert got["folders"] == expected and got["total"] == 6
+        assert [{k: f[k] for k in ("folder", "count")} for f in got["folders"]] == expected and got["total"] == 6
+        assert sum(f["bytes"] for f in got["folders"]) == got["bytes"] == sum(i["size"] for i in list_pictures(root)["items"])
 
 
 def test_the_folder_filter_is_exact(tmp_path):
@@ -179,7 +184,56 @@ def test_the_walk_stops_at_the_scan_cap_and_says_so(tmp_path, monkeypatch):
 
 def test_a_sandbox_that_does_not_exist_yet_lists_empty(tmp_path):
     got = list_pictures(tmp_path / "files" / "nobody")
-    assert got == {"items": [], "next": None, "total": 0, "folders": [], "truncated": False}
+    assert got == {"items": [], "next": None, "total": 0, "bytes": 0, "folders": [], "truncated": False}
+
+
+# --- v5.9 LUMI-381: the trash's pictures --------------------------------------------------------------------------
+def _trashy(tmp_path: Path) -> tuple[Path, dict]:
+    root = _sandbox(tmp_path)
+    _put(root, ".trash/2026-12-20/old.png", _png((9, 9)), 1_600_000_000)
+    _put(root, ".trash/2026-12-21/art/a.png", _png((7, 7)), 1_650_000_000)  # it went with its folder
+    _put(root, ".trash/2026-12-21/art/deep/b.png", _png((8, 8)), 1_640_000_000)
+    _put(root, ".trash/2026-12-21/by-hand.png", _png((6, 6)), 1_690_000_000)  # no line of the log knows it
+    _put(root, ".trash/2026-12-21/notes.md", b"# x", 1_690_000_000)
+    return root, {".trash/2026-12-20/old.png": ("art/new/old.png", "2026-12-22T09:00:00+02:00"),
+                  ".trash/2026-12-21/art": ("pictures/art", "2026-12-21T21:15:30+02:00"),
+                  ".trash/2026-12-21/notes.md": ("notes.md", "2026-12-21T21:16:00+02:00"),
+                  ".trash/2026-12-19/gone.png": ("gone.png", "2026-12-19T10:00:00+02:00")}  # restored since
+
+
+def test_the_trash_lists_what_the_log_knows_the_last_moved_first(tmp_path):
+    root, moved = _trashy(tmp_path)
+    got = list_pictures(root, trashed=moved)
+    assert [(i["path"], i["from"], i["trashed"][:10]) for i in got["items"]] == [
+        (".trash/2026-12-20/old.png", "art/new/old.png", "2026-12-22"),
+        (".trash/2026-12-21/art/a.png", "pictures/art/a.png", "2026-12-21"),
+        (".trash/2026-12-21/art/deep/b.png", "pictures/art/deep/b.png", "2026-12-21")]
+    assert got["total"] == 3 and got["bytes"] == sum(i["size"] for i in got["items"]) and got["truncated"] is False
+    pages, cursor = [], None
+    while True:
+        page = list_pictures(root, trashed=moved, limit=1, before=cursor)
+        pages += [i["path"] for i in page["items"]]
+        if (cursor := page["next"]) is None:
+            break
+    assert pages == [i["path"] for i in got["items"]]
+    assert list_pictures(root)["total"] == 6 and "from" not in list_pictures(root)["items"][0]  # the gallery is as it was
+
+
+def test_the_trash_without_a_log_without_a_trash_or_with_a_bad_stamp(tmp_path):
+    root, moved = _trashy(tmp_path)
+    assert list_pictures(root, trashed={})["items"] == [] and list_pictures(tmp_path / "none", trashed=moved)["total"] == 0
+    odd = list_pictures(root, trashed=moved | {".trash/2026-12-20/old.png": ("old.png", "yesterday")})
+    assert [i["path"][-5:] for i in odd["items"]] == ["a.png", "b.png", "d.png"]  # an unreadable time: the oldest
+    clean = tmp_path / "clean"
+    _put(clean, "a.png", _png((4, 4)), 1_700_000_000)
+    assert list_pictures(clean, trashed=moved)["items"] == []
+
+
+def test_a_trash_that_is_a_link_out_of_the_sandbox_is_never_walked(tmp_path):
+    root, out = _sandbox(tmp_path), tmp_path / "elsewhere"
+    _put(out, "2026-12-20/x.png", _png((4, 4)), 1_700_000_000)
+    os.symlink(out, root / ".trash")
+    assert list_pictures(root, trashed={".trash/2026-12-20/x.png": ("x.png", "2026-12-20T10:00:00+02:00")})["items"] == []
 
 
 # --- the thumbnail ---------------------------------------------------------------------------------------------

@@ -4,7 +4,8 @@
 Pinned: newest first, back to the first thought, every thought exactly once (thoughts sharing a ``when`` too); a
 thought written between two requests never shifts the older pages; the kind (several at once) / spoken / date
 filters, alone and together; the totals and the day counts over the filtered stream; the refusals; and the surfacing
-filter — a thought sparked with another user never shows, and no item carries ``seeds`` or ``user_id``."""
+filter — a thought sparked with another user never shows, and no item carries ``user_id`` (``seeds``, the names of the
+states that fed it, since v5.9)."""
 
 from __future__ import annotations
 
@@ -60,8 +61,8 @@ def test_newest_first_back_to_the_first_thought_each_once():
 def test_an_item_carries_only_what_the_window_shows():
     page = thought_page(_stream(3))
     assert page["items"][0] == {"when": "2026-11-16T10:01", "kind": "learn", "text": "думка 2", "emotion": "calm",
-                                "spoken": False}
-    assert all(set(item) == {"when", "kind", "text", "emotion", "spoken"} for item in page["items"])
+                                "spoken": False, "seeds": ["mood"]}
+    assert all(set(item) == {"when", "kind", "text", "emotion", "spoken", "seeds"} for item in page["items"])
     assert page["next"] is None
 
 
@@ -138,7 +139,7 @@ def test_the_kinds_are_every_kind_in_the_stream_most_frequent_first():
 def test_an_empty_stream():
     page = thought_page([])
     assert page == {"items": [], "next": None, "stats": {"total": 0, "per_day": 0.0, "spoken_share": 0.0},
-                    "days": {}, "kinds": []}
+                    "days": {}, "kinds": [], "kind_counts": {}}
 
 
 def test_a_very_long_thought_is_cut():
@@ -191,5 +192,6 @@ def test_the_core_pages_only_its_own_users_thoughts(tmp_path):
     assert _texts(owner) == ["owner 4", "owner 2", "owner 0"]
     assert owner["stats"]["total"] == 3
     assert _texts(core("ada").thoughts_page()) == ["ada 3", "ada 1"]
-    assert all("seeds" not in item and "user_id" not in item for item in owner["items"])
+    assert all(item["seeds"] == ["closeness"] and "user_id" not in item for item in owner["items"])
+    assert sum(owner["kind_counts"].values()) == owner["stats"]["total"]  # another user's are not counted
     assert len(repo.thoughts_since("")) == 5  # nothing removed or written

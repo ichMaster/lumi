@@ -3,7 +3,8 @@
 The desktop window's Gallery view reads her per-user sandbox through two functions, beside :mod:`core.browse`:
 
 - :func:`list_pictures` — every picture in the sandbox, newest first, paged by an opaque cursor, with the total and
-  the per-folder counts (the view's header and folder filter);
+  the per-folder counts (the view's header and folder filter); v5.9: or, given the actions log's moves, the pictures in
+  the trash that the log knows, the last moved first, each with where it was;
 - :func:`thumbnail` — a JPEG of one picture, longest side :data:`THUMB_SIZE`, made by Pillow on the first request and
   cached in a folder **outside** the sandbox (the server passes ``<data root>/cache/thumbs/<user_id>``).
 
@@ -33,7 +34,9 @@ import os
 import stat
 import uuid
 import warnings
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 
 from core import browse
@@ -48,6 +51,8 @@ from core.browse import (
     picture_type,
 )
 from core.files import _stat_dates
+
+TRASH = ".trash"  # as core.actions names it
 
 log = logging.getLogger("lumi.gallery")
 
@@ -67,11 +72,25 @@ class _Picture:
     mtime_ns: int
     modified: str  # the v0.29 "YYYY-MM-DD HH:MM"
     abs: Path
+    was: str | None = None  # v5.9, in the trash: where it was
+    trashed: str | None = None  # and when it was moved there, as the actions log says it
+
+    @property
+    def order(self) -> int:
+        """What the list goes by, in nanoseconds: the picture's time; in the trash — when it was moved there."""
+        return self.mtime_ns if self.trashed is None else _stamp_ns(self.trashed)
 
     @property
     def key(self) -> tuple[int, str]:
         """The sort key: newest first, then by path — equal times page stably."""
-        return (-self.mtime_ns, self.path)
+        return (-self.order, self.path)
+
+
+def _stamp_ns(stamp: str) -> int:
+    try:
+        return max(int(datetime.fromisoformat(stamp).timestamp()) * 10**9, 0)
+    except (ValueError, OverflowError, OSError):
+        return 0  # an unreadable stamp: the oldest
 
 
 # --- the cursor ------------------------------------------------------------------------------------------------
@@ -94,13 +113,14 @@ def decode_cursor(cursor: str) -> tuple[int, str]:
 
 
 # --- the listing -----------------------------------------------------------------------------------------------
-def _walk(base: Path) -> tuple[list[_Picture], bool]:
-    """Every picture under ``base`` (typed by its bytes) and whether the scan cap cut the walk short."""
+def _walk(base: Path, start: Path | None = None) -> tuple[list[_Picture], bool]:
+    """Every picture under ``base`` (typed by its bytes) and whether the scan cap cut the walk short; ``start`` — a folder
+    of it to look in alone (the trash, which the whole walk leaves out)."""
     found: list[_Picture] = []
     scanned = 0
-    for dirpath, dirnames, filenames in os.walk(base):  # never descends into a symlinked folder
+    for dirpath, dirnames, filenames in os.walk(start or base):  # never descends into a symlinked folder
         if Path(dirpath) == base:
-            dirnames[:] = [d for d in dirnames if d != ".trash"]  # v4.5: a trashed picture leaves the Gallery
+            dirnames[:] = [d for d in dirnames if d != TRASH]  # v4.5: a trashed picture leaves the Gallery
         dirnames.sort()
         folder = Path(dirpath)
         for name in sorted(filenames):
@@ -127,6 +147,22 @@ def _walk(base: Path) -> tuple[list[_Picture], bool]:
     return found, False
 
 
+def _trashed(base: Path, moved: Mapping[str, tuple[str, str]]) -> tuple[list[_Picture], bool]:
+    """The pictures in ``.trash/`` that ``moved`` (``to`` → ``(from, when)``) knows: itself, or the folder it went with."""
+    start = base / TRASH
+    if start.is_symlink() or not start.is_dir():
+        return [], False
+    found, truncated = _walk(base, start)
+    known: list[_Picture] = []
+    for pic in found:
+        parts = pic.path.split("/")
+        for n in range(len(parts), 1, -1):
+            if (hit := moved.get("/".join(parts[:n]))) is not None:
+                known.append(replace(pic, was="/".join([hit[0], *parts[n:]]), trashed=hit[1]))
+                break
+    return known, truncated
+
+
 def _dimensions(path: Path) -> tuple[int | None, int | None]:
     """The picture's width and height from its header (no decode), or ``(None, None)``."""
     from PIL import Image
@@ -142,22 +178,27 @@ def _dimensions(path: Path) -> tuple[int | None, int | None]:
 
 
 def list_pictures(root: str | Path, *, before: str | None = None, limit: int = GALLERY_MAX_LIMIT,
-                  folder: str | None = None) -> dict:
+                  folder: str | None = None, trashed: Mapping[str, tuple[str, str]] | None = None) -> dict:
     """One page of the sandbox's pictures, newest first.
 
-    Returns ``{items:[{path, folder, size, modified, width, height}], next, total, folders:[{folder, count}],
-    truncated}``. ``folder`` (``None`` = all) matches one folder exactly (``""`` is the root; ``art`` doesn't include
-    ``art/sketches``). ``before`` is the previous page's ``next``; ``next`` is ``None`` on the last page. ``total``
-    and ``folders`` count the whole sandbox, whatever the page or the filter. A sandbox that doesn't exist yet lists
-    empty."""
+    Returns ``{items:[{path, folder, size, modified, ts, width, height}], next, total, bytes, folders:[{folder, count,
+    bytes}], truncated}``; ``ts`` is ``modified`` to the second, with the zone; ``bytes`` is the size of all of them.
+    ``trashed`` (v5.9; the actions log's moves, ``ActionLog.trashed``) lists the trash instead: only what the log knows,
+    the last moved first, each item with ``from`` (where it was) and ``trashed`` (when). ``folder`` (``None`` = all)
+    matches one folder exactly (``""`` is the root; ``art`` doesn't include ``art/sketches``). ``before`` is the previous
+    page's ``next``; ``next`` is ``None`` on the last page. ``total``, ``bytes`` and ``folders`` count the whole sandbox
+    (or the whole trash), whatever the page or the filter. A sandbox that doesn't exist yet lists empty."""
     if not isinstance(limit, int) or not 1 <= limit <= GALLERY_MAX_LIMIT:
         raise BadPath(f"limit must be 1..{GALLERY_MAX_LIMIT}")
     after = decode_cursor(before) if before else None
     base = Path(root).resolve()
-    pictures, truncated = _walk(base) if base.is_dir() else ([], False)
-    counts: dict[str, int] = {}
+    pictures, truncated = [], False
+    if base.is_dir():
+        pictures, truncated = _walk(base) if trashed is None else _trashed(base, trashed)
+    counts: dict[str, tuple[int, int]] = {}
     for pic in pictures:
-        counts[pic.folder] = counts.get(pic.folder, 0) + 1
+        n, size = counts.get(pic.folder, (0, 0))
+        counts[pic.folder] = (n + 1, size + pic.size)
     chosen = pictures if folder is None else [p for p in pictures if p.folder == folder.strip("/")]
     chosen.sort(key=lambda p: p.key)
     if after is not None:
@@ -168,12 +209,15 @@ def list_pictures(root: str | Path, *, before: str | None = None, limit: int = G
     for pic in page:
         width, height = _dimensions(pic.abs)
         items.append({"path": pic.path, "folder": pic.folder, "size": pic.size, "modified": pic.modified,
-                      "width": width, "height": height})
+                      "ts": datetime.fromtimestamp(pic.mtime_ns / 10**9).astimezone().isoformat(timespec="seconds"),
+                      "width": width, "height": height}
+                     | ({} if pic.trashed is None else {"from": pic.was, "trashed": pic.trashed}))
     return {
         "items": items,
-        "next": encode_cursor(page[-1].mtime_ns, page[-1].path) if page and rest else None,
+        "next": encode_cursor(page[-1].order, page[-1].path) if page and rest else None,
         "total": len(pictures),
-        "folders": [{"folder": name, "count": counts[name]} for name in sorted(counts)],
+        "bytes": sum(size for _, size in counts.values()),
+        "folders": [{"folder": name, "count": counts[name][0], "bytes": counts[name][1]} for name in sorted(counts)],
         "truncated": truncated,
     }
 

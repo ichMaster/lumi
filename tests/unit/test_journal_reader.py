@@ -152,11 +152,24 @@ def test_the_days_newest_first_with_their_sections_and_stamp(tmp_path):
     before = _fingerprint(root)
     days = list_days(root)
     assert days == {"truncated": False, "days": [
-        {"date": "2026-10-21", "sections": 2, "size": len(FULL.encode()), "stamp": True},
-        {"date": "2026-06-17", "sections": 1, "size": len(BEFORE_STAMP.encode()), "stamp": False},
-        {"date": "2026-06-16", "sections": 1, "size": len(NO_FORECAST.encode()), "stamp": True},
+        {"date": "2026-10-21", "sections": 2, "size": len(FULL.encode()), "stamp": True,
+         "mood": "Тихий настрій, хочеться писати."},  # v5.9
+        {"date": "2026-06-17", "sections": 1, "size": len(BEFORE_STAMP.encode()), "stamp": False, "mood": None},
+        {"date": "2026-06-16", "sections": 1, "size": len(NO_FORECAST.encode()), "stamp": True, "mood": "Зосереджена."},
     ]}
     assert _fingerprint(root) == before
+
+
+def test_a_long_mood_is_cut_in_the_list_and_whole_in_the_day(tmp_path):
+    """v5.9 LUMI-381: the list carries one line of the mood; the day itself keeps it whole."""
+    import core.journal as journal
+
+    root = _journal(tmp_path)
+    long = "Тихий настрій, хочеться писати. " * 12
+    (root / "2026-10-21.md").write_text(FULL.replace("Тихий настрій, хочеться писати.", long.strip()), encoding="utf-8")
+    mood = list_days(root)["days"][0]["mood"]
+    assert len(mood) <= journal.JOURNAL_MOOD_LINE + 1 and mood.endswith("…") and long.startswith(mood[:-1])
+    assert read_day(root, "2026-10-21")["stamp"]["mood"] == long.strip()
 
 
 def test_a_link_out_of_the_journal_is_never_listed_or_read(tmp_path):

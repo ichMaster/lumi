@@ -182,6 +182,7 @@ class JournalTools:
 
 # --- v4.3 LUMI-309: the window's read side — the days, and one day parsed (never a write) -------------------------
 JOURNAL_MAX_DAYS = 5000  # days a listing returns (the rest → "truncated")
+JOURNAL_MOOD_LINE = 160  # characters of a day's mood line in the list of days
 JOURNAL_MAX_DAY = 256 * 1024  # bytes of one day the window reads (a larger day is refused)
 STAMP_KEYS = {"Настрій": "mood", "Біоритми": "biorhythms", "Прогноз": "forecast"}  # the code-owned stamp's lines
 _DAY_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})\.md")
@@ -270,11 +271,12 @@ def _day_text(path: Path, limit: int) -> str:
 
 
 def list_days(root: str | Path) -> dict:
-    """The journal's days, newest first: ``{days:[{date, sections, size, stamp}], truncated}``.
+    """The journal's days, newest first: ``{days:[{date, sections, size, stamp, mood}], truncated}``.
 
     Only regular ``YYYY-MM-DD.md`` files that name a real date count; other names, folders, FIFOs and links that leave
     the root are skipped. ``sections`` is the day's number of sections and ``stamp`` whether it carries the code-owned
-    stamp (:func:`parse_entry`, over at most :data:`JOURNAL_MAX_DAY` bytes). At most :data:`JOURNAL_MAX_DAYS` days. A
+    stamp (:func:`parse_entry`, over at most :data:`JOURNAL_MAX_DAY` bytes); ``mood`` (v5.9) is the stamp's mood line, at
+    most :data:`JOURNAL_MOOD_LINE` characters, ``None`` without one. At most :data:`JOURNAL_MAX_DAYS` days. A
     journal that doesn't exist yet lists empty."""
     base = Path(root).resolve()
     if not base.is_dir():
@@ -298,8 +300,11 @@ def list_days(root: str | Path) -> dict:
             entry = parse_entry(name[:-3], _day_text(path, JOURNAL_MAX_DAY))
         except OSError:
             continue
+        mood = (entry["stamp"] or {}).get("mood")
+        if mood and len(mood) > JOURNAL_MOOD_LINE:
+            mood = mood[: JOURNAL_MOOD_LINE - 1].rstrip() + "…"
         days.append({"date": name[:-3], "sections": len(entry["sections"]), "size": st.st_size,
-                     "stamp": entry["stamp"] is not None})
+                     "stamp": entry["stamp"] is not None, "mood": mood})
     return {"days": days, "truncated": len(names) > JOURNAL_MAX_DAYS}
 
 

@@ -502,14 +502,14 @@ def _is_day(value: str) -> bool:
 def thought_page(thoughts: Sequence, *, before: str | None = None, limit: int = THOUGHT_PAGE_MAX,
                  kinds: Sequence[str] = (), spoken: bool | None = None, date: str | None = None,
                  voice_tags: bool = False) -> dict:
-    """One page of the stream, newest first: ``{items, next, stats, days, kinds}``.
+    """One page of the stream, newest first: ``{items, next, stats, days, kinds, kind_counts}``.
 
     ``thoughts`` is the list the surfacing filter returns (``Repository.thoughts_for``), oldest first; it is never
     changed. The page:
 
-    - ``items`` — ``[{when, kind, text, emotion, spoken}]``, at most ``limit`` (1..100); ``seeds`` and ``user_id``
-      never leave; the text is read through :func:`clean_thought` (``voice_tags``), and one over
-      :data:`THOUGHT_PAGE_TEXT` characters is cut with ``…``;
+    - ``items`` — ``[{when, kind, text, emotion, spoken, seeds}]``, at most ``limit`` (1..100); ``seeds`` (v5.9) are the
+      names of the states that fed it, never their content; ``user_id`` never leaves; the text is read through
+      :func:`clean_thought` (``voice_tags``), and one over :data:`THOUGHT_PAGE_TEXT` characters is cut with ``…``;
     - ``next`` — an opaque cursor for the older page (``before``), ``None`` when nothing older matches. It names a
       thought by its ``when`` and its place among the thoughts with that ``when``, so thoughts written meanwhile never
       shift it;
@@ -518,7 +518,8 @@ def thought_page(thoughts: Sequence, *, before: str | None = None, limit: int = 
     - ``stats`` — ``{total, per_day, spoken_share}`` over the stream filtered by ``kinds`` and ``spoken``:
       ``per_day`` is ``total`` over the days from the first thought to the last, ``spoken_share`` spoken / total;
     - ``days`` — ``{date: count}`` over the same filtered stream, for each date on the page;
-    - ``kinds`` — every kind in the stream, most frequent first.
+    - ``kinds`` — every kind in the stream, most frequent first; ``kind_counts`` (v5.9) — how many of each, whatever the
+      filters.
 
     A malformed cursor, a ``limit`` outside 1..100 or a bad ``date`` is a :class:`ValueError`."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= THOUGHT_PAGE_MAX:
@@ -569,7 +570,8 @@ def thought_page(thoughts: Sequence, *, before: str | None = None, limit: int = 
         t = stream[idx]
         text = clean_thought(t.text, voice_tags=voice_tags)
         text = text if len(text) <= THOUGHT_PAGE_TEXT else text[:THOUGHT_PAGE_TEXT].rstrip() + "…"
-        items.append({"when": t.when, "kind": t.kind, "text": text, "emotion": t.emotion, "spoken": bool(t.spoken)})
+        items.append({"when": t.when, "kind": t.kind, "text": text, "emotion": t.emotion, "spoken": bool(t.spoken),
+                      "seeds": list(t.seeds)})
     kind_counts = Counter(t.kind for t in stream)
     return {
         "items": items,
@@ -579,4 +581,5 @@ def thought_page(thoughts: Sequence, *, before: str | None = None, limit: int = 
                   "spoken_share": round(sum(1 for t in filtered if t.spoken) / total, 4) if total else 0.0},
         "days": {item["when"][:10]: per_date[item["when"][:10]] for item in items},
         "kinds": sorted(kind_counts, key=lambda k: (-kind_counts[k], k)),
+        "kind_counts": dict(kind_counts),
     }
