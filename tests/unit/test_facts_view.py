@@ -67,6 +67,25 @@ def test_only_the_confidence_or_the_core_mark_changes_the_row_itself():
     assert _core(rows) == ["працює вночі", "не любить поспіху"]
 
 
+def test_a_fact_whose_text_is_not_touched_keeps_it_as_it_is_stored():  # code review #2
+    odd, long = _fact("живе в\u00a0Києві,  біля парку", 7), _fact("ж" * (FACT_TEXT_MAX + 40), 8)
+    for kept in (odd, long):
+        for kw in ({}, {"text": kept.fact}):
+            rows, change = _change("correct", [*FACTS, kept], fact=kept.fact, confidence=0.9, **kw)
+            assert len(rows) == len(FACTS) + 1 and change.after.fact == kept.fact and change.after.confidence == 0.9
+
+
+def test_a_current_row_names_no_replacement():  # code review #20: brought back by hand, its old mark left on it
+    back = _fact("має пса", 7, core=True, replaced_by="має кота", obsolete_ts=NOW)
+    rows = [*FACTS, back]
+    for action, kw in (("correct", {"text": "має двох псів"}), ("correct", {"confidence": 0.9}), ("pin", {}), ("unpin", {})):
+        after = _change(action, rows, fact="має пса", **kw)[1].after
+        assert (after.replaced_by, after.obsolete_ts, after.obsolete) == (None, None, False), action
+    with pytest.raises(FactRefused, match="nothing"):
+        _change("correct", rows, fact="має пса", confidence=0.5)
+    assert _change("obsolete", rows, fact="має пса")[1].after.replaced_by is None
+
+
 def test_a_correction_that_also_pins_goes_first():
     rows, _ = _change("correct", fact="має кота", text="має двох котів", core=True)
     assert _core(rows)[0] == "має двох котів" and len(rows) == len(FACTS) + 1
@@ -112,6 +131,7 @@ def test_obsolete_and_restored_at_the_same_place():
 
 @pytest.mark.parametrize("action,kw,why", [
     ("add", {"text": "  \n "}, "empty"), ("add", {}, "empty"), ("add", {"text": "ж" * (FACT_TEXT_MAX + 1)}, "501"),
+    ("add", {"text": "кава \ud83d"}, "broken character"), ("correct", {"fact": "має кота", "text": "\ud83d"}, "broken character"),
     ("add", {"text": "має кота"}, "already keeps"), ("correct", {"fact": "має кота", "text": "п'є чай"}, "already keeps"),
     ("correct", {"fact": "має кота", "text": "має кота"}, "nothing"), ("correct", {"fact": "має кота", "confidence": 1.5}, "0 to 1"),
     ("add", {"text": "нове", "confidence": float("nan")}, "0 to 1"), ("correct", {"fact": "жив біля моря", "text": "x"}, "restore"),

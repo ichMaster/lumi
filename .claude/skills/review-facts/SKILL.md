@@ -112,6 +112,8 @@ Load the store fresh, then in `facts[user_id]` (match by exact `fact` text; matc
 - **Pins (`--pin N`):** set `"core": true` on each of the `P` chosen (and `"obsolete": false`); set
   `"core": false` on every **other** live fact, so the core set is **exactly** the chosen `P` (no stray
   pins survive). A pin is never also obsoleted.
+- **A fact made live again** (`"obsolete": false`): also set `"replaced_by": null` and `"obsolete_ts": null` — they
+  name what took its place while it was obsolete (v5.8).
 
 Write `store.json` back with the same shape (`json.dump(..., ensure_ascii=False, indent=2)`), **atomically**
 (temp file, then `os.replace`). For the **Core — needs your call** list: only if the user explicitly

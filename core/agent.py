@@ -3235,7 +3235,7 @@ class Core:
         uid = user_id or self._user_id
         return MemoryView(
             summaries=[s.summary for s in self._repo.recent_summaries(uid, self._recent_summaries)],
-            facts=[f.fact for f in self._repo.facts(uid)],
+            facts=[f.fact for f in self._repo.facts(uid) if not f.obsolete],  # v5.8: a corrected fact is not remembered
         )
 
     def clear_memory(self, user_id: str | None = None) -> None:
@@ -3456,6 +3456,11 @@ class Core:
         k = k or self._recall_k
         filtered = bool(exclude_session or before or after)
         pool = max(k * 5, 60) if filtered else k  # over-fetch so the filter still yields ~k
+        # v0.36: obsolete facts are excluded from every fact path (recall tool + auto fact-RAG). Each keeps its vector, and
+        # one near the current text ranks beside it: as many more are asked for (v5.8, code review #3).
+        facts = self._repo.facts(self._user_id) if scope in ("facts", "all") else []
+        stale = {f.fact for f in facts if f.obsolete} - {f.fact for f in facts if not f.obsolete}
+        pool += len(stale)
         try:
             [vec] = self._embedder.embed([query[:self._embed_max_chars]], is_query=True)  # QUERY side
             # v0.36: scope to one memory layer; "messages" (default) is byte-identical to pre-v0.36.
@@ -3471,12 +3476,8 @@ class Core:
             hits = [(s, r) for (s, r) in hits if r.ts[:10] < before]
         if after:
             hits = [(s, r) for (s, r) in hits if r.ts[:10] >= after]
-        # v0.36: drop obsolete facts — excluded from every fact path (recall tool + auto fact-RAG).
-        if any(r.kind == "fact" for _s, r in hits):
-            facts = self._repo.facts(self._user_id)
-            stale = {f.fact for f in facts if f.obsolete} - {f.fact for f in facts if not f.obsolete}
-            if stale:
-                hits = [(s, r) for (s, r) in hits if not (r.kind == "fact" and r.text in stale)]
+        if stale:
+            hits = [(s, r) for (s, r) in hits if not (r.kind == "fact" and r.text in stale)]
         return hits[:k]
 
     def recall_moments(
@@ -3582,12 +3583,13 @@ class Core:
         to the incoming ``query``, as a `# Релевантні факти` list — or ``None`` when off / no hit above
         the floor. The *push* complement to the static core (LUMI-143) + the recall *pull* (LUMI-141).
 
-        Excludes the **`core=true`** facts (already injected — no double-push) + duplicates; her own
+        Excludes the identity-core facts her prompt holds (already injected — no double-push) + duplicates; her own
         knowledge → trusted (no de-id). **Best-effort, never blocks a turn.**
         """
         if not self._facts_rag or self._embedder is None or not query.strip():
             return None
-        core_texts = {f.fact for f in self._repo.facts(self._user_id) if f.core}  # already in the prompt
+        # already in the prompt — a core fact below the cap is not (v5.8, code review #17)
+        core_texts = {f.fact for f in prompt_facts(self._repo.facts(self._user_id), self._facts_core_max)}
         try:  # over-fetch so the core/dup filter still yields ~K
             hits = [(s, r) for s, r in self.recall(query, max(self._facts_rag_k * 3, 12), scope="facts")
                     if s >= self._rag_floor]

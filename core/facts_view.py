@@ -64,6 +64,10 @@ def _clean(text: object) -> str:
         raise FactRefused("the fact is empty")
     if len(line) > FACT_TEXT_MAX:
         raise FactRefused(f"a fact is at most {FACT_TEXT_MAX} characters (this one has {len(line)})")
+    try:
+        line.encode("utf-8")
+    except UnicodeEncodeError:  # half of an emoji: no store or log can hold it (code review #19)
+        raise FactRefused("the text has a broken character") from None
     return line
 
 
@@ -86,6 +90,11 @@ def _current(rows: list[LongTermFact], text: object) -> int:
     if rows[i].obsolete:
         raise FactRefused("the fact is obsolete — restore it first")
     return i
+
+
+def _as_current(row: LongTermFact, **changes: Any) -> LongTermFact:
+    """The row as a current one: it names no replacement — a row brought back by hand may still do (code review #20)."""
+    return replace(row, obsolete=False, replaced_by=None, obsolete_ts=None, **changes)
 
 
 def _core_start(rows: list[LongTermFact]) -> int:
@@ -128,11 +137,12 @@ def change_facts(facts: Sequence[LongTermFact], action: str, *, user_id: str, no
         return rows, FactChange(None, _place(rows, new, _core_start(rows) if new.core else len(rows)))
     if action == "correct":
         i = _current(rows, fact)
-        old, line = rows[i], _clean(text if text is not None else fact)
-        new = replace(old, confidence=old.confidence if confidence is None else _confidence(confidence),
-                      core=old.core if core is None else bool(core))
+        old = rows[i]
+        line = old.fact if text is None or text == old.fact else _clean(text)  # a text not touched stays as kept (review #2)
+        new = _as_current(old, confidence=old.confidence if confidence is None else _confidence(confidence),
+                          core=old.core if core is None else bool(core))
         if line == old.fact:
-            if new == old:
+            if (new.confidence, new.core) == (old.confidence, old.core):
                 raise FactRefused("nothing is changed")
             if new.core and not old.core:
                 rows.pop(i)
@@ -150,21 +160,21 @@ def change_facts(facts: Sequence[LongTermFact], action: str, *, user_id: str, no
         i = _find(rows, fact)
         if not rows[i].obsolete:
             raise FactRefused("the fact is current already")
-        old, rows[i] = rows[i], replace(rows[i], obsolete=False, replaced_by=None, obsolete_ts=None)
+        old, rows[i] = rows[i], _as_current(rows[i])
         return rows, FactChange(old, rows[i])
     if action not in FACT_ACTIONS:
         raise FactRefused(f"unknown action {action!r} (one of {', '.join(FACT_ACTIONS)})")
     i = _current(rows, fact)
     old = rows[i]
     if action == "obsolete":
-        rows[i] = replace(old, obsolete=True, obsolete_ts=now)
+        rows[i] = replace(old, obsolete=True, replaced_by=None, obsolete_ts=now)
         return rows, FactChange(old, rows[i])
     if action == "unpin":
         if not old.core:
             raise FactRefused("the fact is not in the identity core")
-        rows[i] = replace(old, core=False)
+        rows[i] = _as_current(old, core=False)
         return rows, FactChange(old, rows[i])
-    new = replace(old, core=True)  # pin: also one that is in the core already, but below what her prompt takes
+    new = _as_current(old, core=True)  # pin: also one that is in the core already, but below what her prompt takes
     rows.pop(i)
     rows.insert(_core_start(rows), new)
     return rows, FactChange(old, new)

@@ -41,6 +41,25 @@ def test_obsolete_excluded_from_recall_facts(tmp_path):
     assert core.recall("мандарини", scope="facts") == []        # obsolete never surfaces in recall
 
 
+def test_the_current_text_is_recalled_past_its_obsolete_versions(tmp_path):  # v5.8 code review #3
+    core = _core(tmp_path)
+    core._repo.add_fact(_fact("Любить мандарини"))
+    for text in ("Любить мандарини взимку", "Любить мандарини взимку й навесні"):
+        old = next(f.fact for f in core._repo.facts("owner") if not f.obsolete)
+        core.index_fact(core.edit_fact("correct", fact=old, text=text).after)
+    core.backfill_facts()
+    for k in (1, 2):
+        for scope in ("facts", "all"):
+            assert [r.text for _s, r in core.recall("Любить мандарини", k, scope=scope)] == ["Любить мандарини взимку й навесні"]
+
+
+def test_memory_lists_what_she_remembers_now(tmp_path):  # v5.8 code review #18
+    core = _core(tmp_path)
+    core._repo.add_fact(_fact("Любить чай"))
+    core.edit_fact("correct", fact="Любить чай", text="Любить каву")
+    assert core.view_memory().facts == ["Любить каву"]
+
+
 def test_obsolete_excluded_from_auto_fact_rag(tmp_path):
     core = _core(tmp_path, facts_rag=True)
     core._repo.add_fact(_fact("Любить мандарини взимку", obsolete=True))

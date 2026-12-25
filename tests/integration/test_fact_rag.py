@@ -49,6 +49,15 @@ def test_fact_rag_excludes_core_facts(tmp_path):
     assert core._fact_recall_block("мандарини") is None
 
 
+def test_a_core_fact_below_the_cap_is_pushed_the_one_in_the_prompt_is_not(tmp_path):  # v5.8 code review #17
+    core = _core(tmp_path, facts_rag=True)
+    core._facts_core_max = 1
+    core._repo.add_fact(_fact("Любить мандарини взимку", core=True))
+    core._repo.add_fact(_fact("Любить мандарини навесні", core=True))
+    core.backfill_facts()
+    assert core._fact_recall_block("Любить мандарини") == "- Любить мандарини навесні"
+
+
 def test_fact_rag_off_no_block(tmp_path):
     core = _core(tmp_path, facts_rag=False)
     core._repo.add_fact(_fact("Любить мандарини", core=False))
