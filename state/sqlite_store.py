@@ -132,6 +132,15 @@ class SqliteRepository(JsonRepository):
         rows = self._db.execute(
             "SELECT data FROM messages WHERE session_id = ? ORDER BY seq", (session_id,)
         ).fetchall()
+        return self._messages_of(rows)
+
+    def messages_for(self, user_id: str) -> list[Message]:
+        # v5.7: one pass over the user's rows (never a query a session)
+        rows = self._db.execute("SELECT data FROM messages WHERE user_id = ? ORDER BY seq", (user_id,)).fetchall()
+        return self._messages_of(rows)
+
+    @staticmethod
+    def _messages_of(rows: list[tuple[str]]) -> list[Message]:
         out: list[Message] = []
         for (data,) in rows:
             raw = json.loads(data)

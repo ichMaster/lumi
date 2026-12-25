@@ -272,6 +272,9 @@ class JsonRepository:
     def load_messages(self, session_id: str) -> list[Message]:
         return list(self._messages.get(session_id, []))
 
+    def messages_for(self, user_id: str) -> list[Message]:
+        return [m for msgs in self._messages.values() for m in msgs if m.user_id == user_id]
+
     def add_summary(self, summary: ShortSummary) -> None:
         self._summaries.setdefault(summary.user_id, []).append(summary)
         self._persist()

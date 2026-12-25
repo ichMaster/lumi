@@ -46,6 +46,7 @@ def test_the_route_set_is_pinned(tmp_path):
         ("POST", "/v1/probe"),  # v5.2: the admin panel's model probe — owner only, one call
         ("GET", "/v1/models"),  # v5.5: the model each role runs now — owner only, read-only
         ("GET", "/v1/prompt"),  # v5.6: the last turn's prompt — owner only, read-only
+        ("GET", "/v1/history"),  # v5.7: the conversation by pages — owner only, read-only
     }
 
 
@@ -1641,3 +1642,93 @@ def test_v56_prompt_never_waits_for_the_turn_lock(tmp_path):
         assert client.get("/v1/prompt", headers=AUTH).status_code == 200
     finally:
         service.lock.release()
+
+
+# --- v5.7 LUMI-371: the conversation by pages — owner only, read-only, never the turn lock, no model call -------------
+
+
+def _history_core(tmp_path, turns=3, user_id="owner"):
+    """``turns`` stored turns a day apart up to now; the first asks about birds and used a tool."""
+    from datetime import timedelta
+
+    from core.repository import make_message
+
+    repo = JsonRepository(tmp_path / "s.json")
+    core = Core(llm=MockLLMClient(states={"reply": "так", "emotion": "calm", "intensity": 0.5}), repository=repo, canon="C",
+                model="m", user_id=user_id, tools_ledger_path=tmp_path / "tools.jsonl")
+    session = repo.create_session(user_id)
+    for i in range(turns):
+        ts = (core.clock() - timedelta(days=(turns - 1 - i) * 20, minutes=1)).isoformat()
+        repo.append_message(make_message(session.id, user_id, "user", f"птахи {user_id} {i}", ts=ts, channel="window"))
+        repo.append_message(make_message(session.id, user_id, "lili", f"відповідь {i}", ts=ts, emotion="tender",
+                                         intensity=0.6, intent="deepen", channel="window", pictures=("art/a.png",)))
+        if i == turns - 1:
+            (tmp_path / "tools.jsonl").write_text(json.dumps({"ts": ts, "tool": "wiki_search", "outcome": "ok", "ms": 220,
+                                                              "turn_id": ts, "input": "query=птахи"}) + "\n", encoding="utf-8")
+    return core
+
+
+def _history_client(tmp_path, **kw):
+    return TestClient(create_app(_history_core(tmp_path, **kw), token=TOKEN, env="dev", version="5.7.0"))
+
+
+def test_v57_history_shape_paging_and_the_search_window(tmp_path):
+    client = _history_client(tmp_path)
+    answer = client.get("/v1/history", headers=AUTH)
+    assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store"
+    page = answer.json()
+    assert set(page) == {"items", "next", "next_day", "search", "tools_from"} and len(page["items"]) == 6
+    hers, asked = page["items"][:2]
+    assert set(hers) == set(asked) == {"when", "role", "text", "cut", "emotion", "intensity", "move", "channel", "pictures",
+                                       "tools", "own"}
+    assert (hers["role"], hers["text"], hers["emotion"], hers["move"]) == ("lili", "відповідь 2", "tender", "deepen")
+    assert hers["tools"] == [{"tool": "wiki_search", "outcome": "ok", "ms": 220, "input": "query=птахи"}]
+    assert hers["pictures"] == ["art/a.png"] and asked["role"] == "user"
+    first = client.get("/v1/history?limit=4", headers=AUTH).json()
+    rest = client.get("/v1/history", params={"before": first["next"]}, headers=AUTH).json()
+    assert first["items"] + rest["items"] == page["items"] and rest["next"] is None
+    found = client.get("/v1/history?q=ПТАХИ", headers=AUTH).json()  # 40 days back is outside the 30
+    assert found["search"] == {"matches": 2, "messages": 4, "days": 30} and len(found["items"]) == 2
+    assert client.get("/v1/history?q=ПТАХИ&all=true", headers=AUTH).json()["search"]["matches"] == 3
+    assert client.get("/v1/history?channel=telegram&channel=none", headers=AUTH).json()["items"] == []
+
+
+def test_v57_history_refuses_a_bad_question(tmp_path):
+    client = _history_client(tmp_path)
+    for bad in ("limit=101", "limit=0", "date=25.12.2026", "before=x", "channel=sms", "q=" + "a" * 201):
+        answer = client.get(f"/v1/history?{bad}", headers=AUTH)
+        assert answer.status_code == 400 and answer.json()["detail"], bad
+
+
+def test_v57_history_is_the_owners_only_and_never_the_rooms(tmp_path):
+    from tests._agora_world import OWNER_AUTH, ROOM_AUTH, agora_client
+
+    assert _history_client(tmp_path).get("/v1/history").status_code == 401
+    room = agora_client(tmp_path / "room")
+    assert room.get("/v1/history", headers=ROOM_AUTH).status_code == 403
+    from tests.contract.test_agora_server_contract import EP
+
+    lines = EP["observe"]["request"]["body"]
+    assert room.post("/v1/observe", headers=ROOM_AUTH, json=lines).status_code in (200, 204)
+    page = room.get("/v1/history?all=true", headers=OWNER_AUTH)
+    assert page.status_code == 200 and page.json()["items"] == []  # the room's lines are the space's
+
+
+def test_v57_history_never_waits_for_the_turn_lock_and_calls_no_model(tmp_path):
+    client = _history_client(tmp_path)
+    service = client.app.state.service
+    assert service.lock.acquire(timeout=1)
+    try:
+        assert client.get("/v1/history", headers=AUTH).status_code == 200
+    finally:
+        service.lock.release()
+    assert service.core.last_stats is None  # no call was made
+
+
+def test_v57_a_turns_pictures_and_channel_come_back_in_the_history(tmp_path):
+    core = _picture_core(tmp_path, [("generate_image", {"prompt": "чай", "filename": "tea.png"})])
+    client = TestClient(create_app(core, token=TOKEN, env="dev", version="5.7.0"))
+    client.post("/v1/turn", json={"text": "намалюй чай"}, headers=AUTH | {"X-Lumi-Client": "desktop-1"})
+    hers, asked = client.get("/v1/history", headers=AUTH).json()["items"]
+    assert [p.rsplit("/", 1)[-1] for p in hers["pictures"]] == ["tea.png"] and asked["pictures"] == []
+    assert hers["channel"] == asked["channel"] == "window"

@@ -65,6 +65,7 @@ from core.browse import (
 from core.browse import _resolve as browse_resolve
 from core.commands import run_command
 from core.gallery import GALLERY_MAX_LIMIT, list_pictures, thumbnail
+from core.history import HISTORY_PAGE_MAX
 from core.images import image_block
 from core.journal import list_days, read_day
 from core.llm import LLMError
@@ -945,6 +946,20 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
         try:
             page = core.thoughts_page(before=before or None, limit=limit, kinds=kind or (),
                                       spoken=SPOKEN_FILTER.get(spoken or ""), date=date or None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return JSONResponse(page, headers=FILES_JSON_HEADERS)
+
+    # --- v5.7 LUMI-371: the conversation by pages — owner only, read-only, never the lock, no model call ---
+    @app.get("/v1/history", dependencies=guarded)
+    def history(before: str | None = None, limit: int = HISTORY_PAGE_MAX, date: str | None = None,
+                channel: Annotated[list[str] | None, Query()] = None, q: str = "",
+                all_time: Annotated[bool, Query(alias="all")] = False) -> JSONResponse:
+        """One page of the conversation, newest first: ``{items, next, next_day, search, tools_from}``
+        (``Core.history_page`` — this user's messages only, never a hidden seed, her reasoning or a room line)."""
+        try:
+            page = core.history_page(before=before or None, limit=limit, date=date or None, channels=channel or (),
+                                     query=q, all_time=all_time)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         return JSONResponse(page, headers=FILES_JSON_HEADERS)

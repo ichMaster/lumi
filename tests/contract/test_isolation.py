@@ -7,6 +7,7 @@ the data level from v0.2 (auth-boundary enforcement comes in v2.3). ARCHITECTURE
 
 from core.repository import make_message
 from state.local_store import JsonRepository
+from state.sqlite_store import SqliteRepository
 
 
 def test_sessions_are_isolated_by_user(tmp_path):
@@ -91,3 +92,20 @@ def test_the_rooms_lines_reach_his_context_only_labelled(tmp_path):
     assert "в Агорі, Ада: кімнатний туман учора" in system
     outside = system.replace(today, "").replace("в Агорі, Ада: кімнатний туман учора", "")
     assert "кімнатний туман" not in outside  # nowhere else — and never as «ти: …»
+
+
+def test_the_history_holds_one_users_messages_only(tmp_path):
+    """v5.7: ``Core.history_page`` — A's messages never reach B, whatever B asks for (a page, a search, all time)."""
+    from core.agent import Core
+    from core.llm import MockLLMClient
+
+    for store in (JsonRepository, SqliteRepository):
+        repo = store(tmp_path / store.__name__ / "s.json")
+        cores = {u: Core(llm=MockLLMClient(states={"reply": f"для {u}", "emotion": "calm", "intensity": 0.5}),
+                         repository=repo, canon="C", model="m", user_id=u) for u in ("owner", "ada")}
+        for user, core in cores.items():
+            core.reply(f"таємниця {user}", core.start_session())
+        for user, core in cores.items():
+            other = "ada" if user == "owner" else "owner"
+            assert {i["text"] for i in core.history_page()["items"]} == {f"таємниця {user}", f"для {user}"}
+            assert core.history_page(query=other, all_time=True)["items"] == []

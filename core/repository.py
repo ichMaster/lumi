@@ -40,7 +40,8 @@ class Session:
 class Message:
     """A single turn, owned by one user. Assistant turns carry the emotion field from v0.3.
 
-    (``user_id`` added in v0.2; ``emotion``/``intensity`` in v0.3; ``intent`` in v1.1; ``channel`` in v5.1.)
+    (``user_id`` added in v0.2; ``emotion``/``intensity`` in v0.3; ``intent`` in v1.1; ``channel`` in v5.1;
+    ``pictures`` and ``own`` in v5.7.)
     """
 
     session_id: str
@@ -58,10 +59,18 @@ class Message:
     # v5.1 (LUMI-340): the channel the turn came through (core.usage_origin: window / tui / cli / api / telegram),
     # on both messages of the turn; None on a turn of her own (a spoken thought, a nudge) and on pre-v5.1 records.
     channel: str | None = None
+    # v5.7 (LUMI-371): the sandbox paths of the pictures she made or sent in the turn, on her message only; None when
+    # there were none and on older records.
+    pictures: tuple[str, ...] | None = None
+    # v5.7: True on both messages of a turn she started herself — the "user" one is then the hidden seed, never the
+    # owner's words (core.history leaves it out). None otherwise and on older records.
+    own: bool | None = None
 
     def __post_init__(self) -> None:
         if self.role not in ROLES:
             raise ValueError(f"Message.role must be one of {ROLES}, got {self.role!r}")
+        if self.pictures is not None:  # a list once it was JSON
+            object.__setattr__(self, "pictures", tuple(self.pictures) or None)
 
 
 def make_message(
@@ -75,6 +84,8 @@ def make_message(
     intensity: float | None = None,
     intent: str | None = None,
     channel: str | None = None,
+    pictures: tuple[str, ...] | None = None,
+    own: bool | None = None,
 ) -> Message:
     """Build a :class:`Message`, stamping ``ts`` now unless one is given."""
     return Message(
@@ -87,6 +98,8 @@ def make_message(
         intensity=intensity,
         intent=intent,
         channel=channel,
+        pictures=pictures,
+        own=own,
     )
 
 
@@ -340,6 +353,10 @@ class Repository(Protocol):
 
     def load_messages(self, session_id: str) -> list[Message]:
         """Load a session's messages in insertion order."""
+        ...
+
+    def messages_for(self, user_id: str) -> list[Message]:
+        """v5.7: every stored message of one user, across the sessions, in insertion order — never another user's."""
         ...
 
     def add_summary(self, summary: ShortSummary) -> None:

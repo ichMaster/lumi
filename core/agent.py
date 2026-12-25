@@ -63,6 +63,7 @@ from core.cycle import CyclePhase, cycle_detail, format_cycle, menstrual_phase, 
 from core.deidentify import deidentify, personal_terms, topic_words
 from core.embedder import Embedder
 from core.emotion import DEFAULT_EMOTION, DEFAULT_INTENSITY, Emotion, EmotionState, validate
+from core.history import HISTORY_PAGE_MAX, history_page
 from core.images import is_image_block
 from core.intent import validate_intent
 from core.llm import (
@@ -1566,6 +1567,15 @@ class Core:
         return thought_page(self._repo.thoughts_for(self._user_id, ""), before=before, limit=limit, kinds=kinds,
                             spoken=spoken, date=date, voice_tags=bool(self._voice_tags))
 
+    def history_page(self, *, before: str | None = None, limit: int = HISTORY_PAGE_MAX, date: str | None = None,
+                     channels: Sequence[str] = (), query: str = "", all_time: bool = False) -> dict:
+        """v5.7 LUMI-371: one page of this user's conversation (:func:`core.history.history_page`), each reply with its
+        tool calls from ``tools.jsonl``. Read-only: no turn lock, no model call."""
+        tools = _ledgers.read_records(self._tools_ledger_path) if self._tools_ledger_path else []
+        return history_page(self._repo.messages_for(self._user_id), tools, now=self._clock(), before=before,
+                            limit=limit, date=date, channels=channels, query=query, all_time=all_time,
+                            voice_tags=bool(self._voice_tags))
+
     def run_directive(
         self,
         raw: str,
@@ -2958,8 +2968,11 @@ class Core:
         self._write_face_signal(state.emotion.value, state.intensity)  # update the viewer (v0.7)
 
         # v5.1 (LUMI-340): the channel the turn came through (core.usage_origin); none on a turn of her own
-        channel = _usage_origin.current().channel or None
-        user_msg = make_message(session.id, self._user_id, "user", user_text, ts=turn_ts, channel=channel)
+        started_by = _usage_origin.current()
+        channel = started_by.channel or None
+        # v5.7 (LUMI-371): a turn an entry point started without the owner (a scheduled row, the idle think or nudge)
+        own = True if started_by.origin and started_by.origin != _usage_origin.ORIGIN_TURN else None
+        user_msg = make_message(session.id, self._user_id, "user", user_text, ts=turn_ts, channel=channel, own=own)
         lili_msg = make_message(
             session.id,
             self._user_id,
@@ -2970,6 +2983,8 @@ class Core:
             intensity=state.intensity,
             intent=self.last_intent,  # v1.1 (None when off/dropped)
             channel=channel,
+            pictures=tuple(self.last_pictures) or None,
+            own=own,
         )
         # v1.5 (LUMI-192): the post-turn tail — closeness advance + the two appends + the recall index —
         # in today's exact order. Sync (default) runs it inline; async queues it on the ordered worker

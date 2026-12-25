@@ -17,10 +17,11 @@ from core.repository import (
 
 
 def test_message_shape():
-    # v0.2 base + the v0.3 emotion field + the v1.1 `intent` + the v5.1 `channel` (additive, None-defaulted
-    # so older stores load without migration — the v0.2 shim pattern).
+    # v0.2 base + the v0.3 emotion field + the v1.1 `intent` + the v5.1 `channel` + v5.7's `pictures` and `own`
+    # (additive, None-defaulted so older stores load without migration — the v0.2 shim pattern).
     assert set(Message.__dataclass_fields__) == {
         "session_id", "user_id", "role", "text", "ts", "emotion", "intensity", "intent", "channel",
+        "pictures", "own",
     }
 
 
@@ -36,7 +37,7 @@ def test_message_intent_defaults_to_none():
 def test_v51_message_channel_defaults_to_none():
     # v5.1 (LUMI-340): a record built without the channel (any pre-v5.1 caller/row, a turn of her own) carries None.
     m = Message(session_id="s1", user_id="owner", role="user", text="hi", ts="2026-01-01T00:00:00+00:00")
-    assert m.channel is None
+    assert m.channel is None and m.pictures is None and m.own is None  # v5.7's two are additive the same way
 
 
 def test_day_summary_shape():
