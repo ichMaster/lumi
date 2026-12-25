@@ -92,6 +92,8 @@ const NAV = {
     { name: "nav.groups.her", items: [
       { id: "state", label: "nav.views.state", icon: "gauge", section: "state" },
       { id: "history", label: "nav.views.history", icon: "chats-teardrop", section: "talk" }] },
+    { name: "nav.groups.memory", items: [
+      { id: "summaries", label: "nav.views.summaries", icon: "stack", section: "summaries" }] },
     { name: "nav.groups.howSheRuns", items: [
       { id: "usage", label: "nav.views.usage", icon: "chart-bar", both: true, section: "usage" },
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
@@ -527,7 +529,7 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
-                prompt: renderPrompt, state: renderState, history: renderTalk };
+                prompt: renderPrompt, state: renderState, history: renderTalk, summaries: renderSummaries };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -4506,6 +4508,215 @@ function openTalk(name) {  // the Overview's "Open the conversation": that insta
   Object.assign(hv, { q: "", all: false, date: "", off: new Set() });
   setInstance(name);
   go("history");
+}
+
+// --- the Summaries view (v5.8 LUMI-379, design/v5/handoff/prototype/Memory.dc.html) ----------------------------------------
+// What one instance kept of the conversation (/api/agents/<agent>/<instance>/summaries), every layer on one timeline, the
+// newest at the top: the week, its days, each session with its hours, its gist and its detailed summary folded, a running
+// digest, the facts digest; the room's own digests apart, labelled. A chip turns a layer off (one stays on); a date range
+// and a search narrow it. Read-only; a text is only ever a text node; a late answer is dropped by its number.
+const SUM_TIERS = { digest: "stack", session: "chats-circle", day: "sun-horizon", week: "calendar-blank", facts: "list-bullets",
+                    room: "users-three" };
+const SUM_PAUSE_MS = 350;  // a search and a date wait for the typing to pause
+const SUM_LONG = 700;  // characters: a longer digest shows its first lines
+const sumv = { instance: null, off: new Set(), since: "", until: "", q: "", items: [], next: null, counts: null, phase: "loading",
+               error: "", seq: 0, busy: false, open: new Map(), timer: null, ui: null };
+
+function sumParams(before) {
+  const p = new URLSearchParams();
+  if (before) p.set("before", before);
+  if (sumv.off.size) for (const tier of Object.keys(SUM_TIERS)) if (!sumv.off.has(tier)) p.append("tier", tier);
+  for (const k of ["since", "until", "q"]) if (sumv[k]) p.set(k, sumv[k]);
+  return p;
+}
+
+function dayTime(iso, day) {  // "21:52"; with its date when it is another day than the entry's: "11-20 04:10"
+  const d = iso.slice(0, 10);
+  return d === day ? iso.slice(11, 16) : `${d.slice(0, 4) === day.slice(0, 4) ? d.slice(5) : d} ${iso.slice(11, 16)}`;
+}
+
+function sumTitle(e) {
+  const v = { day: e.from || e.day, time: e.to && e.to.length > 10 ? e.to.slice(11, 16) : "" };
+  if (e.tier === "session" && e.from) return t("summaries.titles.hours", { from: dayTime(e.from, e.day), to: dayTime(e.to, e.day) });
+  if (e.tier === "digest") return t("summaries.titles.digest", { time: dayTime(e.written, e.day) });
+  if (e.tier === "room") return t(`summaries.titles.${e.about === "day" ? "roomDay" : v.time ? "room" : "roomOnly"}`, v);
+  return t(`summaries.titles.${e.tier}`, v);
+}
+
+function sumCovers(e) {  // "covers 40 of 62 messages", "covers 118 lines · 3 voices"
+  const c = e.covers || {};
+  if (c.n == null) return "";
+  const what = plural(`summaries.units.${c.unit}`, c.of ?? c.n, { n: c.of == null ? count(c.n) : t("summaries.of", { n: count(c.n), of: count(c.of) }) });
+  return t("summaries.covers", { what: [what, c.voices ? plural("summaries.voices", c.voices, { n: c.voices }) : ""].filter(Boolean).join(" · ") });
+}
+
+function paragraphs(text) { return String(text || "").split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean); }
+
+function marked(text) { return sumv.q ? markParts(text, sumv.q, false).map((x) => (x.hit ? el("mark", {}, x.t) : x.t)) : text; }
+
+function sumOpen(e) {  // as the owner left it; else open when only the folded text has the word that was looked for
+  if (sumv.open.has(e)) return sumv.open.get(e);
+  const q = sumv.q.toLowerCase();
+  return !!q && e.text.toLowerCase().includes(q) && !(e.gist || "").toLowerCase().includes(q);
+}
+
+function sumFold(e, i, words) {
+  const open = sumOpen(e);
+  return el("button", { class: "btn btn-ghost sm-fold", type: "button", "aria-expanded": String(open), "data-key": `fold-${i}`,
+                        onclick: () => { sumv.open.set(e, !open); drawSummaries({ keep: true }); } }, icon(open ? "caret-down" : "caret-right", 12), words);
+}
+
+function sumRow(e, i) {
+  const body = paragraphs(e.text), folded = e.tier === "session" && e.gist, long = !folded && e.text.length > SUM_LONG, open = sumOpen(e);
+  const text = (cls) => el("div", { class: cls, lang: "uk" }, body.map((p) => el("p", {}, marked(p))));
+  return el("article", { class: `sm-row ${e.tier}`, "data-i": i },
+    el("div", { class: "sm-mark" }, el("span", { class: "tile" }, icon(SUM_TIERS[e.tier] || "stack", 15)), el("span", { class: "line" })),
+    el("div", { class: "sm-body" },
+      el("div", { class: "sm-head" }, el("span", { class: "n" }, sumTitle(e)), el("span", { class: "covers" }, sumCovers(e)),
+        e.written ? el("span", { class: "written", title: e.written }, t("summaries.written", { time: dayTime(e.written, e.day) })) : "",
+        e.tier === "room" ? el("span", { class: "sm-room" }, t("summaries.roomTag")) : "",
+        e.stale ? el("span", { class: "sm-stale" }, icon("warning", 12), t("summaries.stale")) : ""),
+      folded ? [el("p", { class: "sm-gist", lang: "uk" }, marked(e.gist)),
+                body.length ? sumFold(e, i, `${t("summaries.detailed")} · ${plural("summaries.paragraphs", body.length, { n: body.length })}`) : "",
+                open && body.length ? text("sm-detail") : ""]
+        : [text(`sm-gist ${long && !open ? "clamp" : ""}`.trim()), long ? sumFold(e, i, t(open ? "summaries.less" : "summaries.more")) : ""],
+      e.cut && (open || !folded) ? el("span", { class: "dim" }, t("summaries.cut")) : ""));
+}
+
+function sumRows(items, today) {  // the entries under their days
+  const out = [];
+  let day = null;
+  items.forEach((e, i) => {
+    if (e.day !== day) out.push(el("div", { class: "tk-day", "data-day": e.day }, talkDay(e.day, today), el("span", { class: "rule" })));
+    out.push(sumRow(e, i));
+    day = e.day;
+  });
+  return out;
+}
+
+function sumNothing() {  // none to show: nothing kept yet, or none for this question
+  const asked = sumv.q || sumv.since || sumv.until, elsewhere = Object.entries(sumv.counts || {}).filter(([k, n]) => n && sumv.off.has(k));
+  if (!asked && !elsewhere.length) return emptyState("stack", t("summaries.empty"), t("summaries.emptySub", { instance: sumv.instance }));
+  return el("div", { class: "tk-none" }, icon("magnifying-glass", 26),
+    el("span", { class: "t", lang: "uk" }, sumv.q ? t("history.noResults", { q: sumv.q }) : t("summaries.none")),
+    elsewhere.length ? el("span", { class: "s" }, t("summaries.elsewhere", { what: elsewhere.map(([k, n]) => `${t(`summaries.tiers.${k}`)} ${count(n)}`).join(" · ") })) : "",
+    el("div", { class: "acts" },
+      asked ? el("button", { class: "btn btn-secondary", type: "button", onclick: () => { sumv.ui.search.value = ""; setSummaries({ q: "", since: "", until: "" }); } }, t("summaries.clear")) : "",
+      elsewhere.length ? el("button", { class: "btn btn-secondary", type: "button", onclick: () => setSummaries({ off: new Set() }) }, t("summaries.everyLayer")) : ""));
+}
+
+function drawSummariesBar() {
+  const { chips, search, since, until, dates } = sumv.ui;
+  chips.forEach((b) => {
+    const n = sumv.phase === "ok" && sumv.counts ? sumv.counts[b.dataset.tier] : null;
+    b.setAttribute("aria-pressed", String(!sumv.off.has(b.dataset.tier)));
+    b.children[b.children.length - 1].replaceChildren(n == null ? "" : count(n));
+  });
+  if (search.value.trim() !== sumv.q && document.activeElement !== search) search.value = sumv.q;
+  for (const [field, value] of [[since, sumv.since], [until, sumv.until]]) if (document.activeElement !== field) field.value = value;
+  dates.hidden = !sumv.since && !sumv.until;
+}
+
+function drawSummaries({ keep = false } = {}) {
+  if (!sumv.ui || state.view !== "summaries" || sumv.instance !== state.instance) return;
+  const { list, pane } = sumv.ui, name = sumv.instance, top = pane.scrollTop;
+  if (sumv.phase !== "loading") list.removeAttribute("aria-busy");
+  drawSummariesBar();
+  if (sumv.phase === "old") { list.replaceChildren(emptyState("stack", t("summaries.old", { instance: name }), t("summaries.oldSub"))); return; }
+  if (sumv.phase === "error") { list.replaceChildren(errorState(t("nav.views.summaries"), sumv.error)); return; }
+  if (!sumv.items.length) { list.replaceChildren(sumNothing()); return; }
+  const more = !sumv.next ? [] : [el("button", { class: "btn btn-secondary tk-more", type: "button", "data-key": "more", onclick: loadSummariesEarlier },
+                                     icon("arrow-down", 13), t("summaries.loadEarlier"))];
+  keepFocus(list, () => list.replaceChildren(...sumRows(sumv.items, isoLocal(Date.now()).slice(0, 10)), ...more));
+  pane.scrollTop = keep ? top : 0;
+}
+
+async function askSummaries(before) {  // one page, or { stop } when nobody waits for it any more
+  const seq = sumv.seq, name = sumv.instance;
+  const late = () => seq !== sumv.seq || name !== state.instance;
+  try {
+    const data = await api(`/api/agents/${state.agent}/${name}/summaries?${sumParams(before)}`);
+    if (late()) return { stop: true };
+    if (data.old || data.page) return data;
+    return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
+  } catch (e) {
+    return e.message === "401" || late() ? { stop: true } : { error: e.message };  // a refused question in the server's words
+  }
+}
+
+async function loadSummaries() {  // the first page of the question the toolbar asks
+  sumv.seq += 1;
+  Object.assign(sumv, { phase: "loading", busy: false });
+  sumv.ui.list.setAttribute("aria-busy", "true");
+  const got = await askSummaries();
+  if (got.stop) return;
+  const page = got.page || { items: [], next: null, counts: null };
+  Object.assign(sumv, { items: page.items, next: page.next, counts: page.counts, open: new Map(),
+                        phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
+  drawSummaries();
+}
+
+async function loadSummariesEarlier() {
+  if (sumv.busy || !sumv.next || sumv.phase !== "ok") return;
+  const seq = sumv.seq;
+  sumv.busy = true;
+  const got = await askSummaries(sumv.next);
+  if (seq !== sumv.seq) return;
+  sumv.busy = false;
+  if (got.stop) return;
+  if (!got.page) { showToast(got.error || t("summaries.old", { instance: sumv.instance }), "bad"); return; }
+  Object.assign(sumv, { items: [...sumv.items, ...got.page.items], next: got.page.next });
+  drawSummaries({ keep: true });
+}
+
+function setSummaries(patch) { clearTimeout(sumv.timer); Object.assign(sumv, patch); return loadSummaries(); }
+
+function toggleTier(tier) {  // one stays on
+  const off = new Set(sumv.off);
+  if (!off.delete(tier)) off.add(tier);
+  if (off.size < Object.keys(SUM_TIERS).length) setSummaries({ off });
+}
+
+function askSoon(changed) {  // the fields as they are once the typing paused; a half-typed year is no question
+  clearTimeout(sumv.timer);
+  const { search, since, until } = sumv.ui;
+  if ([since, until].some((f) => (f.value ? f.value < "2000" : f.validity && f.validity.badInput))) return;
+  const next = { q: search.value.trim(), since: since.value, until: until.value };
+  if (next.since && next.until && next.until < next.since) next[changed === "since" ? "until" : "since"] = next[changed];  // one day
+  if (["q", "since", "until"].every((k) => next[k] === sumv[k])) return;
+  sumv.timer = setTimeout(() => {
+    [since.value, until.value] = [next.since, next.until];
+    setSummaries(next);
+  }, SUM_PAUSE_MS);
+}
+
+function summariesFrame() {
+  const chips = Object.entries(SUM_TIERS).map(([tier, name]) => el("button", { class: `log-chip tk-ch ${tier === "room" ? "sm-dashed" : ""}`.trim(),
+    type: "button", "data-tier": tier, onclick: () => toggleTier(tier) }, icon(name, 13), t(`summaries.tiers.${tier}`), el("span", { class: "n" })));
+  const day = (key) => el("input", { class: "input mono", type: "date", "aria-label": t(`summaries.${key}`), title: t(`summaries.${key}`),
+                                     onchange: () => askSoon(key) });
+  const since = day("since"), until = day("until");
+  const search = el("input", { class: "input", lang: "uk", maxlength: "200", value: sumv.q, placeholder: t("summaries.search"),
+                               "aria-label": t("summaries.searchLabel"), oninput: () => askSoon("q") });
+  const dates = el("button", { class: "btn btn-ghost", type: "button",
+                               onclick: () => { since.value = ""; until.value = ""; setSummaries({ since: "", until: "" }); } }, t("summaries.allDates"));
+  const again = el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"),
+                               onclick: () => loadSummaries() }, icon("arrows-clockwise", 13));
+  const list = el("div", { class: "sm-list" }, loadingState(t("nav.views.summaries"), sumv.instance));
+  const pane = el("div", { class: "sm-pane" }, list);
+  sumv.ui = { chips, since, until, search, dates, list, pane };
+  $("#summaries").replaceChildren(el("div", { class: "tk-bar" },
+    el("div", { class: "tk-chips", role: "group", "aria-label": t("summaries.layers") }, chips.slice(0, -1), el("span", { class: "sm-sep" }), chips.slice(-1)),
+    el("div", { class: "tk-jump" }, dates, since, el("span", { class: "dim" }, "–"), until,
+      el("div", { class: "log-search tk-search sm-search" }, icon("magnifying-glass", 14), search), again)), pane);
+  drawSummariesBar();
+}
+
+async function renderSummaries() {
+  clearTimeout(sumv.timer);
+  Object.assign(sumv, { instance: state.instance, items: [], next: null, counts: null, phase: "loading" });
+  summariesFrame();
+  await loadSummaries();
 }
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------

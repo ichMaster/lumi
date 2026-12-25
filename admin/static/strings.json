@@ -888,17 +888,63 @@
     }
   },
   "summaries": {
-    "tiers": [
-      "running digest",
-      "session",
-      "day",
-      "week",
-      "facts digest"
-    ],
-    "room": "the room’s digests",
+    "tiers": {
+      "digest": "running digest",
+      "session": "session",
+      "day": "day",
+      "week": "week",
+      "facts": "facts digest",
+      "room": "the room’s digests"
+    },
+    "titles": {
+      "hours": "session {from} – {to}",
+      "session": "session",
+      "digest": "running digest · {time}",
+      "day": "day {day}",
+      "week": "week of {day}",
+      "facts": "facts digest",
+      "room": "room digest · {time}",
+      "roomOnly": "room digest",
+      "roomDay": "the room’s day {day}"
+    },
+    "units": {
+      "messages": "{n} messages",
+      "messagesOne": "{n} message",
+      "sessions": "{n} sessions",
+      "sessionsOne": "{n} session",
+      "facts": "{n} facts",
+      "factsOne": "{n} fact",
+      "lines": "{n} lines",
+      "linesOne": "{n} line"
+    },
+    "of": "{n} of {of}",
+    "voices": "{n} voices",
+    "voicesOne": "{n} voice",
     "covers": "covers {what}",
     "written": "written {time}",
-    "detailed": "The detailed summary"
+    "detailed": "The detailed summary",
+    "paragraphs": "{n} paragraphs",
+    "paragraphsOne": "1 paragraph",
+    "more": "Show all of it",
+    "less": "Show less",
+    "cut": "The rest is not shown: it is longer than 32,000 characters.",
+    "roomTag": "the room",
+    "stale": "out of date: the facts have changed since",
+    "layers": "Layers",
+    "since": "From this day",
+    "until": "To this day",
+    "allDates": "All dates",
+    "search": "search",
+    "searchLabel": "Search the summaries",
+    "loadEarlier": "Load earlier",
+    "empty": "Nothing written down yet",
+    "emptySub": "{instance} has no summary of a conversation yet.",
+    "none": "Nothing in this range",
+    "elsewhere": "In the layers turned off: {what}.",
+    "clear": "Clear the search and the dates",
+    "everyLayer": "Show every layer",
+    "old": "{instance}’s server is older than v5.8",
+    "oldSub": "She keeps her summaries, but it doesn’t serve them yet."
   },
   "facts": {
     "add": "Add a fact",

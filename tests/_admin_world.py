@@ -215,6 +215,21 @@ def remember(repo, session_id: str) -> None:
     repo.set_facts_digest(FactsDigest("owner", "чай; дощ; кіт; ніч", 5, at(days=3)))
 
 
+def her_room(home: Path):
+    """v5.8: the Agora room she keeps digests of — one running digest of three lines (three voices) and a day's gist."""
+    from core.clock import fixed_clock
+    from core.space import SpaceDigest, SpaceGist, SpaceMessage
+    from tests._agora_world import make_space
+
+    space, day = make_space(home), (NOW - timedelta(days=1)).date().isoformat()
+    space.clock = fixed_clock(NOW)
+    space.store.add_lines([SpaceMessage("agora", f"agora-{day}", who, role, "…", f"{day}T16:0{n}:00+02:00", f"$ {n}")
+                           for n, (who, role) in enumerate([("Ада", "user"), ("Лілі", "lili"), ("Бруно", "user"), ("Ада", "user")])])
+    space.store.set_digest(SpaceDigest("agora", f"agora-{day}", "У кімнаті сперечались про фільм.", 3))
+    space.store.add_gist(SpaceGist("agora", day, "Кіно і дощ."))
+    return space
+
+
 def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood: bool = True):
     """v5.7 (LUMI-373): a real server app over a fixture conversation — the ``TestClient`` to put into
     ``FakeServers.apps[name]``. ``turns``: ``{ago (minutes before NOW), asked, reply, …}``, oldest first; the defaults are
@@ -264,6 +279,7 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
     (home / "tools.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     core.ensure_mood()
     remember(repo, session.id)
+    core.attach_space(her_room(home))
     return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.8.0",
                                  thumbs_dir=home / "thumbs", actions_log=home / "actions.jsonl"))
 
