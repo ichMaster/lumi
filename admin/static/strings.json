@@ -1093,7 +1093,8 @@
     "notSent": "no",
     "since": "The ledger of paid calls starts on {day}: an earlier picture has no record.",
     "noLedger": "This instance keeps no ledger of paid calls.",
-    "noCall": "No picture call ends at this time: it was added, copied or changed later."
+    "noCall": "No picture call ends at this time: it was added, copied or changed later.",
+    "modified": "modified"
   },
   "journal": {
     "title": "{agent}’s journal",
@@ -1123,7 +1124,26 @@
     "rename": "Rename",
     "moveToTrash": "Move to trash",
     "restore": "Restore",
-    "root": "top folder"
+    "root": "top folder",
+    "path": "The folder",
+    "name": "Name",
+    "size": "Size",
+    "modified": "Modified",
+    "items": "{n} items",
+    "itemsOne": "1 item",
+    "truncated": "Only the first {n} are listed.",
+    "empty": "This folder is empty",
+    "emptySub": "What she saves here is listed.",
+    "emptyTrash": "The trash is empty",
+    "emptyTrashSub": "No file was moved to the trash on {instance}.",
+    "choose": "Choose a file to read it here.",
+    "mode": "How the file is shown",
+    "formatted": "Formatted",
+    "raw": "Raw",
+    "contents": "Contents · {n}",
+    "cut": "The file is {size}: only its first 256 KB are shown.",
+    "notShown": "This kind of file isn’t shown",
+    "notShownSub": "The panel shows text and pictures (PNG, JPEG, GIF, WebP)."
   },
   "usage": {
     "ranges": [

@@ -124,7 +124,7 @@ def test_the_layers_stand_on_one_timeline_with_their_hours_and_what_they_cover(t
   Object.assign(out, { open: byClass("sm-detail")[0].children.map(words), focus: document.activeElement === fold(), place: sumv.ui.pane.scrollTop, says: fold().attrs["aria-expanded"] });
   fold().on.click(); out.shut = byClass("sm-detail").length;
 """)
-    assert got["calls"] == [["GET", "prod/summaries?"]]
+    assert got["calls"] == [["GET", "prod/summaries"]]
     assert got["days"] == ["Tuesday · 2026-11-10", "Monday · 2026-11-09", "Saturday · 2026-11-07"]
     rows = {r[0]: r[1:] for r in got["rows"]}
     assert rows["session"] == ["session 11-08 15:00 – 14:55 covers 10 messages written 14:58", "Тихий вечір, одне жовте вікно."]
@@ -158,7 +158,7 @@ def test_a_chosen_day_has_its_week_its_digest_and_its_sessions(tmp_path):
     assert got["back"] == ["prod/summaries?since=2026-11-09&until=2026-11-10", "2026-11-10", "2026-11-09"]  # and no field is rewritten
     assert got["day"] == "prod/summaries?since=2026-11-09&until=2026-11-09" and got["shown"] == ["2026-11-09", "2026-11-09"]
     assert got["tiers"] == ["week", "day", "session", "digest", "room", "room"] and got["clear"] is False
-    assert got["all"] == ["prod/summaries?", "", 7]
+    assert got["all"] == ["prod/summaries", "", 7]
 
 
 def test_a_layer_is_turned_off_alone_and_one_stays_on(tmp_path):

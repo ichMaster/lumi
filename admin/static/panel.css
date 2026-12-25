@@ -1599,6 +1599,35 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .lb-keys { display: flex; justify-content: space-between; margin-top: auto; font: 11px var(--mono); color: var(--color-neutral-500); }
 @media (max-width: 860px) { .lightbox { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; } .lb-side { max-height: 45vh; } .lb-img { max-height: 48vh; } }
 
+/* — Her: the Files view (v5.9 LUMI-386, Files.dc.html) — */
+#files.view { position: absolute; inset: 0; padding: 0; display: flex; flex-direction: column; font-size: 13px; }
+#files > .state-loading, #files > .state-error { margin: 20px 24px; }
+.fl-path { display: flex; align-items: center; gap: 2px; min-width: 0; min-height: 30px; flex-wrap: wrap; padding: 0 6px; border: 1px solid var(--color-divider); border-radius: 6px; font: 12.5px var(--mono); }
+.fl-path .icon { margin-right: 4px; color: var(--color-neutral-400); } .fl-path .sep { color: var(--color-neutral-600); }
+.fl-path button { padding: 2px 4px; border: 0; border-radius: 3px; background: none; color: var(--color-neutral-400); font: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.fl-path button:hover { background: color-mix(in srgb, var(--color-text) 7%, transparent); } .fl-path button[aria-current="location"] { color: var(--color-text); }
+.fl-trash[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-text); }
+.fl { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(320px, 1fr) minmax(0, 1.3fr); grid-template-rows: minmax(0, 1fr); }
+.fl-side { min-width: 0; padding: 8px 16px 24px 24px; overflow-y: auto; border-right: 1px solid var(--color-divider); }
+.fl-rows { display: flex; flex-direction: column; } .fl-rows[aria-busy="true"] { opacity: .6; } .fl-rows .note { margin: 8px; color: var(--color-neutral-500); }
+.fl-head, .fl-row { display: grid; grid-template-columns: 20px minmax(100px, 1fr) 72px 116px; gap: 10px; align-items: center; padding: 2px 8px; }
+.fl-head { padding: 6px 8px; font-size: 10.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--color-neutral-500); } .fl-head .s, .fl-row .s { text-align: right; }
+.fl-row { min-height: 32px; border: 0; border-radius: 4px; background: none; color: inherit; font: 12px var(--mono); text-align: left; cursor: pointer; }
+.fl-row .icon { color: var(--color-neutral-500); } .fl-row.dir .icon { color: var(--color-neutral-300); }
+.fl-row .n { font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .fl-row .s, .fl-row .m { color: var(--color-neutral-400); white-space: nowrap; }
+.fl-row:hover { background: color-mix(in srgb, var(--color-text) 5%, transparent); }
+.fl-row[aria-current="true"] { background: color-mix(in srgb, var(--agent) 10%, transparent); box-shadow: inset 2px 0 0 var(--agent); }
+.fl-page { min-width: 0; overflow-y: auto; padding: 20px 32px 48px; } .fl-page[aria-busy="true"] { opacity: .6; } .fl-page > .note { color: var(--color-neutral-500); }
+.fl-file { display: flex; flex-direction: column; gap: 12px; }
+.fl-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; } .fl-title .p { font: 500 13px var(--mono); overflow-wrap: anywhere; } .fl-title .s { font: 11.5px var(--mono); color: var(--color-neutral-500); }
+.fl-title .seg { margin-left: auto; }
+.fl-cut { margin: 0; padding: 6px 10px; border-radius: 4px; font-size: 12.5px; background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.fl-toc { max-width: 66ch; border: 1px solid var(--color-divider); border-radius: 6px; font-size: 13px; } .fl-toc summary { padding: 6px 10px; cursor: pointer; color: var(--color-neutral-400); }
+.fl-toc button { display: block; width: 100%; padding: 4px 8px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; } .fl-toc button:hover { color: var(--color-accent); }
+.fl-raw { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; font: 12.5px/1.6 var(--mono); } .fl-raw pre { margin: 0; font: inherit; }
+.fl-raw .no { color: var(--color-neutral-600); text-align: right; user-select: none; } .fl-raw .tx { overflow-x: auto; padding-bottom: 12px; }
+@media (max-width: 860px) { .fl { display: block; overflow-y: auto; } .fl-side { border-right: 0; border-bottom: 1px solid var(--color-divider); padding: 8px 16px; overflow: visible; } .fl-page { overflow: visible; padding: 16px; } }
+
 /* — Her markdown, as /static/reader.js draws it (v5.9 LUMI-382; the window has its own sizes) — */
 .her-md { min-width: 0; max-width: 66ch; font-size: 16px; line-height: 1.7; text-wrap: pretty; overflow-wrap: break-word; }
 .her-md > :first-child { margin-top: 0; } .her-md > :last-child { margin-bottom: 0; }

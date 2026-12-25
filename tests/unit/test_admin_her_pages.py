@@ -1,4 +1,4 @@
-"""v5.9 LUMI-384/385 — the panel's views of what she thinks, writes and draws, in node over the real panel and a real server
+"""v5.9 LUMI-384/385/386 — the panel's views of what she thinks, writes, draws and keeps, in node over the real panel and a real server
 app: what the page asks, what it shows, that her text stays text."""
 
 from __future__ import annotations
@@ -25,7 +25,9 @@ def _her_eval(tmp_path, view, body):
     """The memory views' harness with the reader, the helpers of the other views and a window whose ``open`` is noted."""
     sizes = "".join(m.group(0) + "\n" for m in re.finditer(r"^const (kb|sizeOf) = .*$", _js(), re.M))
     extra = ("const opened = [], window = { open: (...a) => opened.push(a) };\n" + READER.read_text(encoding="utf-8") + sizes
-             + _whole("rhythm") + """
+             + _whole("rhythm") + _whole("hashFor") + """
+const location = { hash: "#/agent/lili/files" }, trail = [location.hash];  // the browser's history: what was stepped through
+const history = { pushState: (s, n, h) => { location.hash = h; trail.push(h); }, replaceState: (s, n, h) => { location.hash = h; trail[trail.length - 1] = h; } };
 const press = async (n) => { n.focus(); n.on.click({ target: n }); await quiet(); };
 const pick = async (input, value) => { input.value = value; input.on.change({ target: input }); await quiet(); };
 N.prototype.remove = function () { const p = this.parent; if (p) p.children.splice(p.children.indexOf(this), 1); };
@@ -303,12 +305,118 @@ def test_the_pictures_leave_the_memory_with_the_view(tmp_path):
     assert got["dev"] == ["dev’s server doesn’t serve this yet It runs an older release.", 0]
 
 
+# --- the Files view ---------------------------------------------------------------------------------------------------
+
+
+FILES = """
+  const rows = () => byClass("fl-row").map((r) => [texts("n", r)[0], texts("s", r)[0], r.attrs["aria-current"]]), row = (name) => byClass("fl-row").find((r) => r.attrs.title === name);
+  const crumbs = () => flv.ui.crumbs.children.filter((c) => c.tag === "button").map((c) => [words(c), c.attrs["aria-current"]]), crumb = (dir) => flv.ui.crumbs.children.find((c) => c.dataset.key === `crumb-${dir}`);
+  const page = () => words(flv.ui.page), link = (text) => all(flv.ui.page).find((x) => x.tag === "button" && words(x) === text), box = () => byClass("lightbox", DIALOGS)[0];
+  const asks = () => calls.slice(n).map((c) => c[1]), hash = () => decodeURIComponent(location.hash);
+  let n = 0;
+  await renderFiles(); await quiet();
+"""
+
+
+def test_a_folder_lists_its_files_and_the_path_walks_back(tmp_path):
+    got = _her_eval(tmp_path, "files", FILES + """
+  Object.assign(out, { calls: asks(), rows: rows(), crumbs: crumbs(), sum: words(flv.ui.sum), page: page(), pressed: flv.ui.trash.attrs["aria-pressed"] });
+  n = calls.length; await press(row("notes")); out.notes = [asks(), rows(), crumbs(), hash(), trail.length];
+  n = calls.length; await press(crumb("")); out.root = [asks(), rows().length, hash(), document.activeElement === crumb("")];
+  n = calls.length; await press(flv.ui.trash); out.trash = [asks(), rows(), flv.ui.trash.attrs["aria-pressed"]];
+  await press(row("2026-11-09")); out.day = [rows(), crumbs().map((c) => c[0]), flv.ui.trash.attrs["aria-pressed"]];
+  await press(flv.ui.trash); out.home = [hash(), flv.ui.trash.attrs["aria-pressed"]];
+""")
+    assert got["calls"] == ["prod/files?path="]
+    names = [r[0] for r in got["rows"]]
+    assert names == [".trash/", "art/", "notes/", *names[3:]] and {"plan.json", "readme.txt"} <= set(names)  # the folders first
+    assert got["rows"][1][1] == "3 items" and got["crumbs"] == [["top folder", "location"]]
+    assert re.match(r"\d+ items · \d+(\.\d+)? (B|KB)$", got["sum"]) and got["page"] == "Choose a file to read it here." and got["pressed"] == "false"
+    asked, notes, crumbs, address, steps = got["notes"]
+    assert asked == ["prod/files?path=notes"] and [r[0] for r in notes] == ["birds.md", "дощ.md"]
+    assert crumbs == [["top folder", "false"], ["notes", "location"]] and address == "#/agent/lili/files?dir=notes" and steps == 2
+    assert got["root"] == [["prod/files?path="], len(names), "#/agent/lili/files", True]
+    assert got["trash"] == [["prod/files?path=.trash"], [["2026-11-09/", "1 item", "false"]], "true"]
+    assert got["day"] == [[["lost.png", got["day"][0][0][1], "false"]], ["top folder", ".trash", "2026-11-09"], "true"]
+    assert got["home"] == ["#/agent/lili/files", "false"]
+
+
+def test_a_note_is_read_and_its_links_stay_inside_her_files(tmp_path):
+    got = _her_eval(tmp_path, "files", FILES + """
+  await press(row("notes")); n = calls.length; await press(row("дощ.md"));
+  Object.assign(out, { asked: asks(), hash: hash(), open: rows(), title: texts("p")[0], heads: all(flv.ui.page).filter((x) => /^h[1-4]$/.test(x.tag)).map(words),
+    toc: byClass("fl-toc").flatMap((x) => all(x).filter((b) => b.tag === "button").map(words)), stranger: !!link("чуже"), text: page().includes("чуже"), tags: page().includes("<b>x</b>"), bold: all(flv.ui.page).some((x) => x.tag === "b"),
+    image: all(flv.ui.page).filter((x) => x.tag === "img").map((x) => x.src), lang: byClass("her-md")[0].attrs.lang });
+  byClass("xopen")[0].on.click(); out.outside = opened;
+  scrolls.length = 0; byClass("fl-toc")[0].children[1].on.click(); out.contents = scrolls.map((x) => x[1]);
+  n = calls.length; scrolls.length = 0; await press(link("птахів")); out.birds = [asks(), hash(), texts("p")[0], scrolls.map((x) => x.slice(1)), rows().find((r) => r[2] === "true")[0], live()];
+  scrolls.length = 0; n = calls.length; await openFile("notes/birds.md", { anchor: "%D0%B4%D0%B0%D0%BB%D1%96" }); out.same = [asks(), scrolls.length];
+  await showPlace(filesFrom(trail.at(-2))); await quiet(); out.back = [texts("p")[0], flv.dir];
+  await press(link("вікно")); out.window = [texts("name", box())[0], texts("kicker", box())[0]]; await key("Escape"); out.focus = words(document.activeElement);
+""")
+    assert got["asked"][0] == "prod/files/text?path=notes/дощ.md" and got["hash"] == "#/agent/lili/files?dir=notes&file=notes/дощ.md"
+    assert got["open"] == [["birds.md", got["open"][0][1], "false"], ["дощ.md", got["open"][1][1], "true"]] and got["title"] == "notes/дощ.md"
+    assert got["heads"] == ["Дощ", "Думки", "Ще", "Кінець"] == got["toc"] and got["lang"] == "uk"
+    assert got["stranger"] is False and got["text"] is True  # a link out of the sandbox is its words alone
+    assert got["tags"] is True and got["bold"] is False and len(got["image"]) == 1 and got["image"][0].startswith("blob:")
+    assert got["outside"] == [["https://rain.org/a", "_blank", "noopener,noreferrer"]] and got["contents"] == ["Дощ"]
+    assert got["birds"] == [["prod/files/text?path=notes/birds.md"], "#/agent/lili/files?dir=notes&file=notes/birds.md", "notes/birds.md", [["Далі", "start"]], "birds.md", 0]
+    assert got["same"] == [[], 1] and got["back"] == ["notes/дощ.md", "notes"]
+    assert got["window"] == ["window.png", "1 of 1"] and got["focus"] == "вікно"
+
+
+def test_raw_lines_other_kinds_and_a_picture_of_the_folder(tmp_path):
+    got = _her_eval(tmp_path, "files", FILES + """
+  await press(row("readme.txt")); out.plain = [texts("no")[0], byClass("tx")[0].textContent, byClass("seg", flv.ui.page).length];
+  await openFile("notes/birds.md"); const mode = (raw) => all(flv.ui.page).find((x) => x.dataset && x.dataset.key === `raw-${raw}`);
+  mode(true).focus(); mode(true).on.change(); out.raw = [byClass("tx")[0].textContent, document.activeElement === mode(true)]; mode(false).on.change(); out.formatted = byClass("her-md").length;
+  n = calls.length; await openEntry({ name: "a.bin", kind: "file", type: "other" }); await quiet(); out.other = [asks(), texts("state-empty")[0]];
+  await openFile("art/night.png"); await quiet(); out.picture = texts("state-empty")[0];
+  await openFile("notes/none.md"); await quiet(); out.none = texts("state-error")[0];
+  const real = api; api = async () => ({ instance: "prod", old: false, error: null, page: { path: "a.md", text: "слово", size: 300000, cut: true, type: "markdown" } });
+  await openFile("a.md"); out.cut = texts("fl-cut")[0]; api = real;
+  await openDir("art"); await quiet(); await press(row("night.png")); out.night = [texts("kicker", box())[0], texts("name", box())[0]]; await key("ArrowRight"); out.next = texts("name", box())[0];
+  await key("Escape"); out.focus = document.activeElement === row("window.png");
+""")
+    assert got["plain"] == ["1 2", "рядок один\nрядок два", 0] and got["raw"] == ["# Птахи\n\n## Далі\n\nвони летять", True] and got["formatted"] == 1
+    assert got["other"][0] == [] and got["other"][1].startswith("This kind of file isn’t shown") and got["picture"].startswith("This kind of file isn’t shown")
+    assert "no such file" in got["none"] and got["cut"] == "The file is 293.0 KB: only its first 256 KB are shown."
+    assert got["night"] == ["2 of 3", "night.png"] and got["next"] == "window.png" and got["focus"] is True
+
+
+def test_the_address_opens_the_place_and_an_instance_has_its_own(tmp_path):
+    got = _her_eval(tmp_path, "files", """
+  setPlace(filesFrom("#/agent/lili/files?dir=notes&file=notes%2Fbirds.md"));
+""" + FILES + """
+  out.linked = [asks().sort(), rows().length, texts("p")[0], filesQuery("files") === "?dir=notes&file=notes%2Fbirds.md", filesQuery("state")];
+  let open; GATE = new Promise((r) => { open = r; });
+  const late = openDir("art"), wanted = openDir(""); GATE = null; open(); await Promise.all([late, wanted]); await quiet(); out.late = [flv.dir, crumbs().length, !!row("notes")];
+  await showPlace({ dir: "nowhere", file: "" }); await quiet(); out.nowhere = [texts("state-error")[0], page()];
+  await openDir("notes"); await openPictures("art/window.png"); await showPlace({ dir: "", file: "" }); await quiet(); out.shut = !!box();
+  await openDir("notes"); state.instance = "dev"; await renderFiles(); await quiet(); out.dev = [flv.dir, rdv.path, location.hash, texts("state-empty")[0]];
+""")
+    assert got["linked"] == [["prod/files/text?path=notes/birds.md", "prod/files?path=notes"], 2, "notes/birds.md", True, ""]
+    assert got["late"] == ["", 1, True]
+    assert "no such folder" in got["nowhere"][0] and got["nowhere"][1] == "Choose a file to read it here."
+    assert got["shut"] is False  # a step of the history closes the open picture
+    assert got["dev"] == ["", "", "#/agent/lili/files", "dev’s server doesn’t serve this yet It runs an older release."]
+
+
+def test_the_address_of_a_file_is_applied_and_kept():
+    from tests.unit.test_admin_static import _whole as whole
+
+    assert "filesQuery(def.id)" in whole("go")
+    assert "if (state.view === \"files\") showPlace(to); else setPlace(to);" in whole("applyHash")
+    assert "setPlace(filesFrom(location.hash))" in whole("enterApp")
+    assert "leavePictures(def.id);" in whole("renderView")
+
+
 def test_the_views_are_in_the_rail_and_every_icon_exists():
     js, html = _js(), (STATIC / "index.html").read_text(encoding="utf-8")
     nav, icons = js[js.index("const NAV = {"):js.index("const BODY")], (STATIC / "icons.js").read_text(encoding="utf-8")
     her = nav[nav.index("nav.groups.her"):nav.index("nav.groups.memory")]
     names = re.findall(r'id: "(\w+)", label: "nav\.views\.\w+", icon: "([a-z-]+)", section: "(\w+)" }', her)
-    assert [n[0] for n in names] == ["state", "history", "thoughts", "gallery", "journal"]
+    assert [n[0] for n in names] == ["state", "history", "thoughts", "gallery", "journal", "files"]
     kinds = js[js.index("const THOUGHT_ICONS = {"):js.index("};", js.index("const THOUGHT_ICONS = {"))]
     for name in {n[1] for n in names} | set(re.findall(r': "([a-z-]+)"', kinds)):
         assert f'"{name}": "M' in icons, name

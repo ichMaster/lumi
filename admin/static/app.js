@@ -95,7 +95,8 @@ const NAV = {
       { id: "history", label: "nav.views.history", icon: "chats-teardrop", section: "talk" },
       { id: "thoughts", label: "nav.views.thoughts", icon: "cloud", section: "thoughts" },
       { id: "gallery", label: "nav.views.gallery", icon: "images-square", section: "gallery" },
-      { id: "journal", label: "nav.views.journal", icon: "book-open-text", section: "journal" }] },
+      { id: "journal", label: "nav.views.journal", icon: "book-open-text", section: "journal" },
+      { id: "files", label: "nav.views.files", icon: "folder-simple", section: "files" }] },
     { name: "nav.groups.memory", items: [
       { id: "summaries", label: "nav.views.summaries", icon: "stack", section: "summaries" },
       { id: "facts", label: "nav.views.facts", icon: "list-bullets", section: "facts" }] },
@@ -475,7 +476,7 @@ function go(view, { push = true } = {}) {
   state.picker = false;
   savePrefs();
   const h = hashFor(def.id, areaOf(def.id), state.agent) + incidentQuery(def.id)
-    + (def.id === "logs" ? logQuery(logv) : "") + alertQuery(def.id) + (def.id === "audit" ? auditQuery(auv.f) : "");
+    + (def.id === "logs" ? logQuery(logv) : "") + alertQuery(def.id) + (def.id === "audit" ? auditQuery(auv.f) : "") + filesQuery(def.id);
   if (location.hash !== h) {
     try { push ? history.pushState(null, "", h) : history.replaceState(null, "", h); } catch (e) { location.hash = h; }
   }
@@ -513,6 +514,10 @@ function applyHash() {
     if (changed || !auv.f) auv.f = f;
     if (changed && state.view === "audit") renderView(true);
   }
+  if (target && target.view === "files") {  // v5.9: the folder and the open file
+    const to = filesFrom(location.hash);
+    if (state.view === "files") showPlace(to); else setPlace(to);
+  }
   if (target && target.view !== state.view) go(target.view, { push: false });
 }
 
@@ -541,7 +546,8 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
                 prompt: renderPrompt, state: renderState, history: renderTalk, summaries: renderSummaries,
-                facts: renderFacts, thoughts: renderThoughts, gallery: renderGallery, journal: renderJournal };
+                facts: renderFacts, thoughts: renderThoughts, gallery: renderGallery, journal: renderJournal,
+                files: renderFiles };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -4051,6 +4057,21 @@ function keepFocus(root, draw) {
   if (next) next.focus({ preventScroll: true });
 }
 
+// One answer of an instance's route for the view whose state is `v` (its `seq` and `instance`): what the server says, { error }
+// in words, or { stop } when nobody waits for it any more — another question, another instance, a sign-out.
+async function askHer(v, path, params) {
+  const seq = v.seq, name = v.instance, query = params ? String(params) : "";
+  const late = () => seq !== v.seq || name !== state.instance;
+  try {
+    const data = await api(`/api/agents/${state.agent}/${name}/${path}${query ? `?${query}` : ""}`);
+    if (late()) return { stop: true };
+    if (data.old || data.page) return data;
+    return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
+  } catch (e) {
+    return e.message === "401" || late() ? { stop: true } : { error: e.message, status: e.status };  // a refusal in the server's words
+  }
+}
+
 // --- the State view (v5.7 LUMI-374, design/v5/handoff/prototype/State.dc.html) -------------------------------------------
 // Her day on one instance (/api/agents/<agent>/<instance>/state — what the window's State shows at the same moment): the
 // mood with its theme and reading, her last reply, the biorhythms with the hormonal cycle, the closeness; the needs and
@@ -4645,24 +4666,11 @@ function drawSummaries({ keep = false } = {}) {
   pane.scrollTop = keep ? top : 0;
 }
 
-async function askSummaries(before) {  // one page, or { stop } when nobody waits for it any more
-  const seq = sumv.seq, name = sumv.instance;
-  const late = () => seq !== sumv.seq || name !== state.instance;
-  try {
-    const data = await api(`/api/agents/${state.agent}/${name}/summaries?${sumParams(before)}`);
-    if (late()) return { stop: true };
-    if (data.old || data.page) return data;
-    return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
-  } catch (e) {
-    return e.message === "401" || late() ? { stop: true } : { error: e.message };  // a refused question in the server's words
-  }
-}
-
 async function loadSummaries() {  // the first page of the question the toolbar asks
   sumv.seq += 1;
   Object.assign(sumv, { phase: "loading", busy: false });
   sumv.ui.list.setAttribute("aria-busy", "true");
-  const got = await askSummaries();
+  const got = await askHer(sumv, "summaries", sumParams());
   if (got.stop) return;
   const page = got.page || { items: [], next: null, counts: null };
   Object.assign(sumv, { items: page.items, next: page.next, counts: page.counts, open: new Map(),
@@ -4674,7 +4682,7 @@ async function loadSummariesEarlier() {
   if (sumv.busy || !sumv.next || sumv.phase !== "ok") return;
   const seq = sumv.seq;
   sumv.busy = true;
-  const got = await askSummaries(sumv.next);
+  const got = await askHer(sumv, "summaries", sumParams(sumv.next));
   if (seq !== sumv.seq) return;
   sumv.busy = false;
   if (got.stop) return;
@@ -4823,19 +4831,6 @@ function drawFacts({ keep = false } = {}) {
   pane.scrollTop = keep ? top : 0;
 }
 
-async function askFacts(params) {  // one page, or { stop } when nobody waits for it any more
-  const seq = fcv.seq, name = fcv.instance;
-  const late = () => seq !== fcv.seq || name !== state.instance;
-  try {
-    const data = await api(`/api/agents/${state.agent}/${name}/facts?${params}`);
-    if (late()) return { stop: true };
-    if (data.old || data.page) return data;
-    return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
-  } catch (e) {
-    return e.message === "401" || late() ? { stop: true } : { error: e.message };
-  }
-}
-
 function takeFacts(page, items) {
   Object.assign(fcv, { items, next: page.next, counts: page.counts, matches: page.matches, embedder: page.embedder });
 }
@@ -4844,7 +4839,7 @@ async function loadFacts() {  // the first page of the question the toolbar asks
   fcv.seq += 1;
   Object.assign(fcv, { phase: "loading", busy: false });
   fcv.ui.list.setAttribute("aria-busy", "true");
-  const got = await askFacts(factParams());
+  const got = await askHer(fcv, "facts", factParams());
   if (got.stop) return;
   if (got.page) takeFacts(got.page, got.page.items); else Object.assign(fcv, { items: [], next: null, counts: null });
   Object.assign(fcv, { phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
@@ -4855,7 +4850,7 @@ async function loadMoreFacts() {
   if (fcv.busy || !fcv.next || fcv.phase !== "ok") return;
   const seq = fcv.seq;
   fcv.busy = true;
-  const got = await askFacts(factParams(fcv.next));
+  const got = await askHer(fcv, "facts", factParams(fcv.next));
   if (seq !== fcv.seq) return;
   fcv.busy = false;
   if (got.stop) return;
@@ -4871,7 +4866,7 @@ async function rereadFacts() {  // the list again, as long as it was, the place 
   fcv.busy = false;
   let items = [], page = null;
   do {
-    const got = await askFacts(factParams(page && page.next, Math.min(FACT_READ_MAX, Math.max(wanted - items.length, 50))));
+    const got = await askHer(fcv, "facts", factParams(page && page.next, Math.min(FACT_READ_MAX, Math.max(wanted - items.length, 50))));
     if (got.stop) return;
     if (!got.page) { showToast(got.error || t("summaries.old", { instance: fcv.instance }), "bad"); return; }
     page = got.page;
@@ -4887,7 +4882,7 @@ async function remarkPrompt() {  // a core fact over the cap changed: another on
   let next = null;
   do {
     const limit = Math.min(FACT_READ_MAX, Math.max(fcv.counts.in_prompt, 1));
-    const got = await askFacts(new URLSearchParams({ show: "core", limit, ...(next ? { before: next } : {}) }));
+    const got = await askHer(fcv, "facts", new URLSearchParams({ show: "core", limit, ...(next ? { before: next } : {}) }));
     if (got.stop || mine !== fcv.marking) return;
     if (!got.page) { showToast(got.error || t("summaries.old", { instance: fcv.instance }), "bad"); return; }
     got.page.items.forEach((f) => { if (f.in_prompt) held.add(f.text); });
@@ -5066,19 +5061,6 @@ async function renderFacts() {
 }
 
 // --- her: what the four views of v5.9 share -----------------------------------------------------------------------------------
-async function askHer(v, path, params) {  // one answer of an instance's route, or { stop } when nobody waits for it any more
-  const seq = v.seq, name = v.instance, query = params ? String(params) : "";
-  const late = () => seq !== v.seq || name !== state.instance;
-  try {
-    const data = await api(`/api/agents/${state.agent}/${name}/${path}${query ? `?${query}` : ""}`);
-    if (late()) return { stop: true };
-    if (data.old || data.page) return data;
-    return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
-  } catch (e) {
-    return e.message === "401" || late() ? { stop: true } : { error: e.message };  // a refusal in the server's words
-  }
-}
-
 function herOld(iconName, name) { return emptyState(iconName, t("her.old", { instance: name }), t("her.oldSub")); }
 
 function againButton(onclick) {
@@ -5372,6 +5354,7 @@ let lightbox = null;  // closes the open picture
 
 function leavePictures(view) {  // another view is drawn: an open picture closes, what the last view held is given back
   if (lightbox) lightbox();
+  if (view !== "files") rdv.pictures.clear();
   if (view === "gallery") return;
   gav.thumbs.clear();
   if (gav.watch) gav.watch.disconnect();
@@ -5390,7 +5373,7 @@ function pictureFacts(item) {  // [label, value] of one picture: what is known; 
   const row = (key, value) => { if (value) rows.push([t(`gallery.${key}`), value]); };
   row("size", item.size == null ? "" : fileSize(item.size));
   row("pixels", item.width && item.height ? `${item.width} × ${item.height}` : "");
-  row("made", minuteOf(item.ts || item.modified));
+  row(item.ts ? "made" : "modified", minuteOf(item.ts || item.modified));
   if (item.recorded !== undefined) {
     row("model", item.made ? item.made.model : dash);
     row("origin", item.made ? [item.made.origin, channelLabel(item.made.channel)].filter(Boolean).join(" · ") : "");
@@ -5613,6 +5596,209 @@ async function renderGallery() {
   Object.assign(gav, { instance: state.instance, items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, since: null, phase: "loading" });
   galleryFrame();
   await loadGallery();
+}
+
+// --- the Files view (v5.9 LUMI-386, design/v5/handoff/prototype/Files.dc.html) ------------------------------------------------
+// Her sandbox on one instance: a folder (/api/agents/<agent>/<instance>/files) and beside it one text file in the reader
+// (…/files/text) — her markdown through /static/reader.js, or its raw lines. A link to her other file opens here, only
+// inside her sandbox; a picture opens large. What is open stands in the address (?dir=…&file=…), so the browser's Back and
+// Forward go through it. Read-only.
+const TRASH = ".trash";  // where the window's actions move a file (v4.5)
+const OUTLINE_FROM = 4;  // headings: a longer text lists its contents
+const flv = { instance: null, dir: "", entries: [], truncated: false, missing: false, phase: "loading", error: "", seq: 0, ui: null };
+const rdv = { instance: null, path: "", doc: null, kind: "", raw: false, anchor: "", heads: [], phase: "none", error: "", seq: 0, pictures: pictureStore() };
+
+function parentOf(path) { return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""; }
+
+function inFolder(dir, name) { return dir ? `${dir}/${name}` : name; }
+
+function filesQuery(view) {  // the address keeps the folder and the open file
+  if (view !== "files") return "";
+  const p = new URLSearchParams();
+  if (flv.dir) p.set("dir", flv.dir);
+  if (rdv.path) p.set("file", rdv.path);
+  return String(p) ? `?${p}` : "";
+}
+
+function filesFrom(hash) {
+  const p = new URLSearchParams(String(hash || "").split("?")[1] || "");
+  return { dir: p.get("dir") || "", file: p.get("file") || "" };
+}
+
+function keepPlace() {  // a step of the browser's history
+  const h = hashFor("files", "agent", state.agent) + filesQuery("files");
+  if (location.hash !== h) history.pushState(null, "", h);
+}
+
+function setPlace({ dir, file }) {  // → [the folder is another one, the file is]
+  const changed = [dir !== flv.dir, file !== rdv.path];
+  flv.dir = dir;
+  if (changed[1]) Object.assign(rdv, { path: file, anchor: "", kind: "" });
+  return changed;
+}
+
+async function showPlace(to) {  // Back, Forward, a link: what the address says
+  if (lightbox) lightbox();
+  const [dir, file] = setPlace(to);
+  if (file && !dir) drawFolder({ keep: true });  // the open file's row
+  await Promise.all([dir ? loadFolder() : null, file ? loadFile() : null]);
+}
+
+function openDir(dir) {
+  flv.dir = dir;
+  keepPlace();
+  return loadFolder();
+}
+
+function openFile(path, { kind = "", anchor = "" } = {}) {
+  if (path === rdv.path && rdv.phase === "ok") {  // it is open: the link goes to its heading
+    if (anchor) jumpTo(anchor);
+    return Promise.resolve();
+  }
+  Object.assign(rdv, { path, kind, anchor });
+  keepPlace();
+  drawFolder({ keep: true });
+  return loadFile();
+}
+
+function openEntry(e) {
+  const path = inFolder(flv.dir, e.name);
+  if (e.kind === "dir") return openDir(path);
+  if (e.type === "image") return openPictures(path);
+  return openFile(path, { kind: e.type });
+}
+
+function openPictures(path) {  // a picture of the folder listed goes with the folder's others, any other one alone
+  const dir = flv.dir, here = flv.phase === "ok" ? flv.entries.filter((e) => e.type === "image").map((e) => ({ path: inFolder(dir, e.name), size: e.size, modified: e.modified })) : [];
+  const items = here.some((x) => x.path === path) ? here : [{ path }], from = document.activeElement;
+  openLightbox({ instance: flv.instance, items: () => items, at: items.findIndex((x) => x.path === path), total: () => items.length, more: null, thumb: null, since: null,
+                 back: (x) => [...flv.ui.rows.querySelectorAll("[data-key]")].find((n) => n.dataset.key === x.path && items === here) || from });
+}
+
+function jumpTo(slug) {
+  let want = slug;
+  try { want = decodeURIComponent(slug); } catch (e) { /* as it is written */ }
+  const head = rdv.heads.find((h) => h.slug === want) || rdv.heads.find((h) => h.slug === slugOf(want));
+  if (head) head.node.scrollIntoView({ block: "start" });
+}
+
+function fileHost() {
+  const name = rdv.instance;
+  return readerHost({ jump: jumpTo, picture: (path) => rdv.pictures.url(name, "files/raw", path),
+                      open: (path, isDir, anchor) => (isDir ? openDir(path) : PICTURE_EXT.test(path) ? openPictures(path) : openFile(path, { anchor: anchor || "" })) });
+}
+
+function folderRow(e) {
+  const dir = e.kind === "dir", path = inFolder(flv.dir, e.name);
+  const name = dir ? "folder-simple" : e.type === "image" ? "image" : e.type === "text" ? "file-text" : "file";
+  return el("button", { class: `fl-row ${dir ? "dir" : ""}`.trim(), type: "button", "data-key": path, "aria-current": String(path === rdv.path), title: e.name, onclick: () => openEntry(e) },
+    icon(name, 15), el("span", { class: "n" }, dir ? `${e.name}/` : e.name), el("span", { class: "s" }, dir ? (e.count == null ? "" : plural("files.items", e.count, { n: count(e.count) })) : fileSize(e.size)),
+    el("span", { class: "m" }, minuteOf(e.modified)));
+}
+
+function drawPath() {
+  const { crumbs, sum, trash } = flv.ui, parts = flv.dir ? flv.dir.split("/") : [];
+  const crumb = (label, dir, last) => el("button", { type: "button", "data-key": `crumb-${dir}`, "aria-current": last ? "location" : "false", onclick: () => openDir(dir) }, label);
+  keepFocus(crumbs, () => crumbs.replaceChildren(icon("folder-simple", 14), crumb(t("files.root"), "", !parts.length),
+    ...parts.flatMap((name, i) => [el("span", { class: "sep" }, "/"), crumb(name, parts.slice(0, i + 1).join("/"), i === parts.length - 1)])));
+  const files = flv.entries.filter((e) => e.kind !== "dir");
+  sum.replaceChildren(flv.phase !== "ok" ? "" : [plural("files.items", flv.entries.length, { n: count(flv.entries.length) }), files.length ? fileSize(files.reduce((n, e) => n + e.size, 0)) : ""].filter(Boolean).join(" · "));
+  trash.setAttribute("aria-pressed", String(parts[0] === TRASH));
+}
+
+function drawFolder({ keep = false } = {}) {
+  if (!flv.ui || state.view !== "files" || flv.instance !== state.instance) return;
+  const { rows, side } = flv.ui, top = side.scrollTop;
+  rows.removeAttribute("aria-busy");
+  drawPath();
+  const say = (name, title, sub) => rows.replaceChildren(emptyState(name, title, sub));
+  if (flv.phase === "old") { rows.replaceChildren(herOld("folder-simple", flv.instance)); return; }
+  if (flv.phase === "error") {
+    if (flv.dir === TRASH && flv.missing) say("trash", t("files.emptyTrash"), t("files.emptyTrashSub", { instance: flv.instance }));
+    else rows.replaceChildren(errorState(folderName(flv.dir), flv.error));
+    return;
+  }
+  if (!flv.entries.length) { say("folder-simple", t("files.empty"), t("files.emptySub")); return; }
+  keepFocus(rows, () => rows.replaceChildren(el("div", { class: "fl-head", "aria-hidden": "true" }, el("span", {}), ["name", "size", "modified"].map((k) => el("span", { class: k[0] }, t(`files.${k}`)))),
+    ...flv.entries.map(folderRow), flv.truncated ? el("p", { class: "note" }, t("files.truncated", { n: count(flv.entries.length) })) : ""));
+  side.scrollTop = keep ? top : 0;
+}
+
+async function loadFolder() {
+  flv.seq += 1;
+  flv.phase = "loading";
+  flv.ui.rows.setAttribute("aria-busy", "true");
+  drawPath();
+  const got = await askHer(flv, "files", new URLSearchParams({ path: flv.dir }));
+  if (got.stop) return;
+  const page = got.page || { entries: [], truncated: false };
+  Object.assign(flv, { entries: page.entries, truncated: page.truncated, missing: got.status === 404, phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
+  drawFolder();
+}
+
+function rawText(text) {  // the lines as they are, with their numbers
+  const lines = text.split("\n");
+  if (lines.length > 1 && !lines[lines.length - 1]) lines.pop();  // the last line's end starts no line
+  return el("div", { class: "fl-raw" }, el("pre", { class: "no", "aria-hidden": "true" }, lines.map((_, i) => i + 1).join("\n")), el("pre", { class: "tx", lang: "uk" }, lines.join("\n")));
+}
+
+function fileBody(doc) {
+  if (doc.type !== "markdown" || rdv.raw) { rdv.heads = []; return [rawText(doc.text)]; }
+  const { blocks, heads } = readerBlocks(fileHost(), doc.text, parentOf(doc.path));
+  rdv.heads = heads;
+  const least = Math.min(...heads.map((h) => h.n));
+  return [heads.length < OUTLINE_FROM ? "" : el("details", { class: "fl-toc" }, el("summary", {}, t("files.contents", { n: heads.length })),
+            heads.map((h) => el("button", { type: "button", lang: "uk", style: `padding-left:${8 + (h.n - least) * 14}px`, onclick: () => h.node.scrollIntoView({ block: "start" }) }, h.text))),
+          el("div", { class: "her-md", lang: "uk" }, blocks)];
+}
+
+function drawFile() {
+  if (!flv.ui || state.view !== "files" || rdv.instance !== state.instance) return;
+  const { page } = flv.ui, doc = rdv.doc;
+  rdv.pictures.clear();
+  page.removeAttribute("aria-busy");
+  if (rdv.phase === "none") { page.replaceChildren(el("p", { class: "note" }, t("files.choose"))); return; }
+  const mode = (raw) => el("label", { class: "seg-opt" }, el("input", { type: "radio", name: "file-mode", checked: rdv.raw === raw ? "" : null, "data-key": `raw-${raw}`, onchange: () => { rdv.raw = raw; drawFile(); } }), t(raw ? "files.raw" : "files.formatted"));
+  const head = el("div", { class: "fl-title" }, el("span", { class: "p" }, rdv.path), doc ? el("span", { class: "s" }, fileSize(doc.size)) : "",
+    doc && doc.type === "markdown" ? el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("files.mode") }, mode(false), mode(true)) : "");
+  const body = rdv.phase === "other" ? [emptyState("file", t("files.notShown"), t("files.notShownSub"))]
+    : rdv.phase === "error" ? [errorState(nameOf(rdv.path), rdv.error)] : fileBody(doc);
+  keepFocus(page, () => page.replaceChildren(el("article", { class: "fl-file" }, head,
+    doc && doc.cut ? el("p", { class: "fl-cut" }, t("files.cut", { size: fileSize(doc.size) })) : "", ...body)));
+}
+
+async function loadFile() {
+  rdv.seq += 1;
+  rdv.instance = state.instance;
+  const { page } = flv.ui, draw = (patch) => { Object.assign(rdv, { doc: null, error: "" }, patch); drawFile(); page.scrollTop = 0; };
+  if (!rdv.path) { draw({ phase: "none" }); return; }
+  if (rdv.kind === "other") { draw({ phase: "other" }); return; }
+  page.setAttribute("aria-busy", "true");
+  const got = await askHer(rdv, "files/text", new URLSearchParams({ path: rdv.path }));
+  if (got.stop) return;
+  if (!got.page) { draw(got.status === 415 ? { phase: "other" } : { phase: "error", error: got.error || t("her.old", { instance: rdv.instance }) }); return; }
+  draw({ phase: "ok", doc: got.page });
+  if (rdv.anchor) jumpTo(rdv.anchor);
+  rdv.anchor = "";
+}
+
+function filesFrame() {
+  const crumbs = el("nav", { class: "fl-path", "aria-label": t("files.path") }), sum = el("span", { class: "th-total", role: "status" });
+  const trash = el("button", { class: "btn btn-secondary fl-trash", type: "button", onclick: () => openDir(flv.dir.split("/")[0] === TRASH ? "" : TRASH) }, icon("trash", 13), t("files.trash"));
+  const rows = el("div", { class: "fl-rows" }, loadingState(t("nav.views.files"), flv.instance)), side = el("div", { class: "fl-side" }, rows), page = el("div", { class: "fl-page" });
+  flv.ui = { crumbs, sum, trash, rows, side, page };
+  $("#files").replaceChildren(el("div", { class: "tk-bar" }, crumbs, sum, el("div", { class: "tk-jump" }, trash, againButton(() => Promise.all([loadFolder(), loadFile()])))), el("div", { class: "fl" }, side, page));
+}
+
+async function renderFiles() {
+  if (flv.instance && flv.instance !== state.instance) {  // the other instance has files of its own
+    Object.assign(flv, { dir: "" });
+    Object.assign(rdv, { path: "", kind: "", anchor: "" });
+    history.replaceState(null, "", hashFor("files", "agent", state.agent));
+  }
+  Object.assign(flv, { instance: state.instance, entries: [], truncated: false });
+  filesFrame();
+  await Promise.all([loadFolder(), loadFile()]);
 }
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------
@@ -6805,6 +6991,7 @@ async function enterApp() {
   if (state.view === "incidents") state.incident = hashId(location.hash);
   if (target && target.view === "logs") Object.assign(logv, logFilters(location.hash));
   if (target && target.view === "alerts") alv.open = ruleHashId(location.hash);  // v5.3: a rule's link opens it
+  if (target && target.view === "files") setPlace(filesFrom(location.hash));
   try { await refreshData(); } catch (e) { if (e.message === "401") return; }
   clearInterval(ticker);
   ticker = setInterval(tick, REFRESH_MS);
