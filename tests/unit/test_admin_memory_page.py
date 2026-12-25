@@ -75,7 +75,10 @@ const count = (n) => n == null ? "—" : String(n), agentName = () => "Lili", lo
 const showToast = (m, tone) => toasts.push(tone ? [m, tone] : [m]), loadingState = () => el("div", { class: "state-loading" });
 let LIMIT = 0, GATE = null, BUSY = 0, LOST = false, dialogOpen = false, dialogClose = null;
 const refused = (status, detail) => ({ ok: false, status, json: async () => ({ detail }) });
-const over = globalThis.fetch;
+const over = async (...asked) => {  // an answer is here when its body is: on Linux it comes well after the headers
+  const got = await globalThis.fetch(...asked), body = await got.text();
+  return { ok: got.ok, status: got.status, json: async () => JSON.parse(body) };
+};
 let flying = 0;  // the requests on their way
 const fetch = async (path, o = {}) => {
   flying += 1;
