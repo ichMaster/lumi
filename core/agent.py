@@ -63,6 +63,15 @@ from core.cycle import CyclePhase, cycle_detail, format_cycle, menstrual_phase, 
 from core.deidentify import deidentify, personal_terms, topic_words
 from core.embedder import Embedder
 from core.emotion import DEFAULT_EMOTION, DEFAULT_INTENSITY, Emotion, EmotionState, validate
+from core.facts_view import (
+    FACTS_PAGE,
+    FactChange,
+    change_facts,
+    fact_view,
+    facts_counts,
+    facts_page,
+    prompt_facts,
+)
 from core.history import HISTORY_PAGE_MAX, history_page
 from core.images import is_image_block
 from core.intent import validate_intent
@@ -1587,9 +1596,45 @@ class Core:
         return summaries_page(
             summaries=repo.summaries_since(uid, ""), digests=[d for sid in spans if (d := repo.get_digest(sid)) is not None],
             spans=spans, days=repo.day_summaries_since(uid, ""), weeks=repo.week_summaries_since(uid, ""),
-            facts_digest=repo.get_facts_digest(uid), facts_count=sum(not f.obsolete for f in repo.facts(uid)),
+            facts_digest=repo.get_facts_digest(uid), facts=repo.facts(uid),
             room=room() if callable(room) else (), now=self._clock(), tiers=tiers, since=since, until=until, query=query,
             before=before, limit=limit)
+
+    # --- v5.8 LUMI-377: the facts about this user, read and corrected (core/facts_view.py) ------------------------------
+    def facts_page(self, *, show: str = "all", obsolete: bool = False, query: str = "", before: str | None = None,
+                   limit: int = FACTS_PAGE) -> dict:
+        """One page of this user's facts (:func:`core.facts_view.facts_page`), each saying whether her prompt holds it.
+        Read-only: no turn lock, no model call."""
+        page = facts_page(self._repo.facts(self._user_id), core_max=self._facts_core_max, show=show, obsolete=obsolete,
+                          query=query, before=before, limit=limit)
+        if not self._facts_enabled:  # memory.facts off: no fact reaches her prompt
+            page["counts"]["in_prompt"] = 0
+            page["items"] = [i | {"in_prompt": False} for i in page["items"]]
+        return page
+
+    def edit_fact(self, action: str, *, fact: str | None = None, text: str | None = None, confidence: float | None = None,
+                  core: bool | None = None) -> FactChange:
+        """One correction of this user's facts (:func:`core.facts_view.change_facts`), written once; nothing is ever
+        deleted. The server holds the turn lock around it. Its recall vector is :meth:`index_fact`'s, after the lock."""
+        now = self._clock().isoformat(timespec="seconds")
+        return self._repo.edit_facts(self._user_id, lambda facts: change_facts(
+            facts, action, user_id=self._user_id, now=now, fact=fact, text=text, confidence=confidence, core=core))
+
+    def fact_answer(self, change: FactChange) -> dict:
+        """A correction as the route answers it: ``{before, after, counts}`` (``before`` ``None`` for a new fact)."""
+        facts = self._repo.facts(self._user_id)
+        inside = {f.fact for f in prompt_facts(facts, self._facts_core_max)} if self._facts_enabled else set()
+        view = {name: fact_view(f, in_prompt=not f.obsolete and f.fact in inside) if f is not None else None
+                for name, f in (("before", change.before), ("after", change.after))}
+        return view | {"counts": facts_counts(facts, self._facts_core_max) | ({} if self._facts_enabled else {"in_prompt": 0})}
+
+    def index_fact(self, fact: LongTermFact) -> None:
+        """The recall vector of a fact that became current, unless there is one (best-effort: a failure is logged, and the
+        next start's backfill embeds it). A cloud embedder is a paid call, so never under the turn lock."""
+        if not self._recall_enabled or self._embedder is None or fact.obsolete:
+            return
+        if not self._repo.has_vector(self._user_id, fact_vector_id(fact.user_id, fact.fact)):
+            self._index_facts([fact])
 
     def run_directive(
         self,
@@ -1774,11 +1819,7 @@ class Core:
         # Long-term facts: the `## Про Віталія` static section is the skill-curated identity-core, capped
         # by LUMI_FACTS_CORE_MAX (0 → all core). Master switch LUMI_FACTS: off → no section at all. The
         # episodic tail (non-core facts) is reachable via recall(scope=facts) and the per-turn fact-RAG.
-        if self._facts_enabled:
-            core_facts = [f.fact for f in self._repo.facts(self._user_id) if f.core and not f.obsolete]
-            facts = core_facts[: self._facts_core_max] if self._facts_core_max > 0 else core_facts
-        else:
-            facts = []
+        facts = [f.fact for f in prompt_facts(self._repo.facts(self._user_id), self._facts_core_max)] if self._facts_enabled else []
         digest = self._repo.get_digest(session.id)
         # v0.10: inject the active relationship level's authored block (warmth/openness, never
         # competence). The persisted level is the prior turn's (a fresh user sits at the default).
@@ -3432,7 +3473,8 @@ class Core:
             hits = [(s, r) for (s, r) in hits if r.ts[:10] >= after]
         # v0.36: drop obsolete facts — excluded from every fact path (recall tool + auto fact-RAG).
         if any(r.kind == "fact" for _s, r in hits):
-            stale = {f.fact for f in self._repo.facts(self._user_id) if f.obsolete}
+            facts = self._repo.facts(self._user_id)
+            stale = {f.fact for f in facts if f.obsolete} - {f.fact for f in facts if not f.obsolete}
             if stale:
                 hits = [(s, r) for (s, r) in hits if not (r.kind == "fact" and r.text in stale)]
         return hits[:k]

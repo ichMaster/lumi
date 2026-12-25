@@ -19,7 +19,14 @@ from datetime import datetime, timedelta, tzinfo
 from typing import Any
 
 from core.history import _checked_day, _instant, _key
-from core.repository import DaySummary, FactsDigest, SessionDigest, ShortSummary, WeekSummary
+from core.repository import (
+    DaySummary,
+    FactsDigest,
+    LongTermFact,
+    SessionDigest,
+    ShortSummary,
+    WeekSummary,
+)
 
 SUMMARIES_PAGE_MAX = 100  # entries a page holds
 SUMMARIES_PAGE = 50  # … unless the client asks for another number
@@ -53,7 +60,8 @@ def _week_end(monday: str) -> str:
 
 def summaries_page(*, summaries: Sequence[ShortSummary] = (), digests: Iterable[SessionDigest] = (),
                    spans: Mapping[str, tuple[str, str, int]] | None = None, days: Iterable[DaySummary] = (),
-                   weeks: Iterable[WeekSummary] = (), facts_digest: FactsDigest | None = None, facts_count: int = 0,
+                   weeks: Iterable[WeekSummary] = (), facts_digest: FactsDigest | None = None,
+                   facts: Sequence[LongTermFact] = (),
                    room: Iterable[Mapping[str, Any]] = (), now: datetime, tiers: Sequence[str] = (),
                    since: str | None = None, until: str | None = None, query: str = "", before: str | None = None,
                    limit: int = SUMMARIES_PAGE, zone: tzinfo | None = None) -> dict[str, Any]:
@@ -65,7 +73,7 @@ def summaries_page(*, summaries: Sequence[ShortSummary] = (), digests: Iterable[
         ``covers`` their count; ``gist`` the one line, ``text`` the detailed summary;
       - ``digest`` — the running digest of a long session: ``covers`` its ``n`` oldest messages ``of`` all;
       - ``day`` / ``week`` — ``from`` / ``to`` the days, ``covers`` the sessions;
-      - ``facts`` — the facts digest: ``covers`` the facts; ``stale`` when their number has changed since;
+      - ``facts`` — the facts digest: ``covers`` the facts; ``stale`` when they have changed since;
       - ``room`` — the Agora room's own (``about``: ``session``, the running digest of a room session with its lines and
         voices, or ``day``, a room day in a sentence or two); never ``written`` — the room keeps no such time.
 
@@ -127,7 +135,8 @@ def summaries_page(*, summaries: Sequence[ShortSummary] = (), digests: Iterable[
             covers={"n": w.count, "unit": "sessions"}, written=local(w.ts))
     if facts_digest is not None and facts_digest.summary.strip():
         add("facts", 0, start=None, end=None, text=facts_digest.summary, covers={"n": facts_digest.count, "unit": "facts"},
-            written=local(facts_digest.ts), stale=facts_digest.count != facts_count)
+            written=local(facts_digest.ts), stale=facts_digest.count != sum(not f.obsolete for f in facts)
+            or any(_instant(f.obsolete_ts or f.ts) > _instant(facts_digest.ts) for f in facts))
     for n, r in enumerate(room):
         timed = r.get("first") and r.get("last")
         add("room", n, start=local(r["first"]) if timed else r["day"], end=local(r["last"]) if timed else r["day"],

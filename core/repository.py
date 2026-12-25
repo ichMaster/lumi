@@ -13,9 +13,12 @@ match ARCHITECTURE §Data model minus that field.
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Protocol, runtime_checkable
+from typing import Protocol, TypeVar, runtime_checkable
+
+_T = TypeVar("_T")
 
 # Who authored a turn. (ARCHITECTURE §Data model: role: "user" | "lili".)
 ROLES = ("user", "lili")
@@ -168,6 +171,10 @@ class LongTermFact:
     ts: str
     core: bool = False
     obsolete: bool = False  # v0.36: marked stale/duplicate/irrelevant → excluded from every fact path (kept for audit)
+    # v5.8 (LUMI-377): the owner's corrections — the text that took this one's place, and when this row became obsolete.
+    # ``None`` on current rows and on the ones marked before v5.8 or by the review-facts skill.
+    replaced_by: str | None = None
+    obsolete_ts: str | None = None
 
 
 @dataclass(frozen=True)
@@ -419,6 +426,11 @@ class Repository(Protocol):
     def set_fact_obsolete(self, user_id: str, fact: str, obsolete: bool) -> None:
         """Set the ``obsolete`` flag on the matching fact (v0.36) — excludes it from every fact
         path while keeping it in the store (non-destructive). No-op if absent."""
+        ...
+
+    def edit_facts(self, user_id: str, change: Callable[[list[LongTermFact]], tuple[list[LongTermFact], _T]]) -> _T:
+        """v5.8: change one user's list of facts and write it once — ``change`` takes the list and returns the new one and
+        what to answer. All of it under the store's lock; when ``change`` raises or the write fails, nothing is changed."""
         ...
 
     def get_facts_digest(self, user_id: str) -> FactsDigest | None:

@@ -37,7 +37,16 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+)
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -64,6 +73,7 @@ from core.browse import (
 )
 from core.browse import _resolve as browse_resolve
 from core.commands import run_command
+from core.facts_view import FACT_ACTIONS, FACTS_PAGE, FactRefused, UnknownFact
 from core.gallery import GALLERY_MAX_LIMIT, list_pictures, thumbnail
 from core.history import HISTORY_PAGE_MAX
 from core.images import image_block
@@ -123,6 +133,14 @@ class RenameRequest(BaseModel):
     name: str
 
 
+class FactRequest(BaseModel):
+    """v5.8: one correction of the facts — the ``fact`` it names by its text, and what it becomes."""
+    fact: str | None = None
+    text: str | None = None
+    confidence: float | None = None
+    core: bool | None = None
+
+
 class ObservedLineIn(BaseModel):
     """v3.1: one room line the bridge forwards (agora space API v1)."""
 
@@ -166,6 +184,7 @@ _END = ("_end", None)
 EVENT_QUEUE_MAX = 256  # per listener; a full queue drops its oldest event — a slow client never stalls a turn
 HEARTBEAT_S = 15.0  # a ':' comment after this much silence keeps the stream honest (and cancellable)
 ORIGIN_MAX = 64  # an X-Lumi-Client id longer than this is cut
+FACTS_WAIT_S = 2.0  # v5.8: how long a fact's correction waits for a running turn before its 409
 BG_WAIT_S = 300.0  # v2.5: how long a client request waits for the server's own act (a scheduled thought…)
 REPLAY_MAX = 50  # v2.5: the conversation events a fresh listener gets first — what happened meanwhile
 WHEN_FORMAT = "%Y-%m-%dT%H:%M"  # v5.5.2: a message event's moment, as a thought's: her local time
@@ -978,6 +997,45 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         return JSONResponse(page, headers=FILES_JSON_HEADERS)
+
+    # --- v5.8 LUMI-377: the facts about the owner — read, and corrected without ever deleting one -----------------------
+    @app.get("/v1/facts", dependencies=guarded)
+    def facts(show: str = "all", obsolete: bool = False, q: str = "", before: str | None = None,
+              limit: int = FACTS_PAGE) -> JSONResponse:
+        """One page of the facts: ``{items, next, matches, counts, core_max, embedder}`` (``Core.facts_page``);
+        ``embedder`` — who makes a new text's recall vector (``local``, or a cloud whose call is paid), ``null`` — nobody."""
+        try:
+            page = core.facts_page(show=show, obsolete=obsolete, query=q, before=before or None, limit=limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        embedder = getattr(config, "embed_provider", None) if getattr(core, "recall_enabled", False) else None
+        return JSONResponse(page | {"embedder": embedder}, headers=FILES_JSON_HEADERS)
+
+    @app.post("/v1/facts/{action}", dependencies=guarded)
+    def facts_edit(action: str, req: FactRequest, later: BackgroundTasks,
+                   x_lumi_client: str | None = Header(default=None)) -> JSONResponse:
+        """One correction (``add`` / ``correct`` / ``obsolete`` / ``restore`` / ``pin`` / ``unpin``):
+        ``{before, after, counts}``. Under the turn lock, waited for ``FACTS_WAIT_S`` — a running turn → ``409 busy``; the
+        recall vector of a new text follows the answer, outside the lock."""
+        if action not in FACT_ACTIONS:
+            raise HTTPException(status_code=404, detail="no such action")
+        if not service.lock.acquire(timeout=FACTS_WAIT_S):
+            raise HTTPException(status_code=409, detail="busy")
+        try:
+            change = core.edit_fact(action, fact=req.fact, text=req.text, confidence=req.confidence, core=req.core)
+            answer = core.fact_answer(change)
+        except UnknownFact as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except FactRefused as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except OSError:
+            log.exception("the facts could not be written")
+            raise HTTPException(status_code=500, detail="the facts could not be written — nothing is changed") from None
+        finally:
+            service.lock.release()
+        _log(f"fact-{action}", {}, x_lumi_client, size=len(change.after.fact))
+        later.add_task(core.index_fact, change.after)
+        return JSONResponse(answer, headers=FILES_JSON_HEADERS, background=later)
 
     # --- v4.4 LUMI-316: her day and her timetable for the window — read-only, never the lock, no model call ---
     @app.get("/v1/today", dependencies=guarded)

@@ -47,6 +47,7 @@ def test_the_route_set_is_pinned(tmp_path):
         ("GET", "/v1/models"),  # v5.5: the model each role runs now — owner only, read-only
         ("GET", "/v1/prompt"),  # v5.6: the last turn's prompt — owner only, read-only
         ("GET", "/v1/history"),  # v5.7: the conversation by pages — owner only, read-only
+        ("GET", "/v1/facts"), ("POST", "/v1/facts/{action}"),  # v5.8: the facts, and their corrections — owner only
         ("GET", "/v1/summaries"),  # v5.8: every layer of her memory on one timeline — owner only, read-only
     }
 
@@ -1799,3 +1800,68 @@ def test_v58_summaries_are_the_owners_only_never_wait_for_a_turn_and_call_no_mod
     finally:
         service.lock.release()
     assert service.core.last_stats is None
+
+
+# --- v5.8 LUMI-377: the facts about the owner — read and corrected through owner-only routes ----------------------------
+
+
+def _facts_client(tmp_path, **kw):
+    from core.repository import LongTermFact
+
+    core = _memory_core(tmp_path)
+    for n in range(3):
+        core._repo.add_fact(LongTermFact("owner", f"факт {n}", "", 0.5, f"2026-11-0{n + 1}T08:00:00+02:00", core=n == 0))
+    return TestClient(create_app(core, token=TOKEN, env="dev", version="5.8.0", **kw))
+
+
+def test_v58_facts_shape_and_paging(tmp_path):
+    client = _facts_client(tmp_path)
+    answer = client.get("/v1/facts", headers=AUTH)
+    assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store"
+    page = answer.json()
+    assert set(page) == {"items", "next", "matches", "counts", "core_max", "embedder"}
+    assert set(page["items"][0]) == {"text", "source", "confidence", "core", "in_prompt", "obsolete", "replaced_by",
+                                     "obsolete_when", "when"}
+    assert page["counts"] == {"current": 3, "core": 1, "in_prompt": 1, "obsolete": 0} and page["embedder"] is None
+    first = client.get("/v1/facts?limit=2", headers=AUTH).json()
+    rest = client.get("/v1/facts", params={"before": first["next"]}, headers=AUTH).json()
+    assert first["items"] + rest["items"] == page["items"] and rest["next"] is None
+    assert [i["text"] for i in client.get("/v1/facts?show=core&q=ФАКТ", headers=AUTH).json()["items"]] == ["факт 0"]
+    for bad in ("limit=0", "limit=201", "show=new", "before=x", "q=" + "a" * 201):
+        refused = client.get(f"/v1/facts?{bad}", headers=AUTH)
+        assert refused.status_code == 400 and refused.json()["detail"], bad
+
+
+def test_v58_every_fact_route_is_the_owners_only(tmp_path):
+    from tests._agora_world import ROOM_AUTH, agora_client
+
+    client, room = _facts_client(tmp_path), agora_client(tmp_path / "room")
+    from core.facts_view import FACT_ACTIONS
+
+    assert client.get("/v1/facts").status_code == 401 and room.get("/v1/facts", headers=ROOM_AUTH).status_code == 403
+    for action in FACT_ACTIONS:
+        body = {"fact": "факт 1", "text": "інакше"}
+        assert client.post(f"/v1/facts/{action}", json=body).status_code == 401
+        assert room.post(f"/v1/facts/{action}", json=body, headers=ROOM_AUTH).status_code == 403
+
+
+def test_v58_a_correction_never_deletes_and_calls_no_model(tmp_path):
+    client = _facts_client(tmp_path)
+    core = client.app.state.service.core
+    done = client.post("/v1/facts/correct", json={"fact": "факт 0", "text": "інакше"}, headers=AUTH)
+    assert done.status_code == 200 and set(done.json()) == {"before", "after", "counts"}
+    assert client.post("/v1/facts/obsolete", json={"fact": "факт 2"}, headers=AUTH).status_code == 200
+    assert {f.fact for f in core._repo.facts("owner")} == {"факт 0", "факт 1", "факт 2", "інакше"}
+    assert core.last_stats is None
+
+
+def test_v58_the_facts_name_who_makes_a_vector(tmp_path):
+    from types import SimpleNamespace
+
+    from core.embedder import MockEmbedder
+
+    client = _facts_client(tmp_path, config=SimpleNamespace(embed_provider="voyage"))
+    assert client.get("/v1/facts", headers=AUTH).json()["embedder"] is None  # recall is off: nobody does
+    core = client.app.state.service.core
+    core._recall_enabled, core._embedder = True, MockEmbedder()
+    assert client.get("/v1/facts", headers=AUTH).json()["embedder"] == "voyage"

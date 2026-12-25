@@ -5,6 +5,8 @@ the data level from v0.2 (auth-boundary enforcement comes in v2.3). ARCHITECTURE
 §Identity, users, and memory scopes — "the isolation invariant (hard rule)".
 """
 
+import pytest
+
 from core.repository import make_message
 from state.local_store import JsonRepository
 from state.sqlite_store import SqliteRepository
@@ -140,3 +142,25 @@ def test_the_summaries_hold_one_users_memory_only(tmp_path):
             texts = {i["text"] for i in core.summaries_page()["items"]}
             assert texts == {f"{what} {user}" for what in ("сесія", "початок", "день", "тиждень", "факти")}
             assert core.summaries_page(query=other)["items"] == []
+
+
+def test_the_facts_are_listed_and_corrected_for_one_user_only(tmp_path):
+    """v5.8: ``Core.facts_page`` / ``edit_fact`` — B can't read, correct or tell from a refusal that A has a fact."""
+    from core.agent import Core
+    from core.facts_view import UnknownFact
+    from core.llm import MockLLMClient
+    from core.repository import LongTermFact
+
+    for store in (JsonRepository, SqliteRepository):
+        repo = store(tmp_path / store.__name__ / "s.json")
+        for user in ("owner", "ada"):
+            repo.add_fact(LongTermFact(user, f"таємниця {user}", "", 0.5, "2026-11-19T08:30:00+02:00", core=True))
+        ada = Core(llm=MockLLMClient(), repository=repo, canon="C", model="m", user_id="ada")
+        assert [i["text"] for i in ada.facts_page(obsolete=True)["items"]] == ["таємниця ada"]
+        for action in ("correct", "obsolete", "restore", "pin", "unpin"):
+            with pytest.raises(UnknownFact) as refused:
+                ada.edit_fact(action, fact="таємниця owner", text="інакше")
+            assert "owner" not in str(refused.value)
+        ada.edit_fact("add", text="таємниця owner")  # her own row; the owner's stays as it was
+        ada.edit_fact("obsolete", fact="таємниця owner")
+        assert [(f.fact, f.obsolete) for f in repo.facts("owner")] == [("таємниця owner", False)]

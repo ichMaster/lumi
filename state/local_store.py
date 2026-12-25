@@ -12,9 +12,10 @@ import functools
 import json
 import math
 import threading
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 
 from core.repository import (
@@ -32,6 +33,8 @@ from core.repository import (
     now_iso,
 )
 from core.user import DEFAULT_USER_ID
+
+_T = TypeVar("_T")
 
 # The Message dataclass fields — used to drop unknown keys from a legacy store on load
 # (e.g. the v1.1 `move`→`intent` rename) so an old record never fails construction.
@@ -347,6 +350,17 @@ class JsonRepository:
                 changed = True
         if changed:
             self._persist()
+
+    def edit_facts(self, user_id: str, change: Callable[[list[LongTermFact]], tuple[list[LongTermFact], _T]]) -> _T:
+        before = self._facts.get(user_id, [])
+        after, answer = change(list(before))
+        self._facts[user_id] = after
+        try:
+            self._persist()
+        except BaseException:
+            self._facts[user_id] = before
+            raise
+        return answer
 
     def get_facts_digest(self, user_id: str) -> FactsDigest | None:
         return self._facts_digests.get(user_id)

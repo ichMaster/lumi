@@ -50,7 +50,8 @@ WORLD = {
              DaySummary("owner", "2026-11-19", "Дощ, птахи.", 2, "2026-11-20T04:10:00+02:00")],
     "weeks": [WeekSummary("owner", "2026-11-09", "Тиждень один.", 1, "2026-11-16T04:12:00+02:00"),
               WeekSummary("owner", "2026-11-16", "Тиждень два.", 3, "2026-11-20T04:12:00+02:00")],
-    "facts_digest": FactsDigest("owner", "п'є чай", 46, "2026-06-22T05:00:00+03:00"), "facts_count": 838,
+    "facts_digest": FactsDigest("owner", "п'є чай", 46, "2026-06-22T05:00:00+03:00"),
+    "facts": [LongTermFact("owner", f"факт {n}", "", 0.5, "2026-06-01T05:00:00+03:00") for n in range(46)],
 }
 
 
@@ -122,8 +123,11 @@ def test_the_search_the_tiers_and_their_counts():
 
 def test_the_facts_digest_says_that_the_facts_have_changed_since():
     old = _page(tiers=("facts",))["items"][0]
-    assert old["stale"] is True and (old["from"], old["to"]) == (None, None) and old["covers"]["n"] == 46
-    assert _page(tiers=("facts",), facts_count=46)["items"][0]["stale"] is False
+    assert _page(tiers=("facts",), facts=WORLD["facts"][1:])["items"][0]["stale"] is True
+    assert old["stale"] is False and (old["from"], old["to"]) == (None, None) and old["covers"]["n"] == 46
+    # as many as then, but one of them was corrected since
+    corrected = [*WORLD["facts"][1:], LongTermFact("owner", "інакше", "", 0.5, "2026-11-19T05:00:00+02:00")]
+    assert _page(tiers=("facts",), facts=corrected)["items"][0]["stale"] is True
 
 
 def test_a_long_text_is_cut_and_says_so():
