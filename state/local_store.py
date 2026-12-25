@@ -14,6 +14,7 @@ import math
 import threading
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from core.repository import (
@@ -35,6 +36,12 @@ from core.user import DEFAULT_USER_ID
 # The Message dataclass fields — used to drop unknown keys from a legacy store on load
 # (e.g. the v1.1 `move`→`intent` rename) so an old record never fails construction.
 _MESSAGE_FIELDS = frozenset(Message.__dataclass_fields__)
+
+
+def _known(cls: type, raw: dict) -> Any:
+    """``cls(**raw)`` without the fields it doesn't know: a store a newer version wrote still loads after the way back to
+    this one (which drops those fields at its first write)."""
+    return cls(**{k: v for k, v in raw.items() if k in cls.__dataclass_fields__})
 
 
 def _topk_cosine(
@@ -135,7 +142,7 @@ class JsonRepository:
         for sid, raw in data.get("sessions", {}).items():
             # Migration shim: pre-v0.2 records lack user_id → default to owner.
             raw.setdefault("user_id", DEFAULT_USER_ID)
-            self._sessions[sid] = Session(**raw)
+            self._sessions[sid] = _known(Session, raw)
         for sid, raws in data.get("messages", {}).items():
             msgs = []
             for raw in raws:
@@ -150,21 +157,21 @@ class JsonRepository:
             self._messages[sid] = msgs
         for uid, raws in data.get("summaries", {}).items():
             # Migration: pre-v0.9 records have no `gist` → default it to "".
-            self._summaries[uid] = [ShortSummary(**{"gist": "", **raw}) for raw in raws]
+            self._summaries[uid] = [_known(ShortSummary, {"gist": "", **raw}) for raw in raws]
         for uid, byday in data.get("day_summaries", {}).items():
-            self._day_summaries[uid] = {d: DaySummary(**raw) for d, raw in byday.items()}
+            self._day_summaries[uid] = {d: _known(DaySummary, raw) for d, raw in byday.items()}
         for uid, byweek in data.get("week_summaries", {}).items():
-            self._week_summaries[uid] = {w: WeekSummary(**raw) for w, raw in byweek.items()}
+            self._week_summaries[uid] = {w: _known(WeekSummary, raw) for w, raw in byweek.items()}
         for uid, raws in data.get("facts", {}).items():
-            self._facts[uid] = [LongTermFact(**raw) for raw in raws]
+            self._facts[uid] = [_known(LongTermFact, raw) for raw in raws]
         for uid, raw in data.get("facts_digests", {}).items():
-            self._facts_digests[uid] = FactsDigest(**raw)
+            self._facts_digests[uid] = _known(FactsDigest, raw)
         for uid, raw in data.get("closeness", {}).items():
-            self._closeness[uid] = Closeness(**raw)
+            self._closeness[uid] = _known(Closeness, raw)
         for sid, raw in data.get("digests", {}).items():
-            self._digests[sid] = SessionDigest(**raw)
+            self._digests[sid] = _known(SessionDigest, raw)
         # v0.12: a flat list (global), not a dict-by-user — that's what makes it global.
-        self._thoughts = [Thought(**raw) for raw in data.get("thoughts", [])]
+        self._thoughts = [_known(Thought, raw) for raw in data.get("thoughts", [])]
         self._vector_model = data.get("vector_model", "")
         # v0.16: vectors load from the append-only JSONL. Legacy stores kept them inside store.json
         # under "vectors" — migrate those to the JSONL once (no re-embedding), then they're dropped

@@ -1,5 +1,8 @@
 """Unit tests for the Repository interface + local JSON store (LUMI-004, LUMI-007)."""
 
+import json
+import sqlite3
+
 import pytest
 
 from core.repository import Message, Repository, Session, make_message
@@ -103,3 +106,54 @@ def test_pre_v0_2_store_migrates_missing_user_id(tmp_path):
     repo = JsonRepository(path)
     assert repo.get_session("s1").user_id == OWNER
     assert repo.load_messages("s1")[0].user_id == OWNER
+
+
+@pytest.mark.parametrize("store", ["json", "sqlite"])
+def test_a_store_a_newer_version_wrote_still_loads(tmp_path, store):
+    """v5.7: the way back after a release that added a field to a record (v5.8's ``LongTermFact.replaced_by``)."""
+    from core.repository import (
+        Closeness,
+        DaySummary,
+        FactsDigest,
+        LongTermFact,
+        SessionDigest,
+        ShortSummary,
+        WeekSummary,
+        make_thought,
+    )
+    from state.sqlite_store import SqliteRepository
+
+    path, kind = tmp_path / "store.json", {"json": JsonRepository, "sqlite": SqliteRepository}[store]
+    repo = kind(path)
+    session = repo.create_session("owner")
+    repo.append_message(make_message(session.id, "owner", "user", "привіт"))
+    repo.add_summary(ShortSummary("owner", session.id, "довго", "коротко", "2026-12-24T10:00:00+02:00"))
+    repo.set_day_summary(DaySummary("owner", "2026-12-24", "день", 1, "t"))
+    repo.set_week_summary(WeekSummary("owner", "2026-12-21", "тиждень", 1, "t"))
+    repo.add_fact(LongTermFact("owner", "факт", "", 0.5, "t", core=True))
+    repo.set_facts_digest(FactsDigest("owner", "факти", 1, "t"))
+    repo.set_closeness(Closeness("owner", 50.0, 3, "t"))
+    repo.set_digest(SessionDigest(session.id, "раніше", 4, "t"))
+    repo.add_thought(make_thought(when="2026-12-24T10:00", kind="think", text="тихо", emotion="calm", seeds=[], user_id="owner"))
+
+    def newer(value):  # one more field on every record, as a later version would write it
+        if isinstance(value, dict):
+            grown = {k: newer(v) for k, v in value.items()}
+            return grown | {"from_later": "x"} if {"ts", "user_id", "session_id", "last_ts", "when", "started_at"} & set(value) else grown
+        return [newer(v) for v in value] if isinstance(value, list) else value
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    grown = newer(data)
+    assert json.dumps(grown).count("from_later") >= 8
+    path.write_text(json.dumps(grown), encoding="utf-8")
+    if store == "sqlite":
+        with sqlite3.connect(tmp_path / "store.db") as db:
+            for table, key in (("messages", "seq"), ("closeness", "user_id")):
+                for k, raw in db.execute(f"SELECT {key}, data FROM {table}").fetchall():
+                    db.execute(f"UPDATE {table} SET data = ? WHERE {key} = ?", (json.dumps(newer(json.loads(raw))), k))
+    back = kind(path)
+    assert back.facts("owner") == repo.facts("owner") and back.get_facts_digest("owner").summary == "факти"
+    assert [s.gist for s in back.recent_summaries("owner")] == ["коротко"] and back.get_digest(session.id).compacted_count == 4
+    assert back.get_day_summary("owner", "2026-12-24").count == back.get_week_summary("owner", "2026-12-21").count == 1
+    assert back.get_closeness("owner").level == 3 and [m.text for m in back.load_messages(session.id)] == ["привіт"]
+    assert [t.text for t in back.thoughts_since("")] == ["тихо"]

@@ -24,7 +24,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.repository import Closeness, Message, VectorRecord
-from state.local_store import _MESSAGE_FIELDS, JsonRepository, _topk_cosine
+from state.local_store import _MESSAGE_FIELDS, JsonRepository, _known, _topk_cosine
 
 
 def _pack_vector(vector: tuple[float, ...]) -> bytes:
@@ -170,7 +170,7 @@ class SqliteRepository(JsonRepository):
         ).fetchone()
         if row is None:
             return None
-        return Closeness(**json.loads(row[0]))
+        return _known(Closeness, json.loads(row[0]))
 
     def clear_memory(self, user_id: str) -> None:
         super().clear_memory(user_id)  # summaries/facts/closeness-dict/vectors + the JSON persist
