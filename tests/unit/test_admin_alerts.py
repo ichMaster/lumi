@@ -848,6 +848,45 @@ def test_v5_3_lumi_354_a_log_rule_fires_once_after_n_lines_and_recovers_when_its
     assert len(sender.sent) == 3 and "timeout •••" in sender.sent[2] and "SECRET-XYZ" not in sender.sent[2]
 
 
+def test_v5_9_2_a_cut_log_or_ledger_is_never_counted_twice(tmp_path):
+    """The instance trims its files while the engine follows them: the lines of the window stay counted once."""
+    from core.logtrim import trim_log_days
+
+    dev = _inst(tmp_path, "dev")
+    lumi, ledger = dev.data / "lumi.log", dev.data / "cache-log.jsonl"
+    old = T0 - timedelta(days=30)
+    lumi.write_text(_line(old, "INFO", "lumi.x", "a month ago") * 40, encoding="utf-8")
+    alerts, clock, sender = _engine354(
+        tmp_path, _rule(id="errors", kind="log", scope="[dev]", level="ERROR", count=3, window_min=10,
+                        rate_limit_min=0, severity="critical"), instances=[dev])
+    alerts.observe({})
+    _add(lumi, _line(clock.now, "ERROR", "lumi.brain", "one") + _line(clock.now, "ERROR", "lumi.brain", "two"))
+    clock.tick(1)
+    alerts.observe({})
+    assert trim_log_days(lumi, today=clock.now.date())
+    clock.tick(1)
+    alerts.observe({})
+    assert sender.sent == []  # two errors, not four
+    _add(lumi, _line(clock.now, "ERROR", "lumi.brain", "three"))
+    clock.tick(1)
+    alerts.observe({})
+    assert [m[:38] for m in sender.sent] == ["⚠ Lumi dev failing: 3 matching lines in"[:38]]
+
+    def call(when: datetime) -> str:
+        return json.dumps({"ts": when.isoformat(), "origin": "schedule:think"}) + "\n"
+
+    ledger.write_text(call(old) * 40, encoding="utf-8")
+    tail = ev.OriginTail(ledger, T0.tzinfo)
+    tail.poll(T0)
+    _add(ledger, call(T0))
+    assert [r["ts"] for r in tail.poll(T0)][-1:] == [T0.isoformat()]
+    assert trim_log_days(ledger, today=T0.date())
+    _add(ledger, call(T0 + timedelta(minutes=1)))
+    assert [r["ts"] for r in tail.poll(T0 + timedelta(minutes=1))][-2:] == [
+        T0.isoformat(), (T0 + timedelta(minutes=1)).isoformat()]
+    assert sum(r["ts"] == T0.isoformat() for r in tail.found) == 1
+
+
 def test_v5_3_review_6_a_log_storm_is_counted_on_its_newest_lines_and_never_recovers_on_a_backlog(tmp_path):
     dev = _inst(tmp_path, "dev")
     lumi = dev.data / "lumi.log"

@@ -10,7 +10,7 @@ import pytest
 
 from core import ledgers, usage_origin
 from core.agent import TOOL_INPUT_CHARS, tool_calls_view
-from core.logtrim import LOG_FILES, trim_log_days
+from core.logtrim import LEDGER_FILES, trim_log_days
 from core.usage import UnitPrice, load_unit_prices, media_cost, unit_price
 from core.weblookup import usage_of
 
@@ -204,7 +204,7 @@ def test_the_price_list_has_the_four_services_and_a_malformed_one_prices_nothing
 
 # --- the trim ---------------------------------------------------------------------------------------------------------
 def test_both_ledgers_are_trimmed_with_the_logs(tmp_path):
-    assert {"media-ledger.jsonl", "tools.jsonl"} <= set(LOG_FILES)
+    assert {"media-ledger.jsonl", "tools.jsonl"} == set(LEDGER_FILES)
     path = tmp_path / "tools.jsonl"
     path.write_text('{"ts": "2026-10-01T10:00:00+02:00", "tool": "a"}\n'
                     '{"ts": "2026-11-20T10:00:00+02:00", "tool": "b"}\n', encoding="utf-8")

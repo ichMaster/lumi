@@ -19,12 +19,13 @@ it runs (:func:`matcher`): Python's ``re`` has no timeout, so a pattern that cou
 and each line is cut to :data:`LINE_MAX` characters before it is matched. Every message and traceback line passes
 through the instances' secrets (the ``redact`` the caller gives) before it leaves.
 
-**The follow** (:class:`Follower`): the live tail's reader — a file followed by its offset (a truncated or trimmed file
-read again from its start), a container by ``since`` with the lines already sent skipped.
+**The follow** (:class:`Follower`): the live tail's reader — a file followed by its offset (in a trimmed file
+from the same line on, a truncated one from its start), a container by ``since`` with the lines already sent skipped.
 """
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -517,17 +518,53 @@ def as_text(rows: list[dict[str, Any]]) -> str:
 # --- the follow (the live tail's reader) ----------------------------------------------------------------------------
 
 
+MARK_BYTES = 512  # what a followed file's cursor remembers of the bytes before it
+MARK_MIN = 24  # a shorter rest of it names no place (a dated line is longer)
+
+
+def mark_before(path: Path, offset: int) -> bytes:
+    """The bytes right before ``offset`` — how a cursor finds its place again in a file that was cut."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, offset - MARK_BYTES))
+            return fh.read(min(offset, MARK_BYTES))
+    except OSError:
+        return b""
+
+
+def find_place(fh, offset: int, mark: bytes) -> int | None:
+    """Where the next unread byte of a followed file is: ``offset`` while the bytes before it are still ``mark``. A file cut
+    from its start (v5.9.2: the instance trims its logs to their last days) keeps its newest lines, so the place is right
+    after the mark, or after what the cut left of it. ``None`` when nothing of it is there: another file, read from its
+    start."""
+    fh.seek(max(0, offset - len(mark)))
+    if mark and fh.read(len(mark)) == mark:
+        return offset
+    size = fh.seek(0, os.SEEK_END)
+    start = max(0, size - FILE_READ_MAX)
+    fh.seek(start)
+    data = fh.read(size - start)
+    while len(mark) >= MARK_MIN:
+        at = data.rfind(mark)
+        if at >= 0:
+            return start + at + len(mark)
+        cut = mark.find(b"\n")
+        mark = mark[cut + 1:] if cut >= 0 else b""  # the cut took whole lines: try without the oldest one
+    return None
+
+
 @dataclass
 class _FileCursor:
     offset: int
     rest: bytes = b""
     after: datetime | None = None  # a read back: its first read keeps the entries from this moment on
     head: bool = False  # the read back began inside a line: its first bytes up to a newline are dropped
+    mark: bytes = b""  # the bytes read right before the offset (:func:`find_place`)
 
 
 class Follower:
-    """New entries of the chosen sources since it was made: each file by its offset (a file that shrank — trimmed or
-    truncated — is read again from its start), each container by ``since`` with the lines already seen skipped.
+    """New entries of the chosen sources since it was made: each file by its offset (a file that was trimmed goes on from
+    the same line, a truncated or replaced one is read from its start), each container by ``since`` with the lines already seen skipped.
     :meth:`poll` returns the new entries in time order; a line that continues one already sent comes as an entry with
     ``cont`` set, so the page adds it to that line.
 
@@ -558,7 +595,8 @@ class Follower:
                 except OSError:
                     size = 0
                 start = max(0, size - self.BACK_READ) if after is not None else size
-                self.files[s.id] = _FileCursor(start, after=after, head=after is not None and start > 0)
+                self.files[s.id] = _FileCursor(start, after=after, head=after is not None and start > 0,
+                                               mark=mark_before(s.path, start))
             elif s.name != "deploy":
                 for pair in container_services(s):
                     self.ctr_since[pair] = (after or now).astimezone(UTC)
@@ -570,17 +608,18 @@ class Follower:
             size = s.path.stat().st_size  # type: ignore[union-attr]
         except OSError:
             return []
-        if size < cur.offset:  # trimmed or truncated: read it again from its start
-            cur.offset, cur.rest, cur.head = 0, b"", False
-        if size == cur.offset:
+        if size == cur.offset or not size:  # (empty: being cut right now, or truncated — the next line tells)
             return []
         try:
             with open(s.path, "rb") as fh:  # type: ignore[arg-type]
-                fh.seek(cur.offset)
-                data = fh.read(min(size - cur.offset, self.READ_MAX))
+                place = find_place(fh, cur.offset, cur.mark) if cur.offset else 0
+                if place is None:  # truncated or replaced: read it from its start
+                    place, cur.rest, cur.head, cur.mark = 0, b"", False, b""
+                fh.seek(place)
+                data = fh.read(self.READ_MAX)
         except OSError:
             return []
-        cur.offset += len(data)
+        cur.offset, cur.mark = place + len(data), (cur.mark + data)[-MARK_BYTES:]
         data = cur.rest + data
         if cur.head:  # a read back began inside a line: the entries start after its end
             first = data.find(b"\n")

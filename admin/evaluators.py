@@ -11,7 +11,7 @@ engine would have done over the same data:
   (:class:`RowIndex`);
 - ``log`` — :func:`log_condition`: N lines of the instance's ``lumi.log`` and its two Telegram daemons' logs that pass
   the rule's level, logger and text (the log explorer's parser and regex bound) inside the last M minutes; the engine
-  follows the files by offset (:class:`LogTail` — a trimmed file is read again from its start; its first read takes
+  follows the files by offset (:class:`LogTail` — in a trimmed file from the same line on; its first read takes
   the newest :data:`LOG_FIRST_READ` bytes of each file);
 - ``usage`` — :func:`usage_condition` over a :class:`Series` of the ledgers' records (``cache-log.jsonl`` priced as the
   Usage view prices it, ``media-ledger.jsonl``): the day's cost so far (all providers, or one), the month's forecast
@@ -270,9 +270,9 @@ class LogTail:
             except OSError:
                 continue
             if cur is None or size - cur.offset <= lg.Follower.READ_MAX:
-                continue  # one read takes it (a trimmed file — smaller than its offset — is the follower's)
+                continue  # one read takes it (a trimmed file is the follower's: it finds its place)
             text, end = _seed(s.path, min(size - cur.offset, LOG_FIRST_READ))  # type: ignore[arg-type]
-            self.follower.files[s.id] = lg._FileCursor(end)
+            self.follower.files[s.id] = lg._FileCursor(end, mark=lg.mark_before(s.path, end))  # type: ignore[arg-type]
             found.append(lg.parse_text(s, text, self.tz))
         return found
 
@@ -283,7 +283,7 @@ class LogTail:
             found = []
             for s in self.sources:
                 text, end = _seed(s.path, LOG_FIRST_READ)  # type: ignore[arg-type]
-                self.follower.files[s.id] = lg._FileCursor(end)
+                self.follower.files[s.id] = lg._FileCursor(end, mark=lg.mark_before(s.path, end))  # type: ignore[arg-type]
                 found.append(lg.parse_text(s, text, self.tz))
             new = lg.merge(found, [s.id for s in self.sources])
         else:
@@ -462,8 +462,8 @@ def schedule_condition(f: dict, firings: list[datetime], t: datetime) -> Result:
 
 
 class OriginTail:
-    """The ``schedule:<row>`` calls of an instance's model-call ledger, followed by offset (a trimmed file is read again
-    from its start); the first read takes the last :data:`SCHEDULE_KEEP`."""
+    """The ``schedule:<row>`` calls of an instance's model-call ledger, followed by offset (in a trimmed file from
+    the same line on); the first read takes the last :data:`SCHEDULE_KEEP`."""
 
     READ_MAX = 4_000_000
 
@@ -472,6 +472,7 @@ class OriginTail:
         self.tz = tz
         self.offset: int | None = None
         self.rest = b""
+        self.mark = b""  # the bytes before the offset (:func:`admin.logs.find_place`)
         self.found: list[dict] = []  # {ts, origin} of each scheduled call
 
     def poll(self, now: datetime) -> list[dict]:
@@ -480,6 +481,7 @@ class OriginTail:
                 self.offset = self.path.stat().st_size
             except OSError:
                 self.offset = 0
+            self.mark = lg.mark_before(self.path, self.offset)
             rows = us.read_since(self.path, (now - SCHEDULE_KEEP).date().isoformat(), self.tz)
         else:
             rows = self._new()
@@ -494,17 +496,18 @@ class OriginTail:
             size = self.path.stat().st_size
         except OSError:
             return []
-        if size < (self.offset or 0):
-            self.offset, self.rest = 0, b""
-        if size == self.offset:
+        if size == self.offset or not size:
             return []
         try:
             with open(self.path, "rb") as fh:
-                fh.seek(self.offset or 0)
-                data = fh.read(min(size - (self.offset or 0), self.READ_MAX))
+                place = lg.find_place(fh, self.offset, self.mark) if self.offset else 0
+                if place is None:  # truncated or replaced: read it from its start
+                    place, self.rest, self.mark = 0, b"", b""
+                fh.seek(place)
+                data = fh.read(self.READ_MAX)
         except OSError:
             return []
-        self.offset = (self.offset or 0) + len(data)
+        self.offset, self.mark = place + len(data), (self.mark + data)[-lg.MARK_BYTES:]
         data = self.rest + data
         cut = data.rfind(b"\n")
         self.rest, data = (data, b"") if cut < 0 else (data[cut + 1:], data[:cut + 1])

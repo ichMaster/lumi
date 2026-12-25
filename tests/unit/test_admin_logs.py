@@ -12,6 +12,7 @@ import pytest
 from admin import containers as ct
 from admin import logs as lg
 from admin import readers as rd
+from core.logtrim import trim_log_days
 
 TZ = timezone(timedelta(hours=2))
 NOW = datetime(2026, 11, 10, 15, 0, tzinfo=TZ)
@@ -275,7 +276,7 @@ def test_the_download_writes_each_line_and_its_traceback():
                                 "    Traceback …\n    KeyError: x\n")
 
 
-def test_the_follow_sends_new_lines_reopens_a_trimmed_file_and_carries_a_continuation(tmp_path):
+def test_the_follow_sends_new_lines_reopens_a_truncated_file_and_carries_a_continuation(tmp_path):
     inst = _inst(tmp_path, "dev")
     log = inst.data / "lumi.log"
     log.write_text("2026-11-10 14:59:00 INFO lumi.x: before\n", encoding="utf-8")
@@ -289,8 +290,56 @@ def test_the_follow_sends_new_lines_reopens_a_trimmed_file_and_carries_a_continu
         fh.write("ValueError: x\n2026-11-10 15:00:02 INFO lumi.x: half")  # the last line not finished yet
     rows = lg.stream_rows(follow.poll(), lg.Filters(), IDENT)
     assert rows == [rows[0]] and rows[0]["cont"] and rows[0]["traceback"] == ["ValueError: x"]
-    log.write_text("2026-11-10 15:00:03 INFO lumi.x: after the trim\n", encoding="utf-8")  # trimmed: shorter
+    log.write_text("2026-11-10 15:00:03 INFO lumi.x: after the trim\n", encoding="utf-8")  # another, shorter file
     assert [e.message for e in follow.poll()] == ["after the trim"]
+    with log.open("a", encoding="utf-8") as fh:  # …and followed from there on, no line twice
+        fh.write("2026-11-10 15:00:04 INFO lumi.x: next\n")
+    assert [e.message for e in follow.poll()] == ["next"]
+
+
+def test_v5_9_2_the_follow_keeps_its_place_in_a_file_cut_to_its_last_days(tmp_path):
+    """The instance trims its logs (core/logtrim.py): the lines already sent never come again, the new ones do."""
+    inst = _inst(tmp_path, "dev")
+    log = inst.data / "lumi.log"
+    old = "".join(f"2026-10-{d:02d} 10:00:00 INFO lumi.x: old {d}\n" for d in range(1, 30))
+    log.write_text(old + "2026-11-09 10:00:00 INFO lumi.x: kept\n", encoding="utf-8")
+    follow = lg.Follower([lg.sources([inst], None)["dev-lumi"]], ct.FakeRunner(["dev"]), now=NOW)
+
+    def add(text: str) -> None:
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(text)
+
+    add("2026-11-10 15:00:01 INFO lumi.x: one\n2026-11-10 15:00:02 INFO lumi.x: ha")  # the last line not finished yet
+    assert [e.message for e in follow.poll()] == ["one"]
+    assert trim_log_days(log, today=NOW.date())
+    assert follow.poll() == []  # shorter now, and nothing new
+    add("lf\n2026-11-10 15:00:03 INFO lumi.x: two\n")
+    assert [e.message for e in follow.poll()] == ["half", "two"]
+    # cut and grown past the old place between two polls: the size alone doesn't show it
+    log.write_text("2026-10-01 10:00:00 INFO lumi.x: x\n" + log.read_text(encoding="utf-8"), encoding="utf-8")
+    follow = lg.Follower([lg.sources([inst], None)["dev-lumi"]], ct.FakeRunner(["dev"]), now=NOW)
+    assert trim_log_days(log, today=NOW.date())
+    add("2026-11-10 15:00:04 INFO lumi.x: three, and longer than what was cut from the start\n")
+    assert [e.message for e in follow.poll()] == ["three, and longer than what was cut from the start"]
+
+
+def test_v5_9_2_the_place_is_found_when_the_cut_took_a_part_of_the_mark(tmp_path):
+    path = tmp_path / "quiet.log"
+    path.write_text("2026-10-01 10:00:00 INFO a: old\n2026-11-10 15:00:00 INFO a: seen\n", encoding="utf-8")
+    size = path.stat().st_size
+    mark = lg.mark_before(path, size)
+    assert mark == path.read_bytes()  # a quiet log: the mark reaches into the days that are cut
+    with path.open("rb") as fh:
+        assert lg.find_place(fh, size, mark) == size
+    assert trim_log_days(path, today=NOW.date())
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write("2026-11-10 15:00:01 INFO a: new\n")
+    with path.open("rb") as fh:
+        fh.seek(lg.find_place(fh, size, mark))
+        assert fh.read() == b"2026-11-10 15:00:01 INFO a: new\n"
+    path.write_text("another file\n", encoding="utf-8")
+    with path.open("rb") as fh:
+        assert lg.find_place(fh, size, mark) is None
 
 
 def test_the_follow_reads_a_containers_new_lines_once(tmp_path):

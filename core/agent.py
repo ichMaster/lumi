@@ -3981,7 +3981,7 @@ def build_core(
         image_signal_path=(cfg.store_path.parent / "image.txt") if cfg.image else None,
         telegram_sink=telegram_sink,
         tool_log_path=(cfg.store_path.parent / "tool-log.jsonl") if cfg.file_tool_trace else None,
-        media_ledger_path=cfg.store_path.parent / _ledgers.MEDIA_LEDGER,  # v5.1: always on, trimmed to 10 days
+        media_ledger_path=cfg.store_path.parent / _ledgers.MEDIA_LEDGER,  # v5.1: always on, trimmed to 400 days
         tools_ledger_path=cfg.store_path.parent / _ledgers.TOOLS_LEDGER,
         cache_log_path=(cfg.store_path.parent / "cache-log.jsonl") if cfg.cache_monitor else None,
         cache_report_path=(cfg.store_path.parent / "cache-report.md") if cfg.cache_monitor else None,

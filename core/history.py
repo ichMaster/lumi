@@ -128,7 +128,7 @@ def history_page(messages: Sequence[Message], tools: Sequence[dict[str, Any]] = 
     - ``query`` — a substring of the text whatever its case, over the last :data:`HISTORY_SEARCH_DAYS` days unless
       ``all_time``. Then ``search`` is ``{matches, messages, days}``: how many match, how many were searched, the
       window (``None`` — all time); else ``None``;
-    - ``tools_from`` — the oldest tool record's time (the ledger keeps ten days), or ``None``.
+    - ``tools_from`` — the oldest tool record's time (the ledger keeps 400 days), or ``None``.
 
     A malformed cursor, a ``limit`` outside 1..100, a bad date, an unknown channel or a longer query is a
     :class:`ValueError`."""

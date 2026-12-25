@@ -1,8 +1,9 @@
 """v5.1 (LUMI-342): the panel's usage and tool rollups, and the aggregates the Usage and Tools views read.
 
 The instance's ledgers (``cache-log.jsonl`` for the model calls, ``media-ledger.jsonl`` for the other paid calls,
-``tools.jsonl`` for her tool calls; see :mod:`core.ledgers`) are trimmed to 10 days by the instance. The panel rolls
-each **closed** local day up into its own folder, so the history outlives the trim:
+``tools.jsonl`` for her tool calls; see :mod:`core.ledgers`) are trimmed by the instance (:mod:`core.logtrim`: the model
+calls to 10 days, the other two to 400). The panel rolls each **closed** local day up into its own folder, so the history
+outlives the trim:
 
 * ``usage/<instance>.jsonl`` — per closed day, one ``group`` row per provider × service × model × kind × origin ×
   channel (calls, tokens, units, the estimated cost, the calls with no price, the cache saving) and one ``day`` row

@@ -289,6 +289,37 @@ def start_voice_housekeeping(store, clock, *, every_s: float = VOICE_HOUSEKEEPIN
     return stopper
 
 
+LOG_HOUSEKEEPING_S = 6 * 3600  # v5.9.2: the logs' trim — once at start, then every 6 hours (as the in-process TUI)
+
+
+def start_log_housekeeping(data_root, clock, *, every_s: float = LOG_HOUSEKEEPING_S):
+    """v5.9.2: her logs kept to their last days (:func:`core.logtrim.trim_lumi_logs`) on a daemon thread of its own — once
+    at start, then every ``every_s``. Never the turn lock, never the message bus. Returns the stop function."""
+    from core.logtrim import LOG_RETENTION_DAYS, trim_lumi_logs
+
+    stop = threading.Event()
+
+    def run() -> None:
+        while True:
+            try:
+                cut = trim_lumi_logs(data_root, today=clock().date())
+                if cut:
+                    log.info("log housekeeping: %d file(s) cut to their last days (the logs: %d)", cut, LOG_RETENTION_DAYS)
+            except Exception:  # noqa: BLE001 — a pass never kills the housekeeping
+                log.exception("log housekeeping failed")
+            if stop.wait(every_s):
+                return
+
+    thread = threading.Thread(target=run, daemon=True, name="lumi-log-housekeeping")
+    thread.start()
+
+    def stopper(wait_s: float = 5.0) -> None:
+        stop.set()
+        thread.join(wait_s)
+
+    return stopper
+
+
 def telegram_sink_of(cfg, write=None):
     """The v0.24 ``send_image`` sink — a photo record in the server's outbox (bridge + image on), else None.
 
@@ -491,12 +522,14 @@ def main() -> None:  # pragma: no cover - process glue (uvicorn, the real model)
     brain.start()
     stop_housekeeping = start_space_housekeeping(space, core.clock)  # v3.2: the room's digest and day gists
     stop_voice_housekeeping = start_voice_housekeeping(service.voice_store, core.clock)  # v4.6: the 30-day expiry
+    stop_log_housekeeping = start_log_housekeeping(cfg.store_path.parent, core.clock)  # v5.9.2: the logs' 10 days
     try:
         serve(app, host=cfg.server_host, port=cfg.server_port)
     finally:
         brain.stop()
         stop_housekeeping()
         stop_voice_housekeeping()
+        stop_log_housekeeping()
         close_session(app.state.service)  # waits for a turn still in flight — never races it (review #1)
         app.state.service.voicer.close()  # v4.6: the lines still being voiced reach the outbox (bounded)
         close_space(space)  # v3.1: the room's store, beside his session

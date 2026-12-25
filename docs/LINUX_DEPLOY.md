@@ -383,7 +383,7 @@ again afterwards.
 ```bash
 docker ps --filter name=lumi-                            # six containers, their state and health
 docker logs -f lumi-dev-server-1                         # the server's start line, refusals, crashes
-tail -f ~/lumi/dev/data/lumi.log                         # her log (turns, thoughts, mood, the scheduler) — unchanged
+tail -f ~/lumi/dev/data/lumi.log                         # her log (turns, thoughts, mood, the scheduler); 10 days (v5.9.2)
 tail -f ~/lumi/dev/data/telegram-inbound.log ~/lumi/dev/data/telegram-outbound.log
 python3 ~/lumi/deploy/deploy_agent.py status             # the pipeline: what runs, what waits, what failed
 journalctl --user -u lumi-deploy -n 50                   # the agent's last steps
@@ -497,7 +497,7 @@ refused — preview again.
   closeness. Reading it never makes the mood. The Overview's agent card has the mood and the last reply of both.
 - **History** (v5.7) — the conversation of one instance, the newest at the bottom: "Load earlier" back to the beginning,
   the channels (window, Telegram, TUI, other), "Jump to" a date, her emotion and move, the pictures, and the tools a
-  reply used (the ledger keeps ten days). The search looks for a part of a word in the last 30 days, or in all time on
+  reply used (the ledger starts at v5.1 and keeps 400 days). The search looks for a part of a word in the last 30 days, or in all time on
   request; "Open its day" shows a found message in its place. Read-only, and an instance older than v5.7 says so.
 - **Texts** (v5.6) — twelve of her authored texts (the canon, the inner voice, the closeness levels, the seeds …), an
   instance's own copy of each: edited with a live check, saved as a plan with its diff and restart, reset to the
