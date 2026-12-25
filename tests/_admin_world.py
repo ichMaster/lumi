@@ -198,7 +198,7 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
     repo = JsonRepository(home / "store.json")
     reading = "Сонце в Рибах.\n\nДень тихий.\n\nРЕЗОЛЮЦІЯ: Тиха зосередженість.\nТЕМА: quiet-collapse"
     core = Core(llm=MockLLMClient(reading), repository=repo, canon="C", model="m", clock=lambda: NOW, mood_enabled=mood,
-                natal="Народжена: 14.03.2001\nЦикл: день 1 — 25.05.2026, довжина 28 днів.", biorhythms_enabled=True,
+                natal="Народження: 14.03.2001\nЦикл: день 1 — 25.05.2026, довжина 28 днів.", biorhythms_enabled=True,
                 cycle_enabled=True, theme_descriptions={"quiet-collapse": "вигорання"},
                 files_dir=home / "files", tools_ledger_path=home / "tools.jsonl")
     calls = [("news_search", "ok", 412), ("web_lookup", "error:TimeoutError", 15000), ("web_lookup", "ok", 3940),

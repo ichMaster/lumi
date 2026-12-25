@@ -3518,7 +3518,7 @@ def test_v5_6_the_texts_view_is_in_the_rail_and_its_strings_and_icons_exist():
 
 def _prompt_section() -> str:
     js = _js()
-    return js[js.index("// --- the Prompt view"):js.index("// --- the Schedule view")]
+    return js[js.index("// --- the Prompt view"):js.index("// --- her: what the State view")]
 
 
 def _prompt_eval(tmp_path, body):
@@ -3715,3 +3715,199 @@ def test_v5_5_the_schedule_view_is_in_the_rail_and_every_schedule_string_it_uses
     assert len(keys) > 60
     assert "innerHTML" not in section and "state.token" not in section and "Authorization" not in section
     assert "one paid call" in strings["schedule"]["runNow"]  # the button says what it costs
+
+
+# --- v5.7 LUMI-374: the State view and the Overview's card, over the panel's real answers -------------------------------
+
+
+def _her_answers(tmp_path):
+    """prod: a real server with a mood, the rhythms, a conversation; dev: the same without a mood or a word said."""
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, SECRETS, build_world, lili_server
+
+    app, _cfg, _runner, servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+
+    def get(name):
+        r = client.get(f"/api/agents/lili/{name}/state", headers=AUTH)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    answers = {"old": get("dev")}
+    servers.apps["prod"], servers.apps["dev"] = lili_server(tmp_path, "prod"), lili_server(tmp_path, "dev", [], mood=False)
+    answers |= {"prod": get("prod"), "dev": get("dev")}
+    answers["window"] = servers.apps["prod"].get("/v1/today", headers={"Authorization": f"Bearer {SECRETS['prod']['server.token']}"}).json()
+    servers.down.add("dev")
+    return answers | {"down": get("dev")}
+
+
+def _her_shared() -> str:
+    js = _js()
+    return js[js.index("// --- her: what the State view"):js.index("// --- the State view (v5.7")]
+
+
+def _state_eval(tmp_path, body):
+    import json
+
+    js = _js()
+    section = js[js.index("// --- the State view (v5.7"):js.index("// --- the Schedule view")]
+    script = (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+              + f"\nconst STRINGS = {json.dumps(_strings())};\nconst A = {json.dumps(_her_answers(tmp_path))};\n" + """
+const state = { view: "state", instance: "prod", agent: "lili", instances: ["prod", "dev"] };
+const SECTION = new N("section"), calls = [];
+let ANSWER = "prod";
+const $ = (sel) => sel === "#state" ? SECTION : SECTION.all().find((n) => n.className === "st") || null;
+const retryNow = () => {}, dur = (s) => `${s} s`, agentName = () => "Lili", go = () => {};
+const api = async (path) => { calls.push(path); return structuredClone(A[ANSWER]); };
+""" + _view_helpers("t", "el", "svgEl", "errorState", "agentCard", "herOn") + _her_shared() + section + """
+const all = (n = SECTION) => n.all();
+const byClass = (c, n) => all(n).filter((x) => (x.className || x.attrs.class || "").split(" ").includes(c));
+const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
+const texts = (c, n) => byClass(c, n).map(words);
+const button = (text) => all().find((n) => n.tag === "button" && words(n).startsWith(text));
+const out = {};
+(async () => {
+""" + body + """
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+""")
+    return _node_eval(script)
+
+
+def test_v5_7_the_state_view_shows_her_day_as_the_window_does(tmp_path):
+    got = _state_eval(tmp_path, """
+  await renderState();
+  Object.assign(out, { calls: [...calls], same: JSON.stringify(A.prod.today) === JSON.stringify(A.window), kicker: texts("kicker"),
+    res: texts("res"), theme: texts("theme"), folded: texts("reading"), last: texts("st-last")[0], width: byClass("bar")[0].children[0].attrs.style,
+    rows: all().filter((n) => n.attrs["data-name"]).map((n) => [n.attrs["data-name"], words(n)]), phase: texts("bio-phase")[0],
+    labels: all().filter((n) => n.tag === "svg" && n.attrs["aria-label"]).map((n) => n.attrs["aria-label"]),
+    bars: byClass("day").length, sines: byClass("sine").map((n) => n.attrs.points), level: texts("level")[0],
+    steps: byClass("steps")[0].children.map((n) => [n.className, words(n)]), cards: texts("st-card").slice(-2),
+    html: all().some((n) => "innerHTML" in n.attrs), img: all().some((n) => n.tag === "img") });
+  button("The full reading").on.click(); out.reading = byClass("reading")[0].children.map(words);
+  const page = SECTION.children[0];
+  await renderState(); out.kept = SECTION.children[0] === page;  // nothing changed: the page is left alone
+  A.prod.last.reply.text = "нове"; A.prod.last.reply.intensity = 0.25;
+  await renderState(); out.redrawn = SECTION.children[0] !== page; out.stillOpen = texts("reading").length; out.i = texts("i")[0];
+""")
+    assert got["calls"] == ["/api/agents/lili/prod/state"] and got["same"] is True
+    assert got["kicker"] == ["Mood of the day · made at 15:00 on prod", "Last reply · 14:55"]
+    assert got["res"] == ["Тиха зосередженість."]
+    assert got["theme"] == ["Quiet Collapse quiet-collapse · burnout, flickering neon"] and got["folded"] == []
+    assert got["last"] == "Last reply · 14:55 🥰 tender intensity 0.6 after «Як пройшов твій день?» · window"
+    assert got["width"] == "width:60%"
+    assert [r[0] for r in got["rows"]] == ["physical", "emotional", "intellectual", "hormonal"]
+    assert [r[1] for r in got["rows"]] == ["Physical 23 d +0.14", "Emotional 28 d −0.97", "Intellectual 33 d +0.00", "Hormonal 28 d 2/28"]
+    assert got["phase"].startswith("menstrual · 3 days left") and got["bars"] == 29
+    assert got["labels"][0] == "Physical +0.14, mid, falling, 23-day cycle"
+    assert got["labels"][3] == "Hormonal, day 2 of 28, menstrual, 3 days left"
+    assert got["level"] == "2 Friendly"
+    assert got["steps"] == [["on", "1 · Polite"], ["on", "2 · Friendly"], ["", "3 · Warm"], ["", "4 · Close"], ["", "5 · Dearest"]]
+    assert got["cards"] == ["Needs Arrives in a later version.", "Today’s plans Arrives in a later version."]
+    assert got["reading"] == ["Сонце в Рибах.", "День тихий."] and got["html"] is False and got["img"] is False
+    assert got["kept"] and got["redrawn"] and got["stillOpen"] == 1 and got["i"] == "intensity 0.25"
+
+
+def test_v5_7_the_state_view_without_a_mood_a_reply_an_answer_or_a_new_server(tmp_path):
+    got = _state_eval(tmp_path, """
+  state.instance = ANSWER = "dev"; await renderState();
+  Object.assign(out, { kicker: texts("kicker"), mood: texts("st-mood")[0], last: texts("st-last")[0], rows: byClass("bio-row").length });
+  ANSWER = "old"; await renderState(); out.old = texts("st-last")[0];
+  ANSWER = "down"; await renderState(); out.down = words(SECTION);
+  A.prod.last.reply.own = true; A.prod.last.asked = null; A.prod.last.reply.channel = null; A.prod.today.mood.theme = "";
+  A.prod.today.mood.made_at = null; A.prod.today.mood.reading = "## Ранок\\n**Тихо.**\\nДощ.\\n\\nВечір.";
+  A.prod.last.reply.when = "2026-11-08T21:16:00+02:00";
+  state.instance = ANSWER = "prod"; await renderState(); button("The full reading").on.click();
+  Object.assign(out, { own: texts("after")[0], theme: texts("theme")[0], unknown: texts("kicker"), plain: byClass("reading")[0].children.map(words) });
+  const late = renderState(); state.instance = "dev"; await late; out.late = sv.instance;  // the switcher moved on: dropped
+  out.when = [whenShort("2025-12-24T07:12:04+02:00", "2026-11-10"), whenShort("", "2026-11-10"), whenShort("junk")];
+  out.cut = [oneLine("а  б\\nв", 10), oneLine("😄".repeat(5), 4)];
+""")
+    assert got["kicker"][0] == "Mood of the day · on dev" and got["rows"] == 4  # the rhythms don't wait for the mood
+    assert "Today’s state isn’t ready yet. It is made once each local day" in got["mood"]
+    assert got["last"] == "Last reply No reply yet."
+    assert got["old"] == "Last reply dev’s server is older than v5.7 It doesn’t serve the conversation; the rest is what it answers."
+    assert "dev’s server didn’t answer: unreachable" in got["down"]
+    assert got["own"] == "she spoke first" and got["theme"] == "Everyday"
+    assert got["unknown"] == ["Mood of the day · on prod", "Last reply · 11-08 21:16"]
+    assert got["plain"] == ["Ранок Тихо. Дощ.", "Вечір."]
+    assert got["late"] == "prod" and got["when"] == ["2025-12-24 07:12", "", ""]
+    assert got["cut"] == ["а б в", "😄😄😄…"]
+
+
+def test_v5_7_the_cycles_are_drawn_as_the_window_draws_them():
+    import re
+
+    window = (STATIC.parent.parent / "desktop" / "ui" / "app.js").read_text(encoding="utf-8")
+
+    def both(js):
+        level = js[js.index("function bioLevel("):js.index("\n", js.index("function bioLevel("))]  # a one-liner
+        consts = "\n".join(re.search(rf"^const {n} = .*$", js, re.M).group(0) for n in ("BIO_W", "BIO_H", "BIO_SPAN", "PHASE_BAR"))
+        whole = "".join(js[(a := js.index(f"function {n}(")):js.index("\n}\n", a) + 3] for n in ("bioPoints", "phaseAt", "phaseLeft"))
+        return _node_eval(consts + "\n" + level + "\n" + whole + """
+const c = { day: 27, length: 28, phase: "pms", phases: [...Array(5).fill("menstrual"), ...Array(18).fill("luteal"), ...Array(5).fill("pms")] };
+console.log(JSON.stringify([[0, 11, 22].map((d) => bioPoints(d, 23)), [-1, 0, 0.33, 1].map(bioLevel), phaseLeft(c),
+  [-14, 0, 3, 14].map((o) => phaseAt(c, o)), PHASE_BAR]));""")
+
+    assert both(_js()) == both(window)
+
+
+def test_v5_7_the_overviews_agent_card_has_her_mood_and_last_reply_per_instance(tmp_path):
+    got = _state_eval(tmp_path, """
+  const inst = [{ name: "prod", up: true, turns_today: 2, last_turn_age_s: 5 }, { name: "dev", up: true, turns_today: 0, last_turn_age_s: null }];
+  A.prod.last.reply.text = "Перший рядок.\\n\\nДругий абзац.";
+  const card = agentCard(inst, null, { prod: A.prod, dev: A.dev });
+  Object.assign(out, { her: texts("agent-her", card), bare: texts("agent-her", agentCard(inst, null)),
+    down: texts("agent-her", agentCard(inst, null, { prod: A.down, dev: null })), old: texts("agent-her", agentCard(inst, null, { prod: A.old })) });
+""")
+    prod, dev = got["her"]
+    assert prod == ("Mood of the day Тиха зосередженість. Last reply 🥰 tender intensity 0.6 · 14:55 · window "
+                    "Перший рядок. Другий абзац.")
+    assert dev == "Mood of the day Today’s state isn’t ready yet."
+    assert got["bare"] == got["down"] == got["old"] == []
+
+
+def test_v5_7_the_overview_reads_her_state_again_only_after_a_new_turn_or_five_minutes(tmp_path):
+    js = _js()
+    seen = js[js.index("const herSeen = "):js.index("const herSeen = ") + js[js.index("const herSeen = "):].index("\n}\n") + 3]
+    got = _node_eval("""
+const state = { agent: "lili" }, calls = []; let FAIL = false, NOW_MS = 1e12; Date.now = () => NOW_MS;
+const api = async (p) => { calls.push(p); if (FAIL) throw new Error("500"); return { today: {}, error: null, n: calls.length }; };
+""" + seen + """
+(async () => {
+  const i = { name: "prod", up: true, turns_today: 2 }, out = {};
+  out.first = (await herState(i)).n; out.again = (await herState(i)).n;
+  out.turn = (await herState({ ...i, turns_today: 3 })).n;
+  NOW_MS += 6 * 60 * 1000; out.later = (await herState({ ...i, turns_today: 3 })).n;
+  out.down = await herState({ ...i, up: false }); FAIL = true; out.failed = await herState({ ...i, turns_today: 9 });
+  out.calls = calls.length; console.log(JSON.stringify(out));
+})();""")
+    assert got == {"first": 1, "again": 1, "turn": 2, "later": 3, "down": None, "failed": None, "calls": 4}
+
+
+def test_v5_7_her_words_and_faces_are_the_windows_and_the_authored_ones():
+    import json
+    import re
+
+    root = STATIC.parent.parent
+    window = json.loads((root / "desktop" / "ui" / "strings.en.json").read_text(encoding="utf-8"))
+    ours = _strings()["window"]
+    assert {k: ours[k] for k in ("themes", "closeness", "captions")} == {k: window[k] for k in ("themes", "closeness", "captions")}
+    assert ours["phase"] == {k.split(".")[1]: v for k, v in window.items() if k.startswith("phase.")}
+    assert ours["state"] == {k: window[f"state.{k}"] for k in ours["state"]}
+    assert (ours["everyday"], ours["cycleDay"]) == (window["panel.theme.everyday"], window["panel.cycle.day"])
+    faces = dict(re.findall(r"^(\w+)\s*=\s*(\S+)", (root / "core" / "emoji.md").read_text(encoding="utf-8"), re.M))
+    js = _js()
+    kept = js[js.index("const HER_EMOJI = "):js.index("};", js.index("const HER_EMOJI = "))]
+    assert dict(re.findall(r'(\w+): "([^"]+)"', kept)) == faces and len(faces) == 9
+
+
+def test_v5_7_the_state_view_is_the_first_of_her_group_and_refreshes_with_the_page():
+    js = _js()
+    agent = js[js.index("  agent: ["):js.index("const BODY")]
+    assert agent.index("nav.groups.her") < agent.index('id: "state"') < agent.index("nav.groups.howSheRuns")
+    assert '"state"].includes(state.view)) refresh()' in js
+    assert '<section id="state"' in (STATIC / "index.html").read_text(encoding="utf-8")
+

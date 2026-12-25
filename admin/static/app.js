@@ -89,6 +89,8 @@ const NAV = {
     { name: "nav.groups.audit", items: [
       { id: "audit", label: "nav.views.audit", icon: "fingerprint", both: true, section: "audit" }] }],
   agent: [
+    { name: "nav.groups.her", items: [
+      { id: "state", label: "nav.views.state", icon: "gauge", section: "state" }] },
     { name: "nav.groups.howSheRuns", items: [
       { id: "usage", label: "nav.views.usage", icon: "chart-bar", both: true, section: "usage" },
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
@@ -524,7 +526,7 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
-                prompt: renderPrompt };
+                prompt: renderPrompt, state: renderState };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -574,7 +576,7 @@ async function tick() {
   if ($("#app").hidden) return;
   try { await refreshData(); } catch (e) { return; }
   renderFrame();
-  if (["overview", "health", "incidents", "alerts"].includes(state.view)) refresh();
+  if (["overview", "health", "incidents", "alerts", "state"].includes(state.view)) refresh();
 }
 
 async function loadAgents() {  // the registry's agents once LUMI-342 serves them; until then the default one
@@ -731,7 +733,7 @@ function instanceCard(inst, alerts, incidents) {
         t("nav.views.logs"))));
 }
 
-function agentCard(instances, month) {
+function agentCard(instances, month, her = {}) {
   const name = agentName();
   const monthCost = (n) => month && month.by_instance ? month.by_instance[n] : null;
   return el("div", { class: "agent-card" },
@@ -745,7 +747,33 @@ function agentCard(instances, month) {
       el("span", { class: "turns" }, (month ? t("overview.thisMonth") + " · " : "")
         + t("overview.turns", { n: i.turns_today ?? 0 })),
       el("span", { class: "sub" }, i.last_turn_age_s == null ? t("overview.noTurn")
-        : t("overview.lastTurn", { ago: t("common.ago", { t: dur(i.last_turn_age_s) }) }))))));
+        : t("overview.lastTurn", { ago: t("common.ago", { t: dur(i.last_turn_age_s) }) })),
+      herOn(i.name, her[i.name])))));
+}
+
+function herOn(name, d) {  // v5.7: her mood and her last reply on one instance, under its figures (none while it can't say)
+  if (!d || !d.today) return "";
+  const mood = d.today.mood, r = d.last && d.last.reply;
+  return el("div", { class: "agent-her" },
+    el("span", { class: "kicker" }, t("overview.moodOfTheDay")),
+    mood ? el("p", { class: "mood", lang: "uk" }, mood.resolution) : el("p", { class: "dim" }, t("window.state.empty")),
+    !r ? "" : [el("span", { class: "kicker" }, t("overview.lastReply")),
+      el("div", { class: "feel" }, r.emotion ? [el("span", { class: "emoji" }, HER_EMOJI[r.emotion] || ""), el("span", {}, r.emotion)] : "",
+        el("span", { class: "m" }, [r.emotion && r.intensity != null ? intensityText(r.intensity) : "", whenShort(r.when, d.today.date),
+          channelLabel(r.channel)].filter(Boolean).join(" · "))),
+      el("p", { class: "said", lang: "uk" }, oneLine(r.text, 240))]);
+}
+
+const herSeen = {};  // instance → { key, at, data }: her state for the card, read again after a new turn or HER_FRESH_MS
+const HER_FRESH_MS = 5 * 60 * 1000;
+
+async function herState(i) {
+  if (!i.up) return null;
+  const key = `${state.agent}|${i.turns_today}`, kept = herSeen[i.name];
+  if (kept && kept.key === key && Date.now() - kept.at < HER_FRESH_MS) return kept.data;
+  const data = await api(`/api/agents/${state.agent}/${i.name}/state`).catch(() => null);
+  if (data && !data.error) herSeen[i.name] = { key, at: Date.now(), data };
+  return data;
 }
 
 async function renderOverview() {
@@ -756,8 +784,9 @@ async function renderOverview() {
     $("#overview").replaceChildren(emptyState("squares-four", t("overview.instances"), t("common.unreachable.never")));
     return;
   }
-  const [usage, feed, boxDay] = await Promise.all([api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null),
-    api("/api/events?hours=24").catch(() => null), api("/api/box?range=24h").catch(() => null)]);
+  const [usage, feed, boxDay, ...hers] = await Promise.all([api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null),
+    api("/api/events?hours=24").catch(() => null), api("/api/box?range=24h").catch(() => null), ...instances.map(herState)]);
+  const her = Object.fromEntries(instances.map((i, n) => [i.name, hers[n]]));
   if (state.view !== "overview") return;
   const month = usage ? usage.month : null;
   $("#overview").replaceChildren(el("div", { class: "ov" },
@@ -768,7 +797,7 @@ async function renderOverview() {
         instances.map((i) => instanceCard(i, state.data.alerts, state.data.incidents)))),
     el("section", {}, el("div", { class: "ov-head" }, el("h2", {}, t("overview.agents")),
       el("span", { class: "sub" }, t("overview.today"))),
-      el("div", { class: "agents-row", style: "margin-top:10px" }, agentCard(instances, month),
+      el("div", { class: "agents-row", style: "margin-top:10px" }, agentCard(instances, month, her),
         el("div", { class: "agent-slot" }, el("span", { class: "initial s30 slot" }, icon("plus", 14)),
           el("span", { class: "t" }, t("overview.secondAgent")), el("span", { class: "s" }, t("overview.secondAgentNote"))))),
     el("div", { class: "ov-pair" }, last24h(feed), usage ? monthCard(usage) : "")));
@@ -3956,6 +3985,196 @@ async function renderPrompt() {
   if (!same) { pv.open = new Set(); pv.copied = null; }  // another turn: folded again
   Object.assign(pv, { instance: name, data });
   drawPrompt();
+}
+
+// --- her: what the State view, the Overview's card and the History view share (v5.7) ------------------------------------
+// The first face of core/emoji.md for each of the nine emotions; the bands' stronger ones stay in the TUI.
+const HER_EMOJI = { joy: "😄", calm: "🙂", playful: "😏", tender: "🥰", thoughtful: "🤔", serious: "😐", surprise: "😮",
+                    doubt: "😕", sad: "😢" };
+const LAST_ASKED = 90;  // the owner's line under her last reply shows this many characters
+
+function channelLabel(name) { return name ? STRINGS.history.channels[name] || name : ""; }
+
+// A server's stamp as the server wrote it ("2026-12-25T07:12:04+02:00"): its own day and minute, whatever the browser's zone.
+function whenShort(iso, today) {  // "07:12" on that day, "12-24 07:12" before it, "2025-12-24 07:12" in another year
+  const m = /^(\d{4})-(\d{2}-\d{2})T(\d{2}:\d{2})/.exec(iso || "");
+  if (!m) return "";
+  if (today && `${m[1]}-${m[2]}` === today) return m[3];
+  return `${today && today.slice(0, 4) === m[1] ? "" : `${m[1]}-`}${m[2]} ${m[3]}`;
+}
+
+function oneLine(text, max) {  // a text on one line, cut at `max` characters (never between the halves of one)
+  const flat = [...String(text || "").replace(/\s+/g, " ").trim()];
+  return flat.length > max ? `${flat.slice(0, max - 1).join("").trimEnd()}…` : flat.join("");
+}
+
+function intensityText(v) { return t("agentState.intensity", { v: Number(v).toFixed(2).replace(/0$/, "") }); }
+
+function afterLine(last) {  // "after «…» · window", "she spoke first · window", or the channel alone
+  const words = last.reply.own ? t("agentState.spokeFirst")
+    : last.asked ? t("agentState.after", { text: oneLine(last.asked.text, LAST_ASKED) }) : "";
+  return [words, channelLabel(last.reply.channel)].filter(Boolean).join(" · ");
+}
+
+// --- the State view (v5.7 LUMI-374, design/v5/handoff/prototype/State.dc.html) -------------------------------------------
+// Her day on one instance (/api/agents/<agent>/<instance>/state — what the window's State shows at the same moment): the
+// mood with its theme and reading, her last reply, the biorhythms with the hormonal cycle, the closeness; the needs and
+// the plans have no data yet. Read-only: the mood is never made by opening this. The drawing of the cycles is the window's
+// (desktop/ui/app.js bioPoints, phaseAt, phaseLeft); its words are the window's too (strings.json "window").
+const BIO_W = 280;
+const BIO_H = 56;
+const BIO_SPAN = 28;  // days across the drawing: ±14
+const PHASE_BAR = { menstrual: 12, follicular: 26, ovulation: 46, luteal: 30, pms: 18 };
+const LONG_MOOD = 180;  // a longer resolution is set smaller
+const sv = { instance: null, data: null, reading: false };
+
+function bioLevel(value) { return value >= 0.33 ? "high" : value <= -0.33 ? "low" : "mid"; }
+
+function bioPoints(day, period) {  // the sine across ±14 days around today, as an SVG polyline's points
+  const pts = [];
+  for (let x = 0; x <= BIO_W; x += 4) {
+    const d = (x / BIO_W - 0.5) * BIO_SPAN;
+    pts.push(`${x},${(BIO_H / 2 - Math.sin((2 * Math.PI * (day + d)) / period) * (BIO_H / 2 - 4)).toFixed(1)}`);
+  }
+  return pts.join(" ");
+}
+
+function rhythm(v) {  // "+0.52" / "−0.31"; a value that rounds to zero reads "+0.00", never "−0.00"
+  const r = Math.round((Number(v) || 0) * 100) / 100;
+  return (r < 0 ? "−" : "+") + Math.abs(r).toFixed(2);
+}
+
+function phaseAt(c, offset) {  // the phase key `offset` days from today, the cycle repeating
+  const n = c.length;
+  return c.phases[(((c.day - 1 + offset) % n) + n) % n];
+}
+
+function phaseLeft(c) {  // days left in today's phase after today
+  let left = 0;
+  while (left < c.length - 1 && phaseAt(c, left + 1) === c.phase) left += 1;
+  return left;
+}
+
+function bioPlot(label, y, ...marks) {  // one cycle's drawing: today's line and dot over the marks
+  return el("div", { class: "bio-plot" },
+    svgEl("svg", { viewBox: `0 0 ${BIO_W} ${BIO_H}`, preserveAspectRatio: "none", role: "img", "aria-label": label }, ...marks.flat(),
+      svgEl("line", { x1: BIO_W / 2, x2: BIO_W / 2, y1: 0, y2: BIO_H, class: "today" })),
+    el("span", { class: "dot", style: `top:${((y / BIO_H) * 100).toFixed(1)}%` }));
+}
+
+function bioRow(b) {
+  const words = `${t(`window.state.${bioLevel(b.value)}`)}, ${t(`window.state.${b.trend}`)}`;
+  const name = t(`window.state.${b.name}`), period = t("agentState.period", { p: b.period });
+  return el("div", { class: "bio-row", "data-name": b.name },
+    el("span", { class: "n" }, name, el("span", { class: "p" }, `${b.period} d`)),
+    bioPlot(`${name} ${rhythm(b.value)}, ${words}, ${period}`, BIO_H / 2 - b.value * (BIO_H / 2 - 4),
+      svgEl("line", { x1: 0, x2: BIO_W, y1: BIO_H / 2, y2: BIO_H / 2, class: "zero" }),
+      svgEl("polyline", { points: bioPoints(b.day, b.period), class: "sine" })),
+    el("span", { class: "v", title: words }, rhythm(b.value),
+      icon(b.trend === "rising" ? "arrow-up-right" : "arrow-down-right", 14)));
+}
+
+function hormonalRow(c) {  // one bar a day across the same ±14 days, its height by the phase, as the window draws it
+  const left = phaseLeft(c), phase = t(`window.phase.${c.phase}`), name = t("window.state.hormonal");
+  const leftText = left === 0 ? t("window.state.last_day") : left === 1 ? t("window.state.day_left")
+    : t("window.state.days_left", { n: left });
+  const step = BIO_W / BIO_SPAN, bars = [];
+  for (let off = -BIO_SPAN / 2; off <= BIO_SPAN / 2; off += 1) {
+    const key = phaseAt(c, off), h = PHASE_BAR[key] || 20;
+    bars.push(svgEl("rect", { x: ((off + BIO_SPAN / 2) * step - step * 0.4).toFixed(1), y: BIO_H - h,
+                              width: (step * 0.8).toFixed(1), height: h, class: `day ph-${key}` }));
+  }
+  return [el("div", { class: "bio-row", "data-name": "hormonal" },
+    el("span", { class: "n" }, name, el("span", { class: "p" }, `${c.length} d`)),
+    bioPlot(`${name}, ${t("window.cycleDay", { d: c.day, n: c.length })}, ${phase}, ${leftText}`,
+            Math.max(4, BIO_H - (PHASE_BAR[c.phase] || 20) - 6), bars),
+    el("span", { class: "v" }, `${c.day}/${c.length}`)),
+  el("p", { class: "bio-phase" }, `${phase} · ${leftText}`, c.note ? el("span", { lang: "uk" }, c.note) : "")];
+}
+
+function moodParagraphs(text) {  // her reading as paragraphs of plain text (its Markdown marks dropped)
+  return String(text || "").split(/\n\s*\n/).map((p) => p.replace(/^\s{0,3}#{1,6}\s+/gm, "").replace(/\*\*|__/g, "").trim())
+    .filter(Boolean);
+}
+
+function moodCard(today, instance) {
+  const mood = today.mood;
+  const kicker = (text) => el("span", { class: "kicker hers" }, `${t("agentState.moodOfTheDay")} · ${text}`);
+  if (!mood) {
+    return el("div", { class: "st-mood" }, kicker(t("agentState.onInstance", { instance })),
+      el("p", { class: "none" }, t("window.state.empty")), el("p", { class: "dim" }, t("window.state.empty_note")));
+  }
+  const made = /T(\d{2}:\d{2})/.exec(mood.made_at || "");
+  const theme = STRINGS.window.themes[mood.theme];
+  const reading = moodParagraphs(mood.reading);
+  return el("div", { class: "st-mood" },
+    kicker(made ? t("agentState.madeAt", { time: made[1], instance }) : t("agentState.onInstance", { instance })),
+    el("p", { class: `res ${(mood.resolution || "").length > LONG_MOOD ? "long" : ""}`.trim(), lang: "uk" }, mood.resolution || ""),
+    el("div", { class: "theme" }, el("span", { class: "n" }, theme ? theme.name : t("window.everyday")),
+      theme ? el("span", { class: "s" }, `${mood.theme} · ${theme.scene}`) : ""),
+    !reading.length ? "" : el("button", { class: "btn btn-ghost", type: "button", "aria-expanded": String(sv.reading),
+                                          onclick: () => { sv.reading = !sv.reading; drawState(); } },
+      icon(sv.reading ? "caret-down" : "caret-right", 12), t("agentState.fullReading")),
+    sv.reading ? el("div", { class: "reading", lang: "uk" }, reading.map((p) => el("p", {}, p))) : "");
+}
+
+function lastReplyCard(d, today) {
+  const last = d.last;
+  const kicker = (when) => el("span", { class: "kicker" }, [t("agentState.lastReply"), when].filter(Boolean).join(" · "));
+  if (d.old) {
+    return el("div", { class: "st-last" }, kicker(""), el("p", {}, t("agentState.old", { instance: d.instance })),
+      el("p", { class: "dim" }, t("agentState.oldNote")));
+  }
+  if (!last) return el("div", { class: "st-last" }, kicker(""), el("p", { class: "dim" }, t("agentState.noReply")));
+  const r = last.reply, v = r.intensity;
+  return el("div", { class: "st-last" }, kicker(whenShort(r.when, today.date)),
+    !r.emotion ? "" : el("div", { class: "feel", title: t(`window.captions.${r.emotion}`) },
+      el("span", { class: "emoji" }, HER_EMOJI[r.emotion] || ""),
+      el("div", {}, el("span", { class: "n" }, r.emotion), v == null ? "" : el("span", { class: "i" }, intensityText(v)))),
+    !r.emotion || v == null ? "" : el("div", { class: "bar" }, el("div", { style: `width:${Math.round(v * 100)}%` })),
+    el("span", { class: "after", lang: "uk" }, afterLine(last)));
+}
+
+function closenessCard(c) {
+  const level = c && c.level >= 1 && c.level <= 5 ? c.level : 0, names = STRINGS.window.closeness;
+  return el("section", { class: "st-card" },
+    el("div", { class: "st-h" }, el("h2", {}, t("agentState.closeness")),
+      level ? el("span", {}, t("agentState.levelOf", { n: level })) : ""),
+    el("div", { class: "level" }, el("span", { class: "num" }, level || "—"), level ? el("span", { class: "n" }, names[level - 1]) : ""),
+    el("div", { class: "steps" }, names.map((n, i) => el("div", { class: i < level ? "on" : "" },
+      el("span", { class: "seg" }), el("span", { class: `l ${i + 1 === level ? "now" : ""}`.trim() }, `${i + 1} · ${n}`)))));
+}
+
+function laterCard(title) {
+  return el("section", { class: "st-card" }, el("div", { class: "st-h" }, el("h2", {}, title)),
+    el("p", { class: "dim" }, t("window.state.plan_later")));
+}
+
+function drawState() {
+  const d = sv.data, name = sv.instance;
+  if (!d || name !== state.instance) return;
+  if (d.error) {
+    $("#state").replaceChildren(errorState(t("nav.views.state"), t("agentState.unreachable", { instance: name, error: d.error })));
+    return;
+  }
+  const today = d.today || {}, bio = today.biorhythms || [];
+  const cycle = today.cycle && (today.cycle.phases || []).length ? today.cycle : null;
+  $("#state").replaceChildren(el("div", { class: "st" },
+    el("section", { class: "st-hero" }, moodCard(today, name), lastReplyCard(d, today)),
+    !bio.length && !cycle ? "" : el("section", { class: "st-card" },
+      el("div", { class: "st-h" }, el("h2", {}, t("agentState.biorhythms")), el("span", {}, t("agentState.bioNote"))),
+      bio.map(bioRow), cycle ? hormonalRow(cycle) : ""),
+    closenessCard(today.closeness), laterCard(t("agentState.needs")), laterCard(t("agentState.plans"))));
+}
+
+async function renderState() {
+  const name = state.instance;
+  const data = await api(`/api/agents/${state.agent}/${name}/state`);
+  if (state.instance !== name) return;
+  const same = sv.instance === name && $("#state .st") && JSON.stringify(sv.data) === JSON.stringify(data);
+  if (sv.instance !== name) sv.reading = false;
+  Object.assign(sv, { instance: name, data });
+  if (!same) drawState();  // the refresh every 30 s leaves an unchanged page alone (a selected text stays selected)
 }
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------

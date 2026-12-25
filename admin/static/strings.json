@@ -827,7 +827,19 @@
     "closeness": "Closeness",
     "needs": "Needs",
     "plans": "Today’s plans",
-    "lastReply": "Last reply"
+    "lastReply": "Last reply",
+    "madeAt": "made at {time} on {instance}",
+    "onInstance": "on {instance}",
+    "intensity": "intensity {v}",
+    "after": "after «{text}»",
+    "spokeFirst": "she spoke first",
+    "noReply": "No reply yet.",
+    "bioNote": "fourteen days either side of today",
+    "period": "{p}-day cycle",
+    "levelOf": "level {n} of 5",
+    "old": "{instance}’s server is older than v5.7",
+    "oldNote": "It doesn’t serve the conversation; the rest is what it answers.",
+    "unreachable": "{instance}’s server didn’t answer: {error}"
   },
   "history": {
     "search": "search the conversation",
@@ -836,7 +848,14 @@
     "owner": "Owner",
     "tools": "{n} tools",
     "failed": "{n} failed",
-    "noResults": "Nothing matches «{q}»"
+    "noResults": "Nothing matches «{q}»",
+    "channels": {
+      "window": "window",
+      "telegram": "Telegram",
+      "tui": "TUI",
+      "cli": "CLI",
+      "api": "API"
+    }
   },
   "summaries": {
     "tiers": [
@@ -1329,5 +1348,93 @@
       "housekeeping": "Housekeeping",
       "voice": "Voice"
     }
+  },
+  "window": {
+    "themes": {
+      "3am": {
+        "name": "3 AM",
+        "scene": "a night rooftop, rain, the city below"
+      },
+      "day-after": {
+        "name": "The Day After",
+        "scene": "quiet grief, a grey morning"
+      },
+      "furious": {
+        "name": "Furious",
+        "scene": "rage that looks like calm, a storm behind"
+      },
+      "dissociation": {
+        "name": "Dissociation",
+        "scene": "semi-transparent, fading at the edges"
+      },
+      "last-memory": {
+        "name": "The Last Memory",
+        "scene": "golden hour, petals and ash"
+      },
+      "quiet-collapse": {
+        "name": "Quiet Collapse",
+        "scene": "burnout, flickering neon"
+      },
+      "im-fine": {
+        "name": "I'm Fine",
+        "scene": "a too-perfect smile, a crack"
+      },
+      "drowning": {
+        "name": "Drowning",
+        "scene": "the surface light somewhere above"
+      },
+      "vigil": {
+        "name": "Vigil",
+        "scene": "a dark room, a single candle"
+      },
+      "calm-before": {
+        "name": "The Calm Before",
+        "scene": "a sky too still, golden light"
+      }
+    },
+    "closeness": [
+      "Polite",
+      "Friendly",
+      "Warm",
+      "Close",
+      "Dearest"
+    ],
+    "captions": {
+      "joy": "lit up, openly glad",
+      "calm": "quietly here",
+      "playful": "a teasing little smile",
+      "tender": "soft and warm",
+      "thoughtful": "somewhere in thought",
+      "serious": "level and present",
+      "surprise": "caught off guard",
+      "doubt": "not quite sure",
+      "sad": "a quiet heaviness"
+    },
+    "phase": {
+      "menstrual": "menstrual",
+      "follicular": "follicular",
+      "ovulation": "ovulation",
+      "luteal": "luteal",
+      "pms": "PMS"
+    },
+    "state": {
+      "physical": "Physical",
+      "emotional": "Emotional",
+      "intellectual": "Intellectual",
+      "hormonal": "Hormonal",
+      "low": "low",
+      "mid": "mid",
+      "high": "high",
+      "rising": "rising",
+      "falling": "falling",
+      "days_left": "{n} days left",
+      "day_left": "1 day left",
+      "last_day": "last day of the phase",
+      "plan_later": "Arrives in a later version.",
+      "empty": "Today’s state isn’t ready yet.",
+      "empty_note": "It is made once each local day, the first time she needs it."
+    },
+    "everyday": "Everyday",
+    "cycleDay": "day {d} of {n}"
   }
 }
