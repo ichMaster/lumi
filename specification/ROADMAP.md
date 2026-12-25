@@ -2566,7 +2566,7 @@ through the panel to a real server over a fixture store → the next prompt carr
 
 ### v5.9 — Лілі in the panel II: thoughts, gallery, journal and files
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-381…386).
 
 **Goal:** the window's views in the panel, for both instances.
 
