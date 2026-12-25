@@ -1,5 +1,6 @@
 """v2.10 — the admin panel's static page: the login really hides, data is never rendered as HTML."""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,19 @@ import pytest
 pytestmark = pytest.mark.usefixtures("roomy_admin_disk")  # the world's disk, never the host's (tests/conftest.py)
 
 STATIC = Path(__file__).resolve().parents[2] / "admin" / "static"
+
+
+@pytest.fixture(autouse=True)
+def box_zone(monkeypatch):
+    """The box's time zone, as compose sets it, for the server's answers and for node — the hours a page shows are the
+    same on the owner's Mac and on the runner, which is in UTC (v5.7 code review #1)."""
+    from tests._admin_world import BOX_ZONE
+
+    monkeypatch.setenv("TZ", BOX_ZONE)
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
 
 def test_hidden_always_hides_whatever_the_class_says():
@@ -932,9 +946,12 @@ Object.defineProperty(N.prototype, "classList", { get() { const self = this; ret
   const s = new Set(self.className.split(" ").filter(Boolean)); if (on) s.add(c); else s.delete(c);
   self.className = [...s].join(" "); } }; } });
 N.prototype.querySelectorAll = function (sel) {
-  return this.all().slice(1).filter((n) => (n.className || "").split(" ").includes(sel.slice(1)));
+  return this.all().slice(1).filter((n) => sel[0] === "[" ? sel.slice(1, -1) in n.attrs : (n.className || "").split(" ").includes(sel.slice(1)));
 };
+N.prototype.contains = function (n) { return this.all().includes(n); };
 N.prototype.focus = function () { document.activeElement = this; };
+Object.defineProperty(N.prototype, "dataset", { get() { return Object.fromEntries(Object.entries(this.attrs)
+  .filter(([k]) => k.startsWith("data-")).map(([k, v]) => [k.slice(5), v])); } });
 Object.defineProperty(N.prototype, "isConnected", { get() {
   let n = this;
   for (; n.parent; n = n.parent) if (!n.parent.children.includes(n)) return false;
@@ -3789,6 +3806,8 @@ def test_v5_7_the_state_view_shows_her_day_as_the_window_does(tmp_path):
   button("The full reading").on.click(); out.reading = byClass("reading")[0].children.map(words);
   const page = SECTION.children[0];
   await renderState(); out.kept = SECTION.children[0] === page;  // nothing changed: the page is left alone
+  button("The full reading").focus(); button("The full reading").on.click(); button("The full reading").on.click();
+  out.focus = document.activeElement === button("The full reading");  // the pressed control was replaced twice
   A.prod.last.reply.text = "нове"; A.prod.last.reply.intensity = 0.25;
   await renderState(); out.redrawn = SECTION.children[0] !== page; out.stillOpen = texts("reading").length; out.i = texts("i")[0];
 """)
@@ -3807,7 +3826,7 @@ def test_v5_7_the_state_view_shows_her_day_as_the_window_does(tmp_path):
     assert got["steps"] == [["on", "1 · Polite"], ["on", "2 · Friendly"], ["", "3 · Warm"], ["", "4 · Close"], ["", "5 · Dearest"]]
     assert got["cards"] == ["Needs Arrives in a later version.", "Today’s plans Arrives in a later version."]
     assert got["reading"] == ["Сонце в Рибах.", "День тихий."] and got["html"] is False and got["img"] is False
-    assert got["kept"] and got["redrawn"] and got["stillOpen"] == 1 and got["i"] == "intensity 0.25"
+    assert got["kept"] and got["focus"] and got["redrawn"] and got["stillOpen"] == 1 and got["i"] == "intensity 0.25"
 
 
 def test_v5_7_the_state_view_without_a_mood_a_reply_an_answer_or_a_new_server(tmp_path):
@@ -3816,6 +3835,11 @@ def test_v5_7_the_state_view_without_a_mood_a_reply_an_answer_or_a_new_server(tm
   Object.assign(out, { kicker: texts("kicker"), mood: texts("st-mood")[0], last: texts("st-last")[0], rows: byClass("bio-row").length });
   ANSWER = "old"; await renderState(); out.old = texts("st-last")[0];
   ANSWER = "down"; await renderState(); out.down = words(SECTION);
+  const part = structuredClone(A.prod);  // one of its reads failed: said so, never "nothing yet"
+  Object.assign(A.prod, { today: null, today_error: "HTTP 500", last: null, last_error: "unreachable" });
+  state.instance = ANSWER = "prod"; await renderState();
+  out.part = [texts("st-mood")[0], texts("st-last")[0], byClass("level").length];
+  A.prod = part; out.card = texts("agent-her", agentCard([{ name: "prod", up: true }], null, { prod: { ...part, last: null, last_error: "HTTP 500" } }))[0];
   A.prod.last.reply.own = true; A.prod.last.asked = null; A.prod.last.reply.channel = null; A.prod.today.mood.theme = "";
   A.prod.today.mood.made_at = null; A.prod.today.mood.reading = "## Ранок\\n**Тихо.**\\nДощ.\\n\\nВечір.";
   A.prod.last.reply.when = "2026-11-08T21:16:00+02:00";
@@ -3830,6 +3854,9 @@ def test_v5_7_the_state_view_without_a_mood_a_reply_an_answer_or_a_new_server(tm
     assert got["last"] == "Last reply No reply yet."
     assert got["old"] == "Last reply dev’s server is older than v5.7 It doesn’t serve the conversation; the rest is what it answers."
     assert "dev’s server didn’t answer: unreachable" in got["down"]
+    assert got["part"] == ["Mood of the day · on prod The server didn’t answer this: HTTP 500",
+                           "Last reply The server didn’t answer this: unreachable", 0]
+    assert "Last reply The server didn’t answer this: HTTP 500" in got["card"]
     assert got["own"] == "she spoke first" and got["theme"] == "Everyday"
     assert got["unknown"] == ["Mood of the day · on prod", "Last reply · 11-08 21:16"]
     assert got["plain"] == ["Ранок Тихо. Дощ.", "Вечір."]
@@ -3871,10 +3898,10 @@ def test_v5_7_the_overviews_agent_card_has_her_mood_and_last_reply_per_instance(
 
 def test_v5_7_the_overview_reads_her_state_again_only_after_a_new_turn_or_five_minutes(tmp_path):
     js = _js()
-    seen = js[js.index("const herSeen = "):js.index("const herSeen = ") + js[js.index("const herSeen = "):].index("\n}\n") + 3]
+    seen = js[js.index("const herSeen = "):js.index("async function renderOverview(")]
     got = _node_eval("""
-const state = { agent: "lili" }, calls = []; let FAIL = false, NOW_MS = 1e12; Date.now = () => NOW_MS;
-const api = async (p) => { calls.push(p); if (FAIL) throw new Error("500"); return { today: {}, error: null, n: calls.length }; };
+const state = { agent: "lili" }, calls = []; let FAIL = false, PART = {}, NOW_MS = 1e12; Date.now = () => NOW_MS;
+const api = async (p) => { calls.push(p); if (FAIL) throw new Error("500"); return { today: {}, error: null, n: calls.length, ...PART }; };
 """ + seen + """
 (async () => {
   const i = { name: "prod", up: true, turns_today: 2 }, out = {};
@@ -3882,9 +3909,34 @@ const api = async (p) => { calls.push(p); if (FAIL) throw new Error("500"); retu
   out.turn = (await herState({ ...i, turns_today: 3 })).n;
   NOW_MS += 6 * 60 * 1000; out.later = (await herState({ ...i, turns_today: 3 })).n;
   out.down = await herState({ ...i, up: false }); FAIL = true; out.failed = await herState({ ...i, turns_today: 9 });
-  out.calls = calls.length; console.log(JSON.stringify(out));
+  out.calls = calls.length; FAIL = false;
+  out.kept = [herKept([i]).prod.n, herKept([{ ...i, up: false }]), herKept([{ name: "dev", up: true }])];
+  PART = { last_error: "HTTP 500" }; const j = { ...i, turns_today: 5 };
+  out.part = [(await herState(j)).n, (await herState(j)).n, herKept([j]).prod.last_error];  // a partial answer is asked again
+  console.log(JSON.stringify(out));
 })();""")
-    assert got == {"first": 1, "again": 1, "turn": 2, "later": 3, "down": None, "failed": None, "calls": 4}
+    assert got == {"first": 1, "again": 1, "turn": 2, "later": 3, "down": None, "failed": None, "calls": 4,
+                   "kept": [3, {}, {}], "part": [5, 6, "HTTP 500"]}
+
+
+def test_v5_7_the_overview_is_drawn_before_a_slow_server_gave_her_state():
+    js = _js()
+    whole = js[js.index("async function renderOverview("):js.index("\n}\n", js.index("async function renderOverview(")) + 3]
+    got = _node_eval(FAKE_DOM + LOG_DOM + """
+const SECTION = new N("section"), $ = () => SECTION, out = {}, t = (k) => k, icon = () => "", emptyState = () => "", refreshData = async () => {};
+const el = (tag, attrs, ...kids) => { const n = new N(tag); n.className = attrs.class || ""; n.append(...kids.flat().filter(Boolean)); return n; };
+const state = { view: "overview", agent: "lili", data: { overview: { instances: [{ name: "prod" }] }, alerts: [], incidents: [] } };
+const api = async () => null, boxStrip = () => "", instanceCard = () => "", last24h = () => "", monthCard = () => "";
+const herKept = () => ({ prod: "kept" }), agentCard = (i, m, her) => el("b", { class: "agent" }, String(her.prod));
+let open; const herState = () => new Promise((r) => { open = r; });
+const shown = () => SECTION.querySelectorAll(".agent").map((n) => n.textContent);
+""" + whole + """
+(async () => {
+  const first = renderOverview(); await new Promise((r) => setTimeout(r, 5)); out.before = shown(); open("read"); await first; out.after = shown();
+  const second = renderOverview(); await new Promise((r) => setTimeout(r, 5)); SECTION.replaceChildren(el("b", { class: "agent" }, "later"));
+  open("late"); await second; out.late = shown(); console.log(JSON.stringify(out));
+})();""")
+    assert got == {"before": ["kept"], "after": ["read"], "late": ["later"]}
 
 
 def test_v5_7_her_words_and_faces_are_the_windows_and_the_authored_ones():
@@ -3918,8 +3970,6 @@ def test_v5_7_the_state_view_is_the_first_of_her_group_and_refreshes_with_the_pa
 TALK_DOM = """
 N.prototype.removeAttribute = function (k) { delete this.attrs[k]; };
 Object.defineProperty(N.prototype, "value", { get() { return this.typed ?? this.attrs.value ?? ""; }, set(v) { this.typed = v; } });
-Object.defineProperty(N.prototype, "dataset", { get() { return Object.fromEntries(Object.entries(this.attrs)
-  .filter(([k]) => k.startsWith("data-")).map(([k, v]) => [k.slice(5), v])); } });
 Object.assign(N.prototype, { scrollTop: 0, scrollHeight: 1000, scrollIntoView(o) { scrolls.push([this.className, words(this).slice(0, 40), o.block]); } });
 """
 
@@ -3971,7 +4021,8 @@ const pad2 = (n) => String(n).padStart(2, "0"), clock = (d) => d.toTimeString().
 const count = (n) => n == null ? "—" : String(n), agentName = () => "Lili";
 const showToast = (m, tone) => toasts.push([m, tone]), retryNow = () => {}, loadingState = () => el("div", { class: "state-loading" });
 const setInstance = (n) => { state.instance = n; }, go = (v) => went.push([v, state.instance]);
-const fetch = async (url, o) => { fetched.push([url, o.headers.Authorization]); return { ok: !url.includes("none"), blob: async () => "BLOB" }; };
+let BROKEN = false;
+const fetch = async (url, o) => { fetched.push([url, o.headers.Authorization]); return { ok: !BROKEN, blob: async () => "BLOB" }; };
 URL.createObjectURL = (b) => `blob:${b}`; URL.revokeObjectURL = (u) => fetched.push(["revoked", u]);
 let GATE = null;
 const api = async (path) => {
@@ -4020,7 +4071,8 @@ def test_v5_7_the_history_pages_back_to_the_beginning_with_the_place_kept(tmp_pa
     assert got["place"] == 1030 and got["again"] == 1  # the same message stays on the screen; no second fetch
     assert got["days"] == ["Sunday · 2026-11-08", "Monday · 2026-11-09", "Tuesday · 2026-11-10"]
     assert got["full"] == 9 and got["gone"] is True
-    assert got["whole"].count("tk-ledger") == 1 and got["whole"].index("tk-ledger") == 5  # after her own line of 11-09
+    # after her own line of 11-09: the turn that owns the ledger's oldest record began before it, and lists its tools
+    assert got["whole"].count("tk-ledger") == 1 and got["whole"].index("tk-ledger") == 5
     assert got["own"] == "15:00 Lili 😏 playful · she spoke first Я тут подумала про дощ…"
     assert got["first"] == "15:00 Owner window Добраніч, Лілі."
 
@@ -4031,14 +4083,14 @@ def test_v5_7_a_replys_tools_are_folded_and_the_failed_ones_named(tmp_path):
   const chip = () => byClass("tk-chip")[0];
   out.sum = words(chip()); out.folded = texts("tk-table"); chip().on.click();
   Object.assign(out, { rows: byClass("tk-table")[0].children.map((r) => [r.className, words(r)]), open: chip().attrs["aria-expanded"] });
-  chip().on.click(); out.shut = byClass("tk-table").length;
+  chip().focus(); chip().on.click(); out.shut = byClass("tk-table").length; out.focus = document.activeElement === chip();
   out.one = toolsSummary([{ tool: "journal_read", outcome: "ok" }]); out.same = toolsSummary([{ tool: "a", outcome: "ok" }, { tool: "a", outcome: "refused" }]);
 """)
     assert got["sum"] == "5 tools · 4 kinds · 2 failed" and got["folded"] == []
     assert got["rows"][0] == ["row", "news_search query=news_search ok 412 ms"]
     assert got["rows"][1] == ["row bad", "web_lookup query=web_lookup TimeoutError 15.0 s"]
     assert [r[0] for r in got["rows"]] == ["row", "row bad", "row", "row bad", "row"]
-    assert got["open"] == "true" and got["shut"] == 0
+    assert got["open"] == "true" and got["shut"] == 0 and got["focus"] is True
     assert got["one"] == {"text": "1 tool · journal_read", "failed": 0} and got["same"] == {"text": "2 tools · a", "failed": 1}
 
 
@@ -4051,6 +4103,8 @@ def test_v5_7_the_search_counts_walks_the_matches_and_opens_a_found_day(tmp_path
     now: texts("now").map((x) => x.slice(0, 30)), foot: texts("tk-ledger") });
   await stepMatch(1); out.second = [words(hv.ui.counter), texts("now")[0].slice(0, 11), scrolls.at(-1)[2]];
   await stepMatch(1); out.last = words(hv.ui.counter);  // no older one: it stays
+  hv.ui.steps[1].focus(); hv.ui.steps[1].on.click(); await wait(); out.arrow = [words(hv.ui.counter), document.activeElement === hv.ui.steps[1], hv.ui.steps[1].isConnected];
+  await stepMatch(1);
   hv.ui.search.on.keydown({ key: "Enter", shiftKey: true, target: hv.ui.search, preventDefault() {} }); await wait(); out.back = words(hv.ui.counter);
   await stepMatch(1); scrolls.length = 0;
   await button("Open its day").on.click(); await wait();
@@ -4062,7 +4116,7 @@ def test_v5_7_the_search_counts_walks_the_matches_and_opens_a_found_day(tmp_path
     assert got["count"] == "2 matches · 1 of 2" and got["marks"] == ["птах", "Птах"]
     assert got["now"][0].startswith("15:40 Lili") and got["foot"] == ["These are the last 30 days. Search all time"]
     assert got["second"] == ["2 matches · 2 of 2", "15:40 Owner", "center"] and got["last"] == "2 matches · 2 of 2"
-    assert got["back"] == "2 matches · 1 of 2"
+    assert got["back"] == "2 matches · 1 of 2" and got["arrow"] == ["2 matches · 1 of 2", True, True]
     assert (got["q"], got["date"], got["box"]) == ("", "2026-11-09", "") and got["day"].startswith("limit=4&date=2026-11-09")
     assert got["found"] == ["15:40 Owner TUI Знайди, що пишуть про птахів."] and got["scrolled"] == ["center"]
     assert got["newest"] is False and got["home"] == ["limit=4", True]
@@ -4089,13 +4143,43 @@ def test_v5_7_the_channels_filter_one_stays_on_and_a_date_opens_from_its_beginni
   Object.assign(hv, { off: new Set(["window", "telegram", "tui"]) }); await loadTalk(); out.other = [calls.at(-1), rows()];
   const n = calls.length; chip("other").on.click(); await wait(); out.stays = calls.length === n && !hv.off.has("other");
   hv.off = new Set(); scrolls.length = 0;
-  hv.ui.date.on.change({ target: { value: "2026-11-09" } }); await wait(); out.date = [calls.at(-1), rows(), scrolls.at(-1)];
+  const field = hv.ui.date, typed = async (value, bad) => { field.value = value; field.validity = { badInput: bad }; field.on.change({ target: field }); await wait(); };
+  const before = calls.length; field.focus();
+  for (const year of ["0002", "0020", "0202"]) { field.value = `${year}-11-09`; field.on.change({ target: field }); }
+  await typed("", true); out.typing = [calls.length - before, field.value];  // a part cleared or a year half typed asks nothing
+  await typed("2026-11-09", false); out.date = [calls.at(-1), rows(), scrolls.at(-1), calls.length - before];
+  await typed("", false); out.cleared = calls.at(-1);  // the picker's own Clear: the newest again
 """)
+    assert got["typing"] == [0, ""] and got["date"][3] == 1 and got["cleared"] == "limit=4"
     assert got["noWindow"][0] == "limit=4&channel=telegram&channel=tui&channel=cli&channel=api&channel=none"
     assert got["noWindow"][1][-1] == "Ось — сіре небо і одне жовте вікно." and got["noWindow"][2:] == ["false", "true"]
     assert got["other"] == ["limit=4&channel=cli&channel=api&channel=none", ["Я тут подумала про дощ…"]] and got["stays"] is True
     assert got["date"][0] == "limit=4&date=2026-11-09" and got["date"][1][-1].startswith("Знайшла кілька речей.")
     assert got["date"][2] == ["tk-day", "Monday · 2026-11-09", "start"]
+
+
+def test_v5_7_while_a_question_loads_the_page_still_shown_answers_nothing(tmp_path):
+    # code review #5, #6: Enter counted the old page's rows, "Load earlier" added the old question's page to the new list
+    got = _talk_eval(tmp_path, """
+  await renderTalk(); const earlier = button("Load earlier");
+  let open; GATE = new Promise((r) => { open = r; });
+  hv.ui.search.value = "птах"; const search = setTalk({ q: "птах" }), asked = calls.length;
+  const enter = () => hv.ui.search.on.keydown({ key: "Enter", target: hv.ui.search, preventDefault() {} });
+  enter(); enter(); const more = earlier.on.click();
+  out.during = [hv.at, calls.length - asked, words(hv.ui.counter), byClass("tk-list")[0].attrs["aria-busy"]];
+  GATE = null; open(); await search; await more; await wait();
+  out.after = [words(hv.ui.counter), rows().length, texts("now").length, "aria-busy" in byClass("tk-list")[0].attrs];
+""")
+    assert got["during"] == [0, 0, "", "true"]
+    assert got["after"] == ["2 matches · 1 of 2", 2, 1, False]
+
+
+def test_v5_7_a_thumbnail_that_failed_is_asked_for_again(tmp_path):
+    got = _talk_eval(tmp_path, """
+  BROKEN = true; await renderTalk(); await wait(); const imgs = () => all().filter((n) => n.tag === "img").length;
+  out.failed = [fetched.length, imgs()]; BROKEN = false; await loadTalk(); await wait(); out.again = [fetched.length, imgs()];
+""")
+    assert got["failed"] == [1, 0] and got["again"] == [2, 1]
 
 
 def test_v5_7_a_late_answer_never_replaces_the_page_on_the_screen(tmp_path):

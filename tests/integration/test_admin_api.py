@@ -1347,6 +1347,20 @@ def test_v5_7_the_state_is_the_servers_own_day_with_her_last_reply(her_world):
     assert not any(v in r.text for v in all_secret_values())
 
 
+def test_v5_7_a_part_that_didnt_answer_is_named_never_read_as_nothing_yet(her_world, monkeypatch):
+    from admin.client import Answer, InstanceClient
+
+    client, _servers = her_world
+    get = InstanceClient.get
+    for lost, kept, part in (("/v1/today", "/v1/history", "today"), ("/v1/history", "/v1/today", "last")):
+        monkeypatch.setattr(InstanceClient, "get", lambda self, inst, path, params=(), lost=lost: (
+            Answer(500, why="HTTP 500") if path == lost else get(self, inst, path, params)))
+        got = client.get("/api/agents/lili/prod/state", headers=AUTH).json()
+        other = "last" if part == "today" else "today"
+        assert (got[part], got[f"{part}_error"], got[f"{other}_error"]) == (None, "HTTP 500", None) and got[other], kept
+        assert got["error"] is None and got["old"] is False
+
+
 def test_v5_7_the_state_of_a_turn_she_started_and_of_no_turn_at_all(tmp_path):
     from core.scheduler import spoken_seed
     from tests._admin_world import build_world, lili_server

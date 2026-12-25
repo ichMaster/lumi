@@ -1380,7 +1380,7 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .tk-search .input { width: 100%; min-height: 30px; padding: 4px 8px 4px 28px; font: 13px var(--font-body); }
 .tk-search > .icon { top: 8px; }
 .tk-count { display: flex; align-items: center; gap: 6px; font: 12px var(--mono); color: var(--color-neutral-300); }
-.tk-count:empty { display: none; }
+.tk-count:has(> span:empty) { display: none; }
 .tk-count .btn { width: 26px; height: 26px; min-height: 26px; padding: 0; }
 .tk-chips { display: flex; gap: 4px; }
 .tk-ch { display: flex; align-items: center; gap: 5px; height: 26px; color: var(--color-neutral-500); font-family: var(--font-body); font-size: 12px; }

@@ -220,8 +220,9 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
         repo.append_message(make_message(session.id, "owner", "lili", t["reply"], ts=ts, emotion=t.get("emotion", "calm"),
                                          intensity=t.get("intensity", 0.5), intent=t.get("move"), channel=t.get("channel"),
                                          pictures=t.get("pictures")))
-        lines += [json.dumps({"ts": ts, "tool": n, "outcome": o, "ms": ms, "turn_id": ts, "input": f"query={n}"})
-                  for n, o, ms in t.get("tools", ())]
+        lines += [json.dumps({"ts": (NOW - timedelta(minutes=t["ago"]) + timedelta(seconds=4 + k)).isoformat(),  # the call's end
+                              "tool": n, "outcome": o, "ms": ms, "turn_id": ts, "input": f"query={n}"})
+                  for k, (n, o, ms) in enumerate(t.get("tools", ()))]
     (home / "tools.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     core.ensure_mood()
     return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.7.0",

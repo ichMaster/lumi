@@ -754,11 +754,12 @@ function agentCard(instances, month, her = {}) {
 
 function herOn(name, d) {  // v5.7: her mood and her last reply on one instance, under its figures (none while it can't say)
   if (!d || !d.today) return "";
-  const mood = d.today.mood, r = d.last && d.last.reply;
+  const mood = d.today.mood, r = d.last && d.last.reply, lost = d.last_error && t("agentState.partMissing", { error: d.last_error });
   return el("div", { class: "agent-her" },
     el("span", { class: "kicker" }, t("overview.moodOfTheDay")),
     mood ? el("p", { class: "mood", lang: "uk" }, mood.resolution) : el("p", { class: "dim" }, t("window.state.empty")),
-    !r ? "" : [el("span", { class: "kicker" }, t("overview.lastReply")),
+    !r ? (lost ? [el("span", { class: "kicker" }, t("overview.lastReply")), el("p", { class: "dim" }, lost)] : "")
+      : [el("span", { class: "kicker" }, t("overview.lastReply")),
       el("div", { class: "feel" }, r.emotion ? [el("span", { class: "emoji" }, HER_EMOJI[r.emotion] || ""), el("span", {}, r.emotion)] : "",
         el("span", { class: "m" }, [r.emotion && r.intensity != null ? intensityText(r.intensity) : "", whenShort(r.when, d.today.date),
           channelLabel(r.channel)].filter(Boolean).join(" · "))),
@@ -775,8 +776,14 @@ async function herState(i) {
   const key = `${state.agent}|${i.turns_today}`, kept = herSeen[i.name];
   if (kept && kept.key === key && Date.now() - kept.at < HER_FRESH_MS) return kept.data;
   const data = await api(`/api/agents/${state.agent}/${i.name}/state`).catch(() => null);
-  if (data && !data.error) herSeen[i.name] = { key, at: Date.now(), data };
+  // an answer with a part missing is shown, and read again at the next refresh
+  if (data && !data.error) herSeen[i.name] = { key, at: data.today_error || data.last_error ? 0 : Date.now(), data };
   return data;
+}
+
+function herKept(instances) {  // what the card shows until her state is read again
+  return Object.fromEntries(instances.filter((i) => i.up).map((i) => [i.name, herSeen[i.name]])
+    .filter(([, kept]) => kept && kept.key.startsWith(`${state.agent}|`)).map(([name, kept]) => [name, kept.data]));
 }
 
 async function renderOverview() {
@@ -787,11 +794,11 @@ async function renderOverview() {
     $("#overview").replaceChildren(emptyState("squares-four", t("overview.instances"), t("common.unreachable.never")));
     return;
   }
-  const [usage, feed, boxDay, ...hers] = await Promise.all([api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null),
-    api("/api/events?hours=24").catch(() => null), api("/api/box?range=24h").catch(() => null), ...instances.map(herState)]);
-  const her = Object.fromEntries(instances.map((i, n) => [i.name, hers[n]]));
+  const hers = Promise.all(instances.map(herState));  // a server slow to answer never holds the page back
+  const [usage, feed, boxDay] = await Promise.all([api(`/api/agents/${state.agent}/usage?range=month`).catch(() => null),
+    api("/api/events?hours=24").catch(() => null), api("/api/box?range=24h").catch(() => null)]);
   if (state.view !== "overview") return;
-  const month = usage ? usage.month : null;
+  const month = usage ? usage.month : null, card = agentCard(instances, month, herKept(instances));
   $("#overview").replaceChildren(el("div", { class: "ov" },
     boxStrip(data.box, instances, boxDay && boxDay.series),
     el("section", {}, el("div", { class: "ov-head" }, el("h2", {}, t("overview.instances")),
@@ -800,10 +807,12 @@ async function renderOverview() {
         instances.map((i) => instanceCard(i, state.data.alerts, state.data.incidents)))),
     el("section", {}, el("div", { class: "ov-head" }, el("h2", {}, t("overview.agents")),
       el("span", { class: "sub" }, t("overview.today"))),
-      el("div", { class: "agents-row", style: "margin-top:10px" }, agentCard(instances, month, her),
+      el("div", { class: "agents-row", style: "margin-top:10px" }, card,
         el("div", { class: "agent-slot" }, el("span", { class: "initial s30 slot" }, icon("plus", 14)),
           el("span", { class: "t" }, t("overview.secondAgent")), el("span", { class: "s" }, t("overview.secondAgentNote"))))),
     el("div", { class: "ov-pair" }, last24h(feed), usage ? monthCard(usage) : "")));
+  const read = await hers;  // a card already replaced by a later drawing is no longer on the page: nothing to do
+  card.replaceWith(agentCard(instances, month, Object.fromEntries(instances.map((i, n) => [i.name, read[n]]))));
 }
 
 // A change row's keys: "a, b" — "and N more" past the feed's eight; none (a comment or the layout only) named so.
@@ -4019,6 +4028,14 @@ function afterLine(last) {  // "after «…» · window", "she spoke first · wi
   return [words, channelLabel(last.reply.channel)].filter(Boolean).join(" · ");
 }
 
+// A redraw replaces the pressed control: the focus goes to the one that took its place (the same data-key).
+function keepFocus(root, draw) {
+  const on = document.activeElement, key = on && root.contains(on) ? on.dataset.key : null;
+  draw();
+  const next = key ? [...root.querySelectorAll("[data-key]")].find((n) => n.dataset.key === key) : null;
+  if (next) next.focus({ preventScroll: true });
+}
+
 // --- the State view (v5.7 LUMI-374, design/v5/handoff/prototype/State.dc.html) -------------------------------------------
 // Her day on one instance (/api/agents/<agent>/<instance>/state — what the window's State shows at the same moment): the
 // mood with its theme and reading, her last reply, the biorhythms with the hormonal cycle, the closeness; the needs and
@@ -4100,9 +4117,13 @@ function moodParagraphs(text) {  // her reading as paragraphs of plain text (its
     .filter(Boolean);
 }
 
-function moodCard(today, instance) {
+function moodCard(today, instance, lost) {
   const mood = today.mood;
   const kicker = (text) => el("span", { class: "kicker hers" }, `${t("agentState.moodOfTheDay")} · ${text}`);
+  if (lost) {
+    return el("div", { class: "st-mood" }, kicker(t("agentState.onInstance", { instance })),
+      el("p", { class: "dim" }, t("agentState.partMissing", { error: lost })));
+  }
   if (!mood) {
     return el("div", { class: "st-mood" }, kicker(t("agentState.onInstance", { instance })),
       el("p", { class: "none" }, t("window.state.empty")), el("p", { class: "dim" }, t("window.state.empty_note")));
@@ -4115,7 +4136,7 @@ function moodCard(today, instance) {
     el("p", { class: `res ${(mood.resolution || "").length > LONG_MOOD ? "long" : ""}`.trim(), lang: "uk" }, mood.resolution || ""),
     el("div", { class: "theme" }, el("span", { class: "n" }, theme ? theme.name : t("window.everyday")),
       theme ? el("span", { class: "s" }, `${mood.theme} · ${theme.scene}`) : ""),
-    !reading.length ? "" : el("button", { class: "btn btn-ghost", type: "button", "aria-expanded": String(sv.reading),
+    !reading.length ? "" : el("button", { class: "btn btn-ghost", type: "button", "aria-expanded": String(sv.reading), "data-key": "reading",
                                           onclick: () => { sv.reading = !sv.reading; drawState(); } },
       icon(sv.reading ? "caret-down" : "caret-right", 12), t("agentState.fullReading")),
     sv.reading ? el("div", { class: "reading", lang: "uk" }, reading.map((p) => el("p", {}, p))) : "");
@@ -4128,7 +4149,10 @@ function lastReplyCard(d, today) {
     return el("div", { class: "st-last" }, kicker(""), el("p", {}, t("agentState.old", { instance: d.instance })),
       el("p", { class: "dim" }, t("agentState.oldNote")));
   }
-  if (!last) return el("div", { class: "st-last" }, kicker(""), el("p", { class: "dim" }, t("agentState.noReply")));
+  if (!last) {
+    return el("div", { class: "st-last" }, kicker(""), el("p", { class: "dim" },
+      d.last_error ? t("agentState.partMissing", { error: d.last_error }) : t("agentState.noReply")));
+  }
   const r = last.reply, v = r.intensity;
   return el("div", { class: "st-last" }, kicker(whenShort(r.when, today.date)),
     !r.emotion ? "" : el("div", { class: "feel", title: t(`window.captions.${r.emotion}`) },
@@ -4162,12 +4186,12 @@ function drawState() {
   }
   const today = d.today || {}, bio = today.biorhythms || [];
   const cycle = today.cycle && (today.cycle.phases || []).length ? today.cycle : null;
-  $("#state").replaceChildren(el("div", { class: "st" },
-    el("section", { class: "st-hero" }, moodCard(today, name), lastReplyCard(d, today)),
+  keepFocus($("#state"), () => $("#state").replaceChildren(el("div", { class: "st" },
+    el("section", { class: "st-hero" }, moodCard(today, name, d.today_error), lastReplyCard(d, today)),
     !bio.length && !cycle ? "" : el("section", { class: "st-card" },
       el("div", { class: "st-h" }, el("h2", {}, t("agentState.biorhythms")), el("span", {}, t("agentState.bioNote"))),
       bio.map(bioRow), cycle ? hormonalRow(cycle) : ""),
-    closenessCard(today.closeness), laterCard(t("agentState.needs")), laterCard(t("agentState.plans"))));
+    d.today_error ? "" : closenessCard(today.closeness), laterCard(t("agentState.needs")), laterCard(t("agentState.plans")))));
 }
 
 async function renderState() {
@@ -4223,10 +4247,10 @@ function toolsSummary(tools) {  // "5 tools · 4 kinds", "1 tool · journal_read
 
 function outcomeText(outcome) { return String(outcome || "?").replace(/^error:\s*/, ""); }
 
-function talkTools(m) {
+function talkTools(m, i) {
   const sum = toolsSummary(m.tools), open = hv.open.has(m);
   return el("div", { class: "tk-tools" },
-    el("button", { class: "tk-chip", type: "button", "aria-expanded": String(open), onclick: () => {
+    el("button", { class: "tk-chip", type: "button", "aria-expanded": String(open), "data-key": `tools-${i}`, onclick: () => {
       if (open) hv.open.delete(m); else hv.open.add(m);
       drawTalk({ keep: true });
     } }, icon(open ? "caret-down" : "caret-right", 11), icon("wrench", 12), sum.text,
@@ -4236,14 +4260,15 @@ function talkTools(m) {
       el("span", { class: "res" }, outcomeText(x.outcome)), el("span", { class: "ms" }, ms(x.ms))))));
 }
 
-function thumbUrl(name, path) {  // the thumbnail's blob: URL, or null; asked for once per picture
-  const key = `${name}|${path}`;
-  if (!hv.thumbs.has(key)) {
-    hv.thumbs.set(key, fetch(`/api/agents/${state.agent}/${name}/thumb?path=${encodeURIComponent(path)}`,
+function thumbUrl(name, path) {  // the thumbnail's blob: URL, asked for once per picture; or null — then asked again
+  const key = `${name}|${path}`, kept = hv.thumbs;
+  if (!kept.has(key)) {
+    kept.set(key, fetch(`/api/agents/${state.agent}/${name}/thumb?path=${encodeURIComponent(path)}`,
                              { headers: { Authorization: `Bearer ${state.token}` } })
-      .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null));
+      .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null)
+      .then((url) => { if (!url) kept.delete(key); return url; }));
   }
-  return hv.thumbs.get(key);
+  return kept.get(key);
 }
 
 function dropThumbs() {
@@ -4268,16 +4293,19 @@ function talkRow(m, i) {
     el("div", { class: "body" }, feel[1] ? el("span", { class: "feel" }, feel) : "",
       el("div", { class: "text", lang: "uk" }, hv.q ? markParts(m.text, hv.q, false).map((x) => (x.hit ? el("mark", {}, x.t) : x.t)) : m.text),
       m.cut ? el("span", { class: "dim" }, t("history.cut")) : "", (m.pictures || []).map(talkPicture),
-      (m.tools || []).length ? talkTools(m) : "",
+      (m.tools || []).length ? talkTools(m, i) : "",
       hv.q ? el("button", { class: "btn btn-ghost tk-open", type: "button", onclick: () => openFound(m) }, t("history.openDay"),
                 icon("arrow-right", 12)) : ""));
 }
 
 function talkRows(items, toolsFrom, today) {  // newest first → the list, oldest first: the days, the ledger's start, the rows
   const out = [], from = toolsFrom ? Date.parse(toolsFrom) : NaN;
+  // a message is stamped with its turn's start and a tool record with the call's end: the turn of the oldest record
+  // began before it, and still has its tools
+  const listed = new Set(items.filter((m) => (m.tools || []).length).map((m) => m.when));
   let day = null, before = false;
   for (let i = items.length - 1; i >= 0; i -= 1) {
-    const m = items[i], d = m.when.slice(0, 10), older = Date.parse(m.when) < from;
+    const m = items[i], d = m.when.slice(0, 10), older = Date.parse(m.when) < from && !listed.has(m.when);
     if (before && !older) out.push(el("div", { class: "tk-ledger" }, icon("wrench", 12), t("history.toolsFrom")));
     if (d !== day) out.push(el("div", { class: "tk-day", "data-day": d }, talkDay(d, today), el("span", { class: "rule" })));
     out.push(talkRow(m, i));
@@ -4304,17 +4332,14 @@ function talkNothing() {  // no message to show: which question found none
 }
 
 function drawTalkBar() {
-  const { counter, chips, newest, search, date } = hv.ui;
-  const n = hv.search ? hv.search.matches : 0;
+  const { found, steps, chips, newest, search, date } = hv.ui;
+  const counted = hv.q && hv.search && hv.phase === "ok", n = counted ? hv.search.matches : 0;
   if (search.value.trim() !== hv.q && document.activeElement !== search) search.value = hv.q;
-  date.value = hv.date;
+  if (document.activeElement !== date) date.value = hv.date;  // never under the owner's fingers
   newest.hidden = !hv.date;
   chips.forEach((b) => b.setAttribute("aria-pressed", String(!hv.off.has(b.dataset.channel))));
-  counter.replaceChildren(...(!hv.q || !hv.search || hv.phase !== "ok" ? [] : [
-    el("span", {}, n ? t("history.matches", { n: count(n), i: count(hv.at + 1) }) : t("history.noMatches")),
-    ...(n ? [["caret-up", 1, "history.older"], ["caret-down", -1, "history.newer"]].map(([name, step, key]) =>
-      el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t(key), title: t(key),
-                     onclick: () => stepMatch(step) }, icon(name, 12))) : [])]));
+  found.replaceChildren(!counted ? "" : n ? t("history.matches", { n: count(n), i: count(hv.at + 1) }) : t("history.noMatches"));
+  steps.forEach((b) => { b.hidden = !n; });
 }
 
 // keep: the message on the screen stays where it is (a fold opened; an older page put above it).
@@ -4322,7 +4347,7 @@ function drawTalk({ keep = false } = {}) {
   if (!hv.ui || state.view !== "history" || hv.instance !== state.instance) return;
   const { list, pane } = hv.ui, name = hv.instance;
   const top = pane.scrollTop, below = pane.scrollHeight - top;
-  list.removeAttribute("aria-busy");
+  if (hv.phase !== "loading") list.removeAttribute("aria-busy");
   drawTalkBar();
   if (hv.phase === "old") { list.replaceChildren(emptyState("chats-teardrop", t("history.old", { instance: name }), t("history.oldSub"))); return; }
   if (hv.phase === "error") {
@@ -4330,11 +4355,12 @@ function drawTalk({ keep = false } = {}) {
     return;
   }
   if (!hv.items.length) { list.replaceChildren(talkNothing()); return; }
-  const more = hv.next ? el("button", { class: "btn btn-secondary tk-more", type: "button", onclick: loadTalkEarlier }, icon("arrow-up", 13),
+  const more = hv.next ? el("button", { class: "btn btn-secondary tk-more", type: "button", "data-key": "more", onclick: loadTalkEarlier }, icon("arrow-up", 13),
                             t("history.loadEarlier", { day: hv.nextDay }))
     : hv.search && hv.search.days != null ? el("div", { class: "tk-ledger" }, t("history.only30", { days: hv.search.days }),
       el("button", { class: "btn btn-ghost", type: "button", onclick: () => setTalk({ all: true }) }, t("history.allTime"))) : "";
-  list.replaceChildren(...[more, ...talkRows(hv.items, hv.toolsFrom, isoLocal(Date.now()).slice(0, 10))].filter(Boolean));
+  keepFocus(list, () => list.replaceChildren(...[more,
+    ...talkRows(hv.items, hv.toolsFrom, isoLocal(Date.now()).slice(0, 10))].filter(Boolean)));
   if (keep === "bottom") pane.scrollTop = pane.scrollHeight - below;  // a page added above
   else if (keep) pane.scrollTop = top;
 }
@@ -4346,7 +4372,8 @@ function takeTalk(page, fresh) {
 
 async function loadTalk() {  // the first page of the question the toolbar asks
   const seq = ++hv.seq, name = hv.instance;
-  Object.assign(hv, { busy: false, at: 0, found: null, open: new Set() });
+  Object.assign(hv, { phase: "loading", busy: false, at: 0, found: null, open: new Set() });  // the page still shown answers no question
+  drawTalkBar();
   hv.ui.list.setAttribute("aria-busy", "true");
   let data = null;
   try { data = await api(`/api/agents/${state.agent}/${name}/history?${talkParams()}`); } catch (e) {
@@ -4395,7 +4422,7 @@ function showMatch() {
 
 async function stepMatch(step) {  // 1: an older match (its page read when it isn't here yet), -1: a newer one
   const at = hv.at + step;
-  if (at < 0) return;
+  if (at < 0 || hv.phase !== "ok") return;
   if (at >= hv.items.length && !await loadTalkEarlier()) return;
   if (at >= hv.items.length) return;
   hv.at = at;
@@ -4418,7 +4445,7 @@ async function openFound(m) {  // a found message in its day: every channel, the
   if (row) row.scrollIntoView({ block: "center" });
 }
 
-function setTalk(patch) { clearTimeout(hv.timer); Object.assign(hv, patch); drawTalkBar(); return loadTalk(); }
+function setTalk(patch) { clearTimeout(hv.timer); Object.assign(hv, patch); return loadTalk(); }
 
 function toggleTalkChannel(name) {  // one stays on
   const off = new Set(hv.off);
@@ -4433,6 +4460,13 @@ function typeTalk(value) {  // a search starts from the newest message, whatever
   hv.timer = setTimeout(() => setTalk({ q, date: "", all: q ? hv.all : false }), TALK_PAUSE_MS);
 }
 
+function typeDate(field) {  // typed by its parts: a pause is waited for; a year still being typed is no question
+  clearTimeout(hv.timer);
+  const date = field.value;
+  if (date === hv.date || (date ? date < "2000" : field.validity && field.validity.badInput)) return;
+  hv.timer = setTimeout(() => { hv.ui.search.value = ""; setTalk({ date, q: "", all: false }); }, TALK_PAUSE_MS);
+}
+
 function talkFrame() {
   const search = el("input", { class: "input", lang: "uk", maxlength: "200", value: hv.q, placeholder: t("history.search"),
     "aria-label": t("history.searchLabel"), oninput: (ev) => typeTalk(ev.target.value),
@@ -4441,14 +4475,18 @@ function talkFrame() {
     title: c === "other" ? t("history.otherTitle") : null, onclick: () => toggleTalkChannel(c) }, icon(TALK_ICONS[c], 13),
     c === "other" ? t("history.other") : channelLabel(c)));
   const date = el("input", { class: "input mono", type: "date", "aria-label": t("history.jumpTo"),
-                             onchange: (ev) => { hv.ui.search.value = ""; setTalk({ date: ev.target.value, q: "", all: false }); } });
+                             onchange: (ev) => typeDate(ev.target) });
   const newest = el("button", { class: "btn btn-ghost", type: "button", onclick: () => setTalk({ date: "" }) }, t("history.newest"));
   const again = el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"),
                                onclick: () => loadTalk() }, icon("arrows-clockwise", 13));
-  const counter = el("div", { class: "tk-count", role: "status" });
+  const found = el("span", { role: "status" });
+  const steps = [["caret-up", 1, "history.older"], ["caret-down", -1, "history.newer"]].map(([name, step, key]) =>
+    el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t(key), title: t(key),
+                   onclick: () => stepMatch(step) }, icon(name, 12)));
+  const counter = el("div", { class: "tk-count" }, found, steps);
   const list = el("div", { class: "tk-list" }, loadingState(t("nav.views.history"), hv.instance));
   const pane = el("div", { class: "tk-pane" }, list);
-  hv.ui = { search, chips, date, newest, counter, list, pane };
+  hv.ui = { search, chips, date, newest, counter, found, steps, list, pane };
   $("#talk").replaceChildren(el("div", { class: "tk-bar" },
     el("div", { class: "log-search tk-search" }, icon("magnifying-glass", 14), search), counter,
     el("div", { class: "tk-chips", role: "group", "aria-label": t("history.channelsLabel") }, chips),

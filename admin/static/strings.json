@@ -839,7 +839,8 @@
     "levelOf": "level {n} of 5",
     "old": "{instance}’s server is older than v5.7",
     "oldNote": "It doesn’t serve the conversation; the rest is what it answers.",
-    "unreachable": "{instance}’s server didn’t answer: {error}"
+    "unreachable": "{instance}’s server didn’t answer: {error}",
+    "partMissing": "The server didn’t answer this: {error}"
   },
   "history": {
     "search": "search the conversation",

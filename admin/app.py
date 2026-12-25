@@ -1141,20 +1141,23 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         """What the State view draws: ``state`` (the last emotion and the theme of ``/v1/state``), ``today``
         (``/v1/today`` whole) and ``last`` — her newest reply and the owner's line it answered (``asked`` ``None`` when
         she spoke first), from ``/v1/history``; ``last`` ``None`` without one, ``old`` on a server without the
-        history (its state is still shown); ``error`` — it didn't answer."""
+        history (its state is still shown); ``error`` — it didn't answer; ``today_error`` / ``last_error`` — that part
+        alone didn't, so its absence is never read as "nothing yet"."""
         inst = agent_instance_or_404(agent, instance)[0]
-        out = {"instance": inst.name, "old": False, "error": None, "state": None, "today": None, "last": None}
+        out = {"instance": inst.name, "old": False, "error": None, "state": None, "today": None, "last": None,
+               "today_error": None, "last_error": None}
         state = owner_api.get(inst, "/v1/state")
         if state.body is None:
             return out | {"error": state.why}
-        page = owner_api.get(inst, "/v1/history", [("limit", "10")])
+        page, today = owner_api.get(inst, "/v1/history", [("limit", "10")]), owner_api.get(inst, "/v1/today")
         items = (page.body or {}).get("items") or []
         at = next((i for i, m in enumerate(items) if m.get("role") == "lili"), None)
         last = None
         if at is not None:
             asked = items[at + 1] if at + 1 < len(items) and not items[at].get("own") else None
             last = {"reply": items[at], "asked": asked if asked and asked.get("role") == "user" else None}
-        return scrub(out | {"old": page.missing, "today": owner_api.get(inst, "/v1/today").body, "last": last,
+        return scrub(out | {"old": page.missing, "today": today.body, "last": last, "today_error": today.why,
+                            "last_error": None if page.missing else page.why,
                             "state": {k: state.body.get(k) for k in ("last_emotion", "theme")}})
 
     @app.get("/api/agents/{agent}/{instance}/history", dependencies=guarded)
