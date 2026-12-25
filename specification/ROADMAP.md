@@ -2522,7 +2522,7 @@ server with fixture data.
 
 ### v5.8 — Her memory: the summaries and the facts about you
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-376…380).
 
 **Goal:** the owner reads every layer of what she remembers — the summaries by time — and reads and corrects the
 facts she keeps about the owner.
