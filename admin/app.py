@@ -27,11 +27,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from admin import alerts as al
 from admin import audit as au
+from admin import client as cl
 from admin import containers as ct
 from admin import edit as ed
 from admin import guard as gd
@@ -103,10 +104,12 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                background: bool = True, proc: Path = Path("/proc"), audit: Audit | None = None,
                alerts: Alerts | None = None, rollups: us.Rollups | None = None,
                samples: sm.Samples | None = None, log_poll_s: float = 1.0,
-               log_stream_max_s: float = 3600.0, watchers: wt.Watchers | None = None) -> FastAPI:
+               log_stream_max_s: float = 3600.0, watchers: wt.Watchers | None = None,
+               raw: cl.Raw = hl.urllib_raw) -> FastAPI:
     audit = audit or Audit(cfg.home / AUDIT_FILE, clock=clock)
     # v5.4 (LUMI-358): the four watchers — run after each health run; the panel's own writes teach the outside one
     watchers = watchers or wt.Watchers(cfg, audit, runner, clock=clock, redact=lambda text: redact_logs(text))
+    owner_api = cl.InstanceClient(http, raw)  # v5.7: an instance's owner routes, its token on this side only
     rollups = rollups or us.Rollups(cfg.home, cfg.instances, clock=clock)  # v5.1: the usage + tool rollups
     samples = samples or sm.Samples(cfg.home, runner, cfg.instances, clock=clock, proc=proc)  # v5.2: the containers
     @contextlib.asynccontextmanager
@@ -688,16 +691,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def models_of(inst: rd.Instance) -> dict:
         """The Models view of one instance: its ``GET /v1/models`` (its token, read here and never returned), its
         settings as it would boot with them, its keys (set or not), whether its settings changed since its start."""
-        running, error = None, None
-        token = rd.server_token(inst)
-        if not token:
-            error = f"{inst.name} has no server.token"
-        else:
-            status, body, _ms = http(f"{inst.url.rstrip('/')}/v1/models", {"Authorization": f"Bearer {token}"})
-            if status == 200 and isinstance(body, dict):
-                running = body
-            else:
-                error = f"HTTP {status}" if status else "unreachable"
+        answer = owner_api.get(inst, "/v1/models")
+        running, error = answer.body, answer.why
         conf, problem = md.settings_config(inst.root)
         try:
             started = (runner.list(inst.name).get("server") or {}).get("started_at")
@@ -780,15 +775,8 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def server_schedule(inst: rd.Instance) -> tuple[dict | None, str | None]:
         """The instance's own ``GET /v1/schedule`` (its token, read here and never returned): ``(answer, None)``;
         ``(None, None)`` when its scheduler is off (404 — reachable, nothing served); ``(None, why)`` otherwise."""
-        token = rd.server_token(inst)
-        if not token:
-            return None, f"{inst.name} has no server.token"
-        status, body, _ms = http(f"{inst.url.rstrip('/')}/v1/schedule", {"Authorization": f"Bearer {token}"})
-        if status == 200 and isinstance(body, dict):
-            return body, None
-        if status == 404:
-            return None, None
-        return None, f"HTTP {status}" if status else "unreachable"
+        answer = owner_api.get(inst, "/v1/schedule")
+        return answer.body, None if answer.missing else answer.why
 
     def schedule_timing(inst: rd.Instance, running: dict | None) -> tuple[tuple[int, int] | None, int]:
         """The quiet hours the firings are computed with — the running scheduler's, else the settings' — and the
@@ -1133,15 +1121,10 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         ``old`` — its server is older than v5.6 and doesn't serve it; ``error`` — it didn't answer."""
         inst = agent_instance_or_404(agent, instance)[0]
         out = {"instance": inst.name, "prompt": None, "cost": None, "old": False, "error": None, "started_at": None}
-        token = rd.server_token(inst)
-        if not token:
-            return out | {"error": f"{inst.name} has no server.token"}
-        status, body, _ms = http(f"{inst.url.rstrip('/')}/v1/prompt", {"Authorization": f"Bearer {token}"})
-        if status == 404:
-            return out | {"old": True}
-        if status != 200 or not isinstance(body, dict):
-            return out | {"error": f"HTTP {status}" if status else "unreachable"}
-        prompt = body.get("prompt")
+        answer = owner_api.get(inst, "/v1/prompt")
+        if answer.body is None:
+            return out | ({"old": True} if answer.missing else {"error": answer.why})
+        prompt = answer.body.get("prompt")
         if not isinstance(prompt, dict):
             with contextlib.suppress(Exception):  # Docker unreadable: the start is unknown
                 out["started_at"] = (runner.list(inst.name).get("server") or {}).get("started_at")
@@ -1150,6 +1133,55 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         cost = us._model_cost({"model": prompt.get("model"), **spent}, rollups.ttl_of(inst))[0] if spent else None
         sections = [s | {"estimate": text_tokens(s["text"])} for s in prompt["sections"]]
         return scrub(out | {"prompt": prompt | {"sections": sections}, "cost": cost})
+
+    # --- v5.7: her state and the conversation (LUMI-373) — the instance's own answers, its token kept here -----------
+
+    @app.get("/api/agents/{agent}/{instance}/state", dependencies=guarded)
+    def agent_state(agent: str, instance: str) -> dict:
+        """What the State view draws: ``state`` (the last emotion and the theme of ``/v1/state``), ``today``
+        (``/v1/today`` whole) and ``last`` — her newest reply and the owner's line it answered (``asked`` ``None`` when
+        she spoke first), from ``/v1/history``; ``last`` ``None`` without one, ``old`` on a server without the
+        history (its state is still shown); ``error`` — it didn't answer."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        out = {"instance": inst.name, "old": False, "error": None, "state": None, "today": None, "last": None}
+        state = owner_api.get(inst, "/v1/state")
+        if state.body is None:
+            return out | {"error": state.why}
+        page = owner_api.get(inst, "/v1/history", [("limit", "10")])
+        items = (page.body or {}).get("items") or []
+        at = next((i for i, m in enumerate(items) if m.get("role") == "lili"), None)
+        last = None
+        if at is not None:
+            asked = items[at + 1] if at + 1 < len(items) and not items[at].get("own") else None
+            last = {"reply": items[at], "asked": asked if asked and asked.get("role") == "user" else None}
+        return scrub(out | {"old": page.missing, "today": owner_api.get(inst, "/v1/today").body, "last": last,
+                            "state": {k: state.body.get(k) for k in ("last_emotion", "theme")}})
+
+    @app.get("/api/agents/{agent}/{instance}/history", dependencies=guarded)
+    def agent_history(agent: str, instance: str, before: str = "", limit: int = 60, date: str = "",
+                      channel: list[str] = Query(default=[]), q: str = "",  # noqa: B008
+                      all_time: bool = Query(default=False, alias="all")) -> dict:
+        """One page of the conversation, as ``GET /v1/history`` answers it (the server checks the question; its refusal
+        → 422 with its own line), with ``old`` for a server older than v5.7 and ``error`` for one that didn't answer."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        params = [("limit", str(limit)), *(("channel", c) for c in channel)]
+        params += [(k, v) for k, v in (("before", before), ("date", date), ("q", q)) if v]
+        answer = owner_api.get(inst, "/v1/history", params + ([("all", "true")] if all_time else []))
+        if answer.status in (400, 422):
+            raise HTTPException(status_code=422, detail=answer.detail or "the server refused the question")
+        out = {"instance": inst.name, "old": answer.missing, "error": None if answer.missing else answer.why, "page": answer.body}
+        return scrub(out)
+
+    @app.get("/api/agents/{agent}/{instance}/thumb", dependencies=guarded)
+    def agent_thumb(agent: str, instance: str, path: str) -> Response:
+        """A picture's 320 px thumbnail from the instance's sandbox (``GET /v1/images/thumb``)."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        status, data, media = owner_api.picture(inst, "/v1/images/thumb", [("path", path)])
+        if status != 200:
+            raise HTTPException(status_code=status if status in (400, 404, 413, 415) else 502,
+                                detail=f"{inst.name} gave no picture")
+        return Response(content=data, media_type=media, headers={"Cache-Control": "no-store",
+                                                                 "X-Content-Type-Options": "nosniff"})
 
     # --- v5.3: the log explorer (LUMI-352) — every log on the box, merged, filtered, followed ---------------------
 

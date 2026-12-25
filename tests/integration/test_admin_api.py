@@ -1316,3 +1316,98 @@ def test_v5_6_the_prompt_says_no_turn_yet_an_older_server_and_an_unreachable_one
     got = client.get(url, headers=AUTH).json()
     assert (got["prompt"], got["error"]) == (None, "unreachable")
     assert client.get("/api/agents/lili/nope/prompt", headers=AUTH).status_code == 404
+
+
+# --- v5.7 LUMI-373: her state, the conversation, a thumbnail — over a real server with a fixture conversation --------
+
+
+@pytest.fixture
+def her_world(tmp_path):
+    from tests._admin_world import build_world, lili_server
+
+    app, _cfg, _runner, servers, _health = build_world(tmp_path)
+    servers.apps["prod"] = lili_server(tmp_path, "prod")
+    return TestClient(app), servers
+
+
+def test_v5_7_the_state_is_the_servers_own_day_with_her_last_reply(her_world):
+    from tests._admin_world import SECRETS, all_secret_values
+
+    client, servers = her_world
+    r = client.get("/api/agents/lili/prod/state", headers=AUTH)
+    assert r.status_code == 200
+    got = r.json()
+    assert (got["instance"], got["old"], got["error"]) == ("prod", False, None)
+    direct = servers.apps["prod"].get("/v1/today", headers={"Authorization": f"Bearer {SECRETS['prod']['server.token']}"})
+    assert got["today"] == direct.json()  # what the window reads at the same moment
+    assert got["today"]["mood"]["resolution"] == "Тиха зосередженість." and got["today"]["mood"]["made_at"]
+    assert (got["last"]["reply"]["text"], got["last"]["reply"]["emotion"]) == ("Тихо. Я думала про тебе.", "tender")
+    assert (got["last"]["asked"]["text"], got["last"]["asked"]["channel"]) == ("Як пройшов твій день?", "window")
+    assert set(got["state"]) == {"last_emotion", "theme"} and servers.posts == []
+    assert not any(v in r.text for v in all_secret_values())
+
+
+def test_v5_7_the_state_of_a_turn_she_started_and_of_no_turn_at_all(tmp_path):
+    from core.scheduler import spoken_seed
+    from tests._admin_world import build_world, lili_server
+
+    app, _cfg, _runner, servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    servers.apps["prod"] = lili_server(tmp_path, "prod", [{"ago": 9, "asked": "привіт", "reply": "Привіт."},
+                                                          {"ago": 3, "asked": spoken_seed("тиша"), "reply": "Слухай…"}])
+    last = client.get("/api/agents/lili/prod/state", headers=AUTH).json()["last"]
+    assert last["reply"]["text"] == "Слухай…" and last["reply"]["own"] is True and last["asked"] is None
+    servers.apps["dev"] = lili_server(tmp_path, "dev", [], mood=False)
+    got = client.get("/api/agents/lili/dev/state", headers=AUTH).json()
+    assert got["last"] is None and got["today"]["mood"] is None and got["today"]["closeness"]["level"]
+
+
+def test_v5_7_the_history_pages_back_finds_a_word_and_lists_a_replys_tools(her_world):
+    from tests._admin_world import all_secret_values
+
+    client, servers = her_world
+    url = "/api/agents/lili/prod/history"
+
+    def page(query=""):
+        r = client.get(url + query, headers=AUTH)
+        assert r.status_code == 200 and not any(v in r.text for v in all_secret_values())
+        return r.json()["page"]
+
+    seen, cursor = [], ""
+    while cursor is not None:
+        got = page(f"?limit=2&before={cursor}")
+        seen += got["items"]
+        cursor = got["next"]
+    assert len(seen) == 9 and len({i["when"][:10] for i in seen}) == 3  # 5 turns, the hidden seed left out
+    [found] = page("?q=ПТАХИ")["items"]
+    assert [t["outcome"] for t in found["tools"]] == ["ok", "error:TimeoutError", "ok", "not_found", "ok"]
+    assert [i["channel"] for i in page("?channel=telegram")["items"]] == ["telegram", "telegram"]
+    assert page("?q=кит")["search"] == {"matches": 0, "messages": 9, "days": 30}
+    refused = client.get(url + "?date=25.12.2026", headers=AUTH)
+    assert refused.status_code == 422 and "YYYY-MM-DD" in refused.json()["detail"]
+
+
+def test_v5_7_a_thumbnail_comes_through_the_panel(her_world):
+    client, servers = her_world
+    url = "/api/agents/lili/prod/thumb?path="
+    r = client.get(url + "art/window.png", headers=AUTH)
+    assert (r.status_code, r.headers["content-type"], r.headers["x-content-type-options"]) == (200, "image/jpeg", "nosniff")
+    assert r.content[:3] == b"\xff\xd8\xff"
+    assert client.get(url + "art/none.png", headers=AUTH).status_code == 404
+    assert client.get(url + "../store.json", headers=AUTH).status_code == 400
+    assert client.get("/api/agents/lili/nope/thumb?path=x", headers=AUTH).status_code == 404
+
+
+def test_v5_7_an_older_an_unreachable_and_a_tokenless_server_say_so(her_world, tmp_path):
+    client, servers = her_world
+    base = "/api/agents/lili/dev/"  # dev has no real server here: the fake one is older than v5.7
+    old = client.get(base + "state", headers=AUTH).json()
+    assert old["old"] is True and old["error"] is None and old["state"]["theme"] == "calm" and old["last"] is None
+    assert client.get(base + "history", headers=AUTH).json() == {"instance": "dev", "old": True, "error": None, "page": None}
+    servers.down.add("dev")
+    assert client.get(base + "state", headers=AUTH).json()["error"] == "unreachable"
+    assert client.get(base + "history", headers=AUTH).json()["error"] == "unreachable"
+    assert client.get(base + "thumb?path=a.png", headers=AUTH).status_code == 502
+    (tmp_path / "dev" / "secrets.yaml").unlink()
+    assert client.get(base + "history", headers=AUTH).json()["error"] == "dev has no server.token"
+

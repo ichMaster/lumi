@@ -137,6 +137,10 @@ CALLS = [
     ("POST", "/api/agents/lili/dev/texts/reset", {"path": "core/nudges.md"}),
     # v5.6 (LUMI-370) — the last turn's prompt
     ("GET", "/api/agents/lili/dev/prompt", None), ("GET", "/api/agents/lili/prod/prompt", None),
+    # v5.7 (LUMI-373) — her state, the conversation, a picture's thumbnail
+    ("GET", "/api/agents/lili/dev/state", None), ("GET", "/api/agents/lili/prod/state", None),
+    ("GET", "/api/agents/lili/dev/history", None), ("GET", "/api/agents/lili/prod/history?q=x&all=true", None),
+    ("GET", "/api/agents/lili/dev/thumb?path=art/window.png", None),
     # v5.4 (LUMI-357) — the audit: its filters, its chain, its export (last, so the writes above are in it)
     ("GET", "/api/audit?source=panel&result=done&q=secret", None), ("GET", "/api/audit?instance=dev&limit=5", None),
     ("GET", "/api/audit?source=panel,outside&result=refused,failed", None), ("GET", "/api/events?hours=24", None),
@@ -193,7 +197,8 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/{instance}/schedule/copy": "/api/agents/lili/dev/schedule/copy",
                  "/api/agents/{agent}/{instance}/schedule/{name}/run": "/api/agents/lili/dev/schedule/catchup/run",
                  "/api/agents/{agent}/{instance}/texts": "/api/agents/lili/dev/texts",
-                 "/api/agents/{agent}/{instance}/prompt": "/api/agents/lili/dev/prompt",
+                 **{f"/api/agents/{{agent}}/{{instance}}/{x}": f"/api/agents/lili/dev/{x}"
+                    for x in ("prompt", "state", "history", "thumb")},
                  **{f"/api/agents/{{agent}}/{{instance}}/texts/{x}": f"/api/agents/lili/dev/texts/{x}"
                     for x in ("file", "check", "save", "reset", "keep", "copy", "patch")},
                  "/api/incidents/{incident_id}": "/api/incidents/dev-20990101-000000",
@@ -394,9 +399,10 @@ def test_8_v5_2_no_health_run_sample_or_get_route_calls_the_probe_or_posts_to_a_
     health.run_once()
     assert servers.posts == []
     assert not [u for u in servers.urls if "/v1/probe" in u]
-    # only the reads: the two of v2.10, v5.5's models and schedule views and v5.6's prompt (GET /v1/models, GET
-    # /v1/schedule, GET /v1/prompt — never the turn lock, no model call)
-    assert {u.rsplit("/v1/", 1)[1] for u in servers.urls} <= {"health", "state", "models", "schedule", "prompt"}
+    # only the reads: the two of v2.10, v5.5's models and schedule views, v5.6's prompt, v5.7's day, conversation and
+    # thumbnail — each a GET that never takes the turn lock and calls no model
+    assert {u.rsplit("/v1/", 1)[1].split("?")[0] for u in servers.urls} == {"health", "state", "models", "schedule", "prompt",
+                                                                            "today", "history", "images/thumb"}
     assert [u for u in servers.urls if u.endswith("/v1/prompt")]
     assert [u for u in servers.urls if u.endswith("/v1/schedule")]  # the schedule's GET really read it
 

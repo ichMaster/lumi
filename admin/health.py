@@ -20,6 +20,7 @@ built from the constants). The one paid call — the model probe — is the pane
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -330,25 +331,49 @@ def evaluate(f: Facts) -> list[CheckResult]:
 # --- gathering the facts ----------------------------------------------------------------------------------------
 
 
-HTTP_MAX_BYTES = 4_000_000  # v5.6: her prompt is up to 1 MB of text, more as JSON
+HTTP_MAX_BYTES = 8_000_000  # v5.6: her prompt is up to 1 MB of text, more as JSON; v5.7: a page of 100 long messages
+REFUSAL_MAX_BYTES = 10_000  # v5.7: a refusal's body (its "detail" line)
+PICTURE_MAX_BYTES = 1_000_000  # v5.7: a thumbnail
+PICTURE_TYPES = ("image/jpeg", "image/png")
+
+
+def _json_or_none(body: bytes) -> Any:
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
 
 
 def urllib_http(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, Any, float]:
-    """A GET with a short timeout → ``(status, json or None, elapsed ms)``; any failure → status 0."""
+    """A GET with a short timeout → ``(status, json or None, elapsed ms)``; any failure → status 0. v5.7: a refusal's
+    own JSON body (``{"detail": …}``) comes with its status."""
     start = time.monotonic()
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
             body = resp.read(HTTP_MAX_BYTES)
             status = resp.status
     except urllib.error.HTTPError as exc:
+        with exc, contextlib.suppress(OSError):
+            return exc.code, _json_or_none(exc.read(REFUSAL_MAX_BYTES)), (time.monotonic() - start) * 1000
         return exc.code, None, (time.monotonic() - start) * 1000
     except (OSError, ValueError):
         return 0, None, (time.monotonic() - start) * 1000
+    return status, _json_or_none(body), (time.monotonic() - start) * 1000
+
+
+def urllib_raw(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, bytes, str]:
+    """v5.7: a GET of a picture → ``(status, bytes, media type)``; any failure, another type or one over 1 MB → no
+    bytes (status 0 when nothing usable came)."""
     try:
-        data = json.loads(body)
-    except ValueError:
-        data = None
-    return status, data, (time.monotonic() - start) * 1000
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+            media = resp.headers.get_content_type()
+            data = resp.read(PICTURE_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return exc.code, b"", ""
+    except (OSError, ValueError):
+        return 0, b"", ""
+    return (200, data, media) if media in PICTURE_TYPES and len(data) <= PICTURE_MAX_BYTES else (0, b"", "")
 
 
 def urllib_post(url: str, headers: dict, *, timeout: float = 90.0, body: Any = None) -> tuple[int, Any, float]:

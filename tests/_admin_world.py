@@ -9,6 +9,7 @@ import tarfile
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 from admin import containers as ct
 from admin import health as hl
@@ -80,12 +81,18 @@ class FakeServers:
         self.schedules: dict[str, dict] = {}  # v5.5 (LUMI-363): each GET /v1/schedule answer (absent → 404, off)
         self.directives: list[tuple[str, dict]] = []  # v5.5 (LUMI-363): each POST /v1/directive's (instance, body)
         self.prompts: dict[str, dict | None] = {}  # v5.6 (LUMI-370): each GET /v1/prompt's prompt (absent → 404, old)
+        self.apps: dict[str, Any] = {}  # v5.7 (LUMI-373): an instance's real server (a TestClient): its owner routes
 
     def __call__(self, url: str, headers: dict):
         self.urls.append(url)
         name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
         if name in self.down:
             return 0, None, 5000.0
+        if name in self.apps:  # v5.7: the real server app answers
+            r = self.apps[name].get(url.split("/", 3)[3], headers=headers)
+            return r.status_code, r.json(), 10.0
+        if "/v1/history" in url or url.endswith("/v1/today"):  # v5.7: a server older than these routes
+            return 404, {"detail": "Not Found"}, 10.0
         if url.endswith("/v1/state"):
             if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
                 return 401, None, 10.0
@@ -105,6 +112,15 @@ class FakeServers:
                 return 401, None, 10.0
             return (200, {"prompt": self.prompts[name]}, 10.0) if name in self.prompts else (404, None, 10.0)
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
+
+    def raw(self, url: str, headers: dict):
+        """v5.7 (LUMI-373): a picture's bytes (``admin.health.urllib_raw``) from the instance's real server."""
+        self.urls.append(url)
+        name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
+        if name in self.down or name not in self.apps:
+            return 0 if name in self.down else 404, b"", ""
+        r = self.apps[name].get(url.split("/", 3)[3], headers=headers)
+        return (200, r.content, r.headers["content-type"]) if r.status_code == 200 else (r.status_code, b"", "")
 
     def post(self, url: str, headers: dict, body: dict | None = None, timeout: float = 90.0):
         """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure); v5.5: ``POST
@@ -161,6 +177,57 @@ def prompt_answer(**over) -> dict:
                         "tokens": {"input": 1200, "cache_read": 20000, "cache_write": 300, "output": 500}} | over)
 
 
+def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood: bool = True):
+    """v5.7 (LUMI-373): a real server app over a fixture conversation — the ``TestClient`` to put into
+    ``FakeServers.apps[name]``. ``turns``: ``{ago (minutes before NOW), asked, reply, …}``, oldest first; the defaults are
+    three days through three channels, one reply with five tool calls (one failed), one with a picture, one turn she
+    started herself."""
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from core.agent import Core
+    from core.llm import MockLLMClient
+    from core.repository import make_message
+    from core.scheduler import spoken_seed
+    from server.app import create_app as server_app
+    from state.local_store import JsonRepository
+
+    home = root / f"server-{name}"
+    (home / "files" / "owner" / "art").mkdir(parents=True)
+    Image.new("RGB", (640, 480), (90, 90, 120)).save(home / "files" / "owner" / "art" / "window.png")
+    repo = JsonRepository(home / "store.json")
+    reading = "Сонце в Рибах.\n\nДень тихий.\n\nРЕЗОЛЮЦІЯ: Тиха зосередженість.\nТЕМА: quiet-collapse"
+    core = Core(llm=MockLLMClient(reading), repository=repo, canon="C", model="m", clock=lambda: NOW, mood_enabled=mood,
+                natal="Народжена: 14.03.2001\nЦикл: день 1 — 25.05.2026, довжина 28 днів.", biorhythms_enabled=True,
+                cycle_enabled=True, theme_descriptions={"quiet-collapse": "вигорання"},
+                files_dir=home / "files", tools_ledger_path=home / "tools.jsonl")
+    calls = [("news_search", "ok", 412), ("web_lookup", "error:TimeoutError", 15000), ("web_lookup", "ok", 3940),
+             ("wiki_search", "not_found", 220), ("journal_write", "ok", 31)]
+    turns = turns if turns is not None else [
+        {"ago": 2 * 1440, "asked": "Добраніч, Лілі.", "reply": "Добраніч. Я ще посиджу з книжкою про зорі.", "channel": "window"},
+        {"ago": 1440, "asked": spoken_seed("дощ за вікном"), "reply": "Я тут подумала про дощ…", "emotion": "playful"},
+        {"ago": 1400, "asked": "Знайди, що пишуть про птахів.", "reply": "Знайшла кілька речей.\n\nПтахи бачать поле Землі.",
+         "emotion": "thoughtful", "channel": "tui", "tools": calls},
+        {"ago": 20, "asked": "Покажи, що намалювала.", "reply": "Ось — сіре небо і одне жовте вікно.", "emotion": "playful",
+         "channel": "telegram", "pictures": ("art/window.png",)},
+        {"ago": 5, "asked": "Як пройшов твій день?", "reply": "Тихо. Я думала про тебе.", "emotion": "tender", "intensity": 0.6,
+         "channel": "window"}]
+    session = repo.create_session("owner")
+    lines = []
+    for t in turns:
+        ts = (NOW - timedelta(minutes=t["ago"])).isoformat()
+        repo.append_message(make_message(session.id, "owner", "user", t["asked"], ts=ts, channel=t.get("channel")))
+        repo.append_message(make_message(session.id, "owner", "lili", t["reply"], ts=ts, emotion=t.get("emotion", "calm"),
+                                         intensity=t.get("intensity", 0.5), intent=t.get("move"), channel=t.get("channel"),
+                                         pictures=t.get("pictures")))
+        lines += [json.dumps({"ts": ts, "tool": n, "outcome": o, "ms": ms, "turn_id": ts, "input": f"query={n}"})
+                  for n, o, ms in t.get("tools", ())]
+    (home / "tools.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    core.ensure_mood()
+    return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.7.0",
+                                 thumbs_dir=home / "thumbs"))
+
+
 def redact_all(cfg: AdminConfig, text: str) -> str:
     for inst in cfg.instances:
         text = rd.redactor(inst)(text)
@@ -188,8 +255,8 @@ def build_world(tmp_path: Path):
                              services=lambda inst: runner.list(inst.name), clock=lambda: NOW,
                              redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for,
                              agent_lock=lock)
-    app = create_app(cfg, runner, health, http=servers, post=servers.post, clock=lambda: NOW, background=False,
-                     samples=samples, log_poll_s=0.05, log_stream_max_s=0.4)  # v5.3: a short live tail
+    app = create_app(cfg, runner, health, http=servers, post=servers.post, raw=servers.raw, clock=lambda: NOW,
+                     background=False, samples=samples, log_poll_s=0.05, log_stream_max_s=0.4)  # v5.3: a short live tail
     app.state.health = health
     return app, cfg, runner, servers, health
 

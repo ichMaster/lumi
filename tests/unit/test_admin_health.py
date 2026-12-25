@@ -190,3 +190,51 @@ def test_review_v5_2_1_an_idle_instance_after_noon_opens_no_incident(instances, 
     assert mood.status == h.RED and mood.detail == "no reading yet today"
     assert runner.incidents.open["dev"].checks == ["mood"]
 
+
+# --- v5.7 LUMI-373: the panel's GETs over a real local socket ----------------------------------------------------------
+
+
+@pytest.fixture
+def local_server():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    answers = {
+        "/ok": (200, "application/json", b'{"a": 1}'),
+        "/refused": (400, "application/json", b'{"detail": "date must be YYYY-MM-DD"}'),
+        "/broken": (500, "text/plain", b"oops"),
+        "/thumb": (200, "image/jpeg", b"\xff\xd8\xff" + b"0" * 10),
+        "/svg": (200, "image/svg+xml", b"<svg/>"),
+        "/huge": (200, "image/png", b"0" * (h.PICTURE_MAX_BYTES + 1)),
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            status, media, body = answers.get(self.path, (404, "application/json", b'{"detail": "Not Found"}'))
+            self.send_response(status)
+            self.send_header("Content-Type", media)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_refusals_own_line_comes_with_its_status(local_server):
+    assert h.urllib_http(local_server + "/ok", {})[:2] == (200, {"a": 1})
+    assert h.urllib_http(local_server + "/refused", {})[:2] == (400, {"detail": "date must be YYYY-MM-DD"})
+    assert h.urllib_http(local_server + "/broken", {})[:2] == (500, None)
+
+
+def test_a_picture_is_a_jpeg_or_png_within_the_cap(local_server):
+    assert h.urllib_raw(local_server + "/thumb", {}) == (200, b"\xff\xd8\xff" + b"0" * 10, "image/jpeg")
+    for path, status in (("/svg", 0), ("/huge", 0), ("/none", 404), ("/broken", 500)):
+        assert h.urllib_raw(local_server + path, {}) == (status, b"", "")
+    assert h.urllib_raw("http://127.0.0.1:9/thumb", {}, timeout=0.5) == (0, b"", "")
