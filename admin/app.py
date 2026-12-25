@@ -1239,7 +1239,7 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def agent_fact_edit(agent: str, instance: str, action: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
         """One correction (``POST /v1/facts/<action>``: ``add`` / ``correct`` / ``obsolete`` / ``restore`` / ``pin`` /
         ``unpin``) → ``{instance, before, after, counts}``. The server decides and writes; the panel passes its refusal on
-        (a running turn → 409, no such fact → 404, a bad correction → 422) and audits each one with both texts."""
+        (a running turn → 409, only that; no such fact → 404, a bad correction → 422) and audits each one with both texts."""
         inst = agent_instance_or_404(agent, instance)[0]
         if action not in FACT_ENTRIES:
             raise HTTPException(status_code=404, detail="no such action")
@@ -1256,13 +1256,13 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
             return scrub({"instance": inst.name} | answer.body)
         if answer.status == 0:
             if not rd.server_token(inst):
-                raise refuse(409, "refused: no server.token", answer.why)
+                raise refuse(502, "refused: no server.token", answer.why)
             raise refuse(502, "failed: no answer, the fact may be changed",
                          f"{inst.name} didn't answer — look at the list before trying again")
         if answer.status == 409:
             raise refuse(409, "refused: busy", f"{inst.name} is busy — a turn is running; try again")
         if answer.missing and answer.detail in (None, "Not Found"):  # the route itself isn't there
-            raise refuse(409, "refused: its server is older than v5.8", f"{inst.name}'s server is older than v5.8")
+            raise refuse(502, "refused: its server is older than v5.8", f"{inst.name}'s server is older than v5.8")
         line = answer.detail or answer.why
         if answer.status in (400, 404, 422):
             raise refuse(404 if answer.missing else 422, f"refused: {line}", line)

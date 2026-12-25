@@ -53,7 +53,8 @@ def _panel(tmp_path):
 
 def _memory_eval(tmp_path, view, body):
     """``body`` in node on the view (``summaries`` / ``facts``): ``calls`` — what the page asked the panel; ``LIMIT`` — a
-    page's size; ``GATE`` holds the requests back; ``BUSY`` — a turn is running on her server."""
+    page's size; ``GATE`` holds the requests back; ``BUSY`` — so many corrections meet a running turn; ``LOST`` — a
+    correction is made, its answer lost."""
     from tests._admin_world import ADMIN_TOKEN
 
     js = _js()
@@ -72,11 +73,14 @@ document.removeEventListener = (k) => { delete document.on[k]; };
 const pad2 = (n) => String(n).padStart(2, "0"), clock = (d) => d.toTimeString().slice(0, 8);
 const count = (n) => n == null ? "—" : String(n), agentName = () => "Lili", logout = () => {}, retryNow = () => {};
 const showToast = (m, tone) => toasts.push(tone ? [m, tone] : [m]), loadingState = () => el("div", { class: "state-loading" });
-let LIMIT = 0, GATE = null, dialogOpen = false;
+let LIMIT = 0, GATE = null, BUSY = 0, LOST = false, dialogOpen = false;
+const refused = (status, detail) => ({ ok: false, status, json: async () => ({ detail }) });
 const over = globalThis.fetch;
 const fetch = async (path, o = {}) => {
   calls.push([o.method || "GET", decodeURIComponent(path.replace(/\\+/g, " ")).split("/lili/")[1], ...(o.body ? [JSON.parse(o.body)] : [])]);
   if (GATE) await GATE;
+  if (o.method && BUSY > 0) { BUSY -= 1; return refused(409, "prod is busy — a turn is running; try again"); }
+  if (o.method && LOST) { await over(BASE + path, o); return refused(502, "prod didn't answer — look at the list before trying again"); }
   return over(BASE + path + (LIMIT && !o.method ? `${path.includes("?") ? "&" : "?"}limit=${LIMIT}` : ""), o);
 };
 const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
@@ -86,7 +90,7 @@ const byClass = (c, n) => all(n).filter((x) => (x.className || x.attrs.class || 
 const texts = (c, n) => byClass(c, n).map(words);
 const button = (text, n) => all(n).find((x) => x.tag === "button" && (words(x).startsWith(text) || x.attrs["aria-label"] === text));
 const wait = (n = 20) => new Promise((r) => setTimeout(r, n));
-const until = async (ok) => { for (let i = 0; i < 400 && !ok(); i += 1) await wait(5); if (!ok()) throw new Error(`never: ${ok}`); };
+const until = async (ok) => { for (let i = 0; i < 2000 && !ok(); i += 1) await wait(5); if (!ok()) throw new Error(`never: ${ok}`); };
 const out = {};
 (async () => {
 """ + body + """
@@ -214,3 +218,158 @@ def test_a_long_digest_is_folded_a_stale_one_says_so_and_a_failure_is_named(tmp_
     assert got["folds"] == ["Show all of it"] and got["whole"] == [0, "Show less"]
     assert "Couldn’t load Summaries" in got["refused"] and "didn’t answer" not in got["refused"]
     assert "She keeps her summaries, but it doesn’t serve them yet." in got["old"]
+
+
+# --- LUMI-380: the Facts view ----------------------------------------------------------------------------------------
+
+FACTS = """
+  const rows = () => byClass("fc-row", byClass("fc-list")[0]).map((r) => [words(byClass("t", r)[0]), r.className.replace("fc-row", "").trim(), texts("note", r)[0] || ""]);
+  const row = (text) => byClass("fc-row", byClass("fc-list")[0]).find((r) => words(byClass("t", r)[0]) === text);
+  const press = async (text, what) => { await button(what, row(text)).on.click(); return toasts.at(-1); };  // the click's own promise
+  const dialog = () => DIALOGS.children[0], field = (tag) => all(dialog()).find((x) => x.tag === tag);
+  const type = (text) => { field("textarea").typed = text; field("textarea").on.input({ target: field("textarea") }); };
+  N.prototype.remove = function () { this.parent.children = this.parent.children.filter((c) => c !== this); };
+  N.prototype.setSelectionRange = function (from, to) { this.caret = [from, to]; };
+"""
+
+
+def test_the_facts_are_listed_with_their_source_and_what_is_in_her_prompt(tmp_path):
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts();
+  Object.assign(out, { calls: calls.map((c) => c[1]), rows: rows(), count: words(fcv.ui.counted), conf: texts("fc-conf")[0], when: texts("fc-when")[0], src: texts("src").length,
+    pins: byClass("fc-pin").map((b) => [b.attrs["aria-pressed"], b.className.includes(" in")]), line: texts("fc-line"), langs: byClass("t").every((n) => n.attrs.lang === "uk") });
+  await setFacts({ show: "core" }); Object.assign(out, { core: rows().map((r) => r[0]), coreLine: texts("fc-line"), at: byClass("fc-list")[0].children.map((n) => n.className.split(" ")[0]) });
+  await setFacts({ show: "obsolete" }); Object.assign(out, { gone: rows(), pinOff: byClass("fc-pin")[0].attrs.disabled, edit: !!button("Correct the fact"), box: [fcv.ui.box.checked, fcv.ui.box.disabled] });
+  await setFacts({ show: "all", obsolete: true }); out.both = rows().length;
+  fcv.ui.search.focus(); for (const v of ["ч", "ЧАЙ"]) { fcv.ui.search.value = v; fcv.ui.search.on.input({ target: fcv.ui.search }); }
+  await until(() => fcv.q && fcv.phase === "ok"); Object.assign(out, { asked: calls.at(-1)[1], found: rows().map((r) => r[0]), counted: words(fcv.ui.counted), marks: all().filter((n) => n.tag === "mark").map(words) });
+  await setFacts({ q: "кит" }); out.none = texts("tk-none")[0]; button("Clear search").on.click(); await until(() => fcv.phase === "ok"); out.back = rows().length;
+""")
+    assert got["calls"] == ["prod/facts?show=all"]
+    assert [r[0] for r in got["rows"]] == ["ходить пішки", "працює вночі", "живе з котом", "любить дощ", "п'є чай, не каву"]
+    assert [r[1] for r in got["rows"]] == ["", "", "core", "core", "core"]
+    assert got["pins"] == [["false", False], ["false", False], ["true", False], ["true", True], ["true", True]]
+    assert got["count"] == "5 facts · 3 in the core · 2 in her prompt · 1 obsolete" and got["src"] == 4 and got["langs"] is True
+    assert got["conf"] == "0.55" and got["when"] == "2026-10-15" and got["line"] == []
+    assert got["core"] == ["п'є чай, не каву", "любить дощ", "живе з котом"]  # her prompt's order
+    assert got["coreLine"] == ["The first 2 are in her prompt. The 1 below are kept in the core, but don’t reach it."]
+    assert got["at"] == ["fc-row", "fc-row", "fc-line", "fc-row"]
+    assert got["gone"] == [["працює вранці", "gone", "corrected 2026-10-14 → «працює вночі»"]]
+    assert got["pinOff"] == "" and got["edit"] is False and got["box"] == [True, True] and got["both"] == 6
+    assert got["asked"] == "prod/facts?show=all&obsolete=true&q=ЧАЙ" and got["found"] == ["п'є чай , не каву"] and got["marks"] == ["чай"]
+    assert got["counted"].startswith("1 match · 5 facts") and got["none"].startswith("Nothing matches «кит»") and got["back"] == 6
+
+
+def test_a_fact_is_marked_obsolete_restored_and_pinned_where_it_stands(tmp_path):
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts(); fcv.ui.pane.scrollTop = 70; button("Obsolete", row("живе з котом")).focus();
+  out.obsolete = [await press("живе з котом", "Obsolete"), rows(), words(fcv.ui.counted), fcv.ui.pane.scrollTop, words(document.activeElement)];
+  out.restore = [await press("живе з котом", "Restore"), rows()[2][1], words(fcv.ui.counted)];
+  out.pin = [await press("ходить пішки", "Pin in the identity core"), rows()[0], byClass("fc-pin")[0].className];
+  await setFacts({ show: "core" }); out.core = rows().map((r) => r[0]); fcv.ui.pane.scrollTop = 30;
+  out.unpin = [await press("ходить пішки", "In the identity core and in her prompt — unpin"), rows().map((r) => r[0]), texts("fc-line").length, fcv.ui.pane.scrollTop, calls.at(-1)[1]];
+  out.posts = calls.filter((c) => c[0] === "POST").map((c) => [c[1], c[2]]);
+""")
+    said, rows, count, place, focus = got["obsolete"]
+    assert said == ["Marked obsolete — kept, not deleted"] and rows[2][0] == "живе з котом" and rows[2][1] == "gone"
+    assert rows[2][2].startswith("marked obsolete 20") and count == "4 facts · 2 in the core · 2 obsolete" and place == 70 and focus == "Restore"
+    assert got["restore"] == [["Restored — the fact is current again"], "core", "5 facts · 3 in the core · 2 in her prompt · 1 obsolete"]
+    assert got["pin"] == [["Pinned in the identity core, first in her prompt"], ["ходить пішки", "core", ""], "fc-pin in"]
+    assert got["core"] == ["ходить пішки", "п'є чай, не каву", "любить дощ", "живе з котом"]
+    assert got["unpin"] == [["Unpinned from the core"], ["п'є чай, не каву", "любить дощ", "живе з котом"], 1, 30, "prod/facts?show=core&limit=50"]
+    assert got["posts"] == [[f"prod/facts/{a}", {"fact": f}] for a, f in (("obsolete", "живе з котом"), ("restore", "живе з котом"),
+                                                                          ("pin", "ходить пішки"), ("unpin", "ходить пішки"))]
+
+
+def test_a_correction_stands_in_the_old_ones_place_and_the_old_one_is_kept(tmp_path):
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts(); const open = (text) => { button("Correct the fact", row(text)).on.click(); };
+  open("працює вночі");
+  Object.assign(out, { title: texts("dialog-title", dialog()), inst: texts("inst-tag", dialog()), held: dialogOpen, still: button("Save", dialog()).attrs.disabled, caret: field("textarea").caret, note: texts("note", dialog()) });
+  type("працює вранці й удень"); field("input").value = "0.9"; field("input").on.input({ target: field("input") });
+  Object.assign(out, { ready: button("Save", dialog()).attrs.disabled ?? null, index: texts("note", dialog()), shown: texts("mono", dialog()) });
+  document.on.keydown({ key: "Enter", metaKey: true, preventDefault() {} }); await until(() => toasts.length);
+  Object.assign(out, { said: toasts.at(-1), rows: rows(), closed: [DIALOGS.children.length, dialogOpen], focus: document.activeElement.dataset.key, post: calls.at(-1).slice(1) });
+  await setFacts({ obsolete: true }); open("любить дощ"); type("любить зливу"); button("Save", dialog()).on.click(); await until(() => toasts.length === 2); out.under = rows().slice(-4).map((r) => r.slice(0, 2));
+  open("любить зливу"); const tick = all(dialog()).filter((n) => n.attrs.type === "checkbox")[0]; tick.checked = false; tick.on.change({ target: tick });
+  button("Save", dialog()).on.click(); await until(() => toasts.length === 3); out.same = [toasts.at(-1), calls.at(-1)[2], rows().find((r) => r[0] === "любить зливу")];
+  button("Add a fact").on.click(); out.add = [texts("dialog-title", dialog()), texts("note", dialog()), button("Save", dialog()).attrs.disabled];
+  type("грає на гітарі"); button("Save", dialog()).on.click(); await until(() => toasts.length === 4); out.added = [rows()[0], calls.at(-1)[2], words(fcv.ui.counted), document.activeElement.dataset.key];
+  await loadFacts(); out.now = rows().map((r) => r[0]);
+""")
+    assert (got["title"], got["inst"], got["held"], got["still"]) == (["Correct the fact"], ["prod"], True, "") and got["caret"] == [12, 12]
+    keeps = "A new text keeps the current version as obsolete, shown on request. Nothing is deleted."
+    assert got["note"] == [keeps] and got["index"] == [keeps] and got["ready"] is None and got["shown"] == ["0.90"]  # this world has no recall
+    assert got["said"] == ["Saved — the old version is kept as obsolete"] and got["rows"][1] == ["працює вранці й удень", "", ""]
+    assert len(got["rows"]) == 5 and got["closed"] == [0, False] and got["focus"] == "edit-1"
+    assert got["post"] == ["prod/facts/correct", {"fact": "працює вночі", "text": "працює вранці й удень", "confidence": 0.9}]
+    assert got["under"] == [["любить зливу", "core"], ["любить дощ", "gone"], ["п'є чай, не каву", "core"], ["працює вранці", "gone"]]
+    assert got["same"] == [["Saved"], {"fact": "любить зливу", "core": False}, ["любить зливу", "", ""]]
+    assert got["add"][0] == ["Add a fact"] and "She has it from her next turn." in got["add"][1][0] and got["add"][2] == ""
+    assert got["added"][0] == ["грає на гітарі", "", ""] and got["added"][1] == {"text": "грає на гітарі", "confidence": 0.8, "core": False}
+    assert got["added"][2] == "6 facts · 2 in the core · 3 obsolete" and got["added"][3] == "add"
+    assert got["now"][0] == "грає на гітарі" and {"працює вночі", "любить дощ", "працює вранці"} <= set(got["now"])
+
+
+def test_a_refusal_keeps_the_dialog_and_the_text_and_try_again_sends_the_same(tmp_path, monkeypatch):
+    from core.agent import Core
+
+    real, fails = Core.edit_fact, [OSError("disk full")]
+
+    def edit(self, *a, **k):  # the first correction meets a failed write
+        if fails:
+            raise fails.pop()
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Core, "edit_fact", edit)
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts(); button("Correct the fact", row("любить дощ")).on.click(); type("любить зливу");
+  button("Save", dialog()).on.click(); out.during = [button("Saving…", dialog()).attrs.disabled, button("Cancel", dialog()).attrs.disabled];
+  document.on.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} }); out.stays = DIALOGS.children.length;
+  await until(() => texts("fc-refused", dialog()).length); out.failed = [texts("fc-refused", dialog()), !!button("Save", dialog()), field("textarea").typed];
+  BUSY = 1; button("Save", dialog()).on.click(); await until(() => button("Try again", dialog())); out.busy = [texts("fc-refused", dialog()), field("textarea").typed];
+  button("Try again", dialog()).on.click(); await until(() => toasts.length);
+  out.done = [toasts.at(-1), rows().map((r) => r[0]).includes("любить зливу"), calls.filter((c) => c[0] === "POST").map((c) => c[2])];
+  BUSY = 1; out.click = [await press("живе з котом", "Obsolete"), rows().find((r) => r[0] === "живе з котом")[1]];
+  button("Correct the fact", row("ходить пішки")).on.click(); type("п'є чай, не каву"); button("Save", dialog()).on.click();
+  await until(() => texts("fc-refused", dialog()).length); out.twice = [texts("fc-refused", dialog()), !!button("Try again", dialog())];
+""")
+    refused = "Refused — she is in the middle of a turn. Try again in a moment."
+    assert got["during"] == ["", ""] and got["stays"] == 1  # nothing closes it while the answer is on its way
+    assert got["failed"] == [["prod: the facts could not be written — nothing is changed"], True, "любить зливу"]
+    assert got["busy"] == [[refused], "любить зливу"]
+    assert got["done"] == [["Saved — the old version is kept as obsolete"], True, [{"fact": "любить дощ", "text": "любить зливу"}] * 3]
+    assert got["click"] == [[refused, "bad"], "core"] and got["twice"] == [["she already keeps this fact"], False]
+
+
+def test_what_was_typed_is_not_lost_by_a_stray_key_or_click(tmp_path):
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts(); const esc = () => document.on.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} }), add = () => button("Add a fact").on.click();
+  add(); esc(); out.clean = DIALOGS.children.length; add(); dialog().on.click(); out.outside = DIALOGS.children.length;
+  add(); type("грає"); esc(); out.asked = [texts("fc-refused", dialog()), texts("btn", dialog())];
+  button("Keep editing", dialog()).on.click(); out.kept = [field("textarea").typed, texts("btn", dialog()), document.activeElement === field("textarea")];
+  dialog().on.click(); button("Discard it", dialog()).on.click(); out.gone = [DIALOGS.children.length, dialogOpen, "keydown" in document.on, calls.length];
+  fcv.embedder = "openai"; add(); type("грає"); out.paid = texts("note", dialog())[0]; button("Cancel", dialog()).on.click(); button("Discard it", dialog()).on.click();
+  fcv.embedder = "local"; add(); type("грає"); out.local = texts("note", dialog())[0];
+""")
+    assert got["clean"] == 0 and got["outside"] == 0
+    assert got["asked"] == [["What you typed isn’t saved."], ["Discard it", "Keep editing"]]
+    assert got["kept"] == ["грає", ["Cancel", "Save"], True] and got["gone"] == [0, False, False, 1]
+    assert got["paid"].endswith("The new text is indexed for her recall by one paid call to openai.")
+    assert got["local"].endswith("on the box: nothing is paid.")
+
+
+def test_more_facts_join_below_a_late_answer_changes_nothing_and_a_lost_one_is_read_again(tmp_path):
+    got, servers = _memory_eval(tmp_path, "facts", FACTS + """
+  LIMIT = 2; await renderFacts(); fcv.ui.pane.scrollTop = 90;
+  const a = button("Load more").on.click(), b = button("Load more").on.click(); await a; await b;
+  out.more = [rows().length, fcv.ui.pane.scrollTop, calls.length]; LIMIT = 0;
+  let open; GATE = new Promise((r) => { open = r; }); const late = loadMoreFacts(), other = setFacts({ show: "core" }); GATE = null; open(); await other; await late;
+  out.core = rows().length; await setFacts({ show: "all" });
+  LOST = true; button("Obsolete", row("працює вночі")).on.click(); await until(() => toasts.length && !fcv.acting.size); await until(() => !row("працює вночі"));
+  out.lost = [toasts, rows().length];
+  state.instance = "dev"; await renderFacts(); out.old = [words(SECTION), fcv.ui.add.hidden];
+""")
+    assert got["more"] == [4, 90, 2] and got["core"] == 3
+    assert got["lost"] == [[["prod didn't answer — look at the list before trying again", "bad"]], 4]  # it was written: the list says so
+    assert "dev’s server is older than v5.8 She keeps her facts, but it doesn’t serve them yet." in got["old"][0] and got["old"][1] is True

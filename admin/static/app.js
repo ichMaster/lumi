@@ -52,7 +52,7 @@ async function api(path, opts = {}) {
                                                        "Content-Type": "application/json" } });
   if (resp.status === 401) { logout(t("signin.refused")); throw new Error("401"); }
   const body = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error(body.detail || `HTTP ${resp.status}`);
+  if (!resp.ok) throw Object.assign(new Error(body.detail || `HTTP ${resp.status}`), { status: resp.status });
   return body;
 }
 
@@ -93,7 +93,8 @@ const NAV = {
       { id: "state", label: "nav.views.state", icon: "gauge", section: "state" },
       { id: "history", label: "nav.views.history", icon: "chats-teardrop", section: "talk" }] },
     { name: "nav.groups.memory", items: [
-      { id: "summaries", label: "nav.views.summaries", icon: "stack", section: "summaries" }] },
+      { id: "summaries", label: "nav.views.summaries", icon: "stack", section: "summaries" },
+      { id: "facts", label: "nav.views.facts", icon: "list-bullets", section: "facts" }] },
     { name: "nav.groups.howSheRuns", items: [
       { id: "usage", label: "nav.views.usage", icon: "chart-bar", both: true, section: "usage" },
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
@@ -529,7 +530,8 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
-                prompt: renderPrompt, state: renderState, history: renderTalk, summaries: renderSummaries };
+                prompt: renderPrompt, state: renderState, history: renderTalk, summaries: renderSummaries,
+                facts: renderFacts };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -4717,6 +4719,302 @@ async function renderSummaries() {
   Object.assign(sumv, { instance: state.instance, items: [], next: null, counts: null, phase: "loading" });
   summariesFrame();
   await loadSummaries();
+}
+
+// --- the Facts view (v5.8 LUMI-380, design/v5/handoff/prototype/Memory.dc.html) --------------------------------------------
+// What one instance believes about the owner (/api/agents/<agent>/<instance>/facts): newest first, or the identity core in
+// the order her prompt takes it with a line after the last one that is in it, or the obsolete ones. A fact is corrected,
+// marked obsolete, restored, pinned — one POST each, nothing deleted; a row changes where it stands, the core is read again
+// (its order is the point). A running turn refuses (409): the dialog stays with the text and offers to try again.
+const FACT_PAUSE_MS = 350;  // the search waits for the typing to pause
+const FACT_READ_MAX = 200;  // the most facts one answer holds
+const fcv = { instance: null, show: "all", obsolete: false, q: "", items: [], next: null, counts: null, matches: 0, embedder: null,
+              phase: "loading", error: "", seq: 0, busy: false, acting: new Set(), timer: null, ui: null };
+
+function factParams(before, limit) {
+  const p = new URLSearchParams({ show: fcv.show });
+  if (fcv.obsolete && fcv.show !== "obsolete") p.set("obsolete", "true");
+  if (fcv.q) p.set("q", fcv.q);
+  if (before) p.set("before", before);
+  if (limit) p.set("limit", String(limit));
+  return p;
+}
+
+function factNote(f) {  // "corrected 2026-11-18 → «…»", "marked obsolete 2026-11-18"
+  const when = (f.obsolete_when || "").slice(0, 10);
+  if (!f.obsolete) return "";
+  return f.replaced_by ? t(when ? "facts.corrected" : "facts.correctedOnce", { when, text: f.replaced_by })
+    : t(when ? "facts.marked" : "facts.markedOnce", { when });
+}
+
+function factRow(f, i) {
+  const off = fcv.acting.has(f.text) ? "" : null, marks = (text) => (fcv.q ? markParts(text, fcv.q, false).map((x) => (x.hit ? el("mark", {}, x.t) : x.t)) : text);
+  const pin = t(f.obsolete ? "facts.pinObsolete" : !f.core ? "facts.pin" : f.in_prompt ? "facts.pinned" : "facts.pinnedBelow", { n: fcv.counts.in_prompt });
+  const act = (action) => () => changeFact(action, f);
+  return el("div", { class: `fc-row ${f.obsolete ? "gone" : ""} ${f.core && !f.obsolete ? "core" : ""}`.replace(/\s+/g, " ").trim(), "data-i": i },
+    el("button", { class: `fc-pin ${f.in_prompt ? "in" : ""}`.trim(), type: "button", "aria-pressed": String(f.core), title: pin, "aria-label": pin,
+                   "data-key": `pin-${i}`, disabled: f.obsolete ? "" : off, onclick: act(f.core ? "unpin" : "pin") }, icon(f.core ? "push-pin-fill" : "push-pin", 15)),
+    el("div", { class: "fc-text" }, el("span", { class: "t", lang: "uk" }, marks(f.text)),
+      f.source ? el("span", { class: "src", lang: "uk", title: f.source }, marks(f.source)) : "",
+      f.obsolete ? el("span", { class: "note", lang: "uk" }, factNote(f)) : ""),
+    el("div", { class: "fc-conf" }, el("div", { class: "bar" }, el("div", { style: `width:${Math.round(f.confidence * 100)}%` })),
+      el("span", {}, f.confidence.toFixed(2))),
+    el("span", { class: "fc-when", title: f.when }, (f.when || "").slice(0, 10)),
+    el("div", { class: "fc-acts" },
+      f.obsolete ? "" : el("button", { class: "btn btn-ghost", type: "button", title: t("facts.correct"), "aria-label": t("facts.correct"), "data-key": `edit-${i}`,
+                                       disabled: off, onclick: () => openFact(f, i) }, icon("pencil-simple", 14)),
+      el("button", { class: "btn btn-ghost", type: "button", "data-key": `obsolete-${i}`, disabled: off, onclick: act(f.obsolete ? "restore" : "obsolete") },
+         t(f.obsolete ? "facts.restore" : "facts.obsolete"))));
+}
+
+function factRows(items) {  // the rows; in the core, a line after the last fact that her prompt holds
+  const last = fcv.show === "core" ? items.reduce((at, f, i) => (f.in_prompt ? i : at), -1) : -1, c = fcv.counts;
+  const line = last >= 0 && c.core > c.in_prompt && (items.length > last + 1 || !fcv.next);
+  return items.flatMap((f, i) => [factRow(f, i), line && i === last
+    ? el("div", { class: "fc-line" }, el("span", {}, t("facts.promptLine", { n: count(c.in_prompt), rest: count(c.core - c.in_prompt) })), el("span", { class: "rule" })) : ""]).filter(Boolean);
+}
+
+function factsNothing() {
+  if (fcv.q) {
+    return el("div", { class: "tk-none" }, icon("magnifying-glass", 26), el("span", { class: "t", lang: "uk" }, t("history.noResults", { q: fcv.q })),
+      el("div", { class: "acts" }, el("button", { class: "btn btn-secondary", type: "button", onclick: () => { fcv.ui.search.value = ""; setFacts({ q: "" }); } }, t("history.clear"))));
+  }
+  const key = fcv.show === "all" ? "empty" : `empty_${fcv.show}`;
+  return emptyState("list-bullets", t(`facts.${key}`), t(`facts.${key}Sub`, { instance: fcv.instance }));
+}
+
+function drawFactsBar() {
+  const { filters, box, search, counted } = fcv.ui, c = fcv.counts;
+  filters.forEach((r) => { r.checked = r.value === fcv.show; });
+  box.checked = fcv.obsolete || fcv.show === "obsolete";
+  box.disabled = fcv.show === "obsolete";
+  if (search.value.trim() !== fcv.q && document.activeElement !== search) search.value = fcv.q;
+  counted.replaceChildren(!c ? "" : [fcv.q ? plural("facts.matches", fcv.matches, { n: count(fcv.matches) }) : "", plural("facts.counts", c.current, { n: count(c.current) }),
+    t("facts.countCore", { n: count(c.core) }), c.in_prompt < c.core ? t("facts.countPrompt", { n: count(c.in_prompt) }) : "", t("facts.countObsolete", { n: count(c.obsolete) })].filter(Boolean).join(" · "));
+}
+
+function drawFacts({ keep = false } = {}) {
+  if (!fcv.ui || state.view !== "facts" || fcv.instance !== state.instance) return;
+  const { list, pane, head, add } = fcv.ui, name = fcv.instance, top = pane.scrollTop;
+  if (fcv.phase !== "loading") list.removeAttribute("aria-busy");
+  drawFactsBar();
+  head.hidden = fcv.phase !== "ok" || !fcv.items.length;
+  add.hidden = fcv.phase === "old";
+  if (fcv.phase === "old") { list.replaceChildren(emptyState("list-bullets", t("summaries.old", { instance: name }), t("facts.oldSub"))); return; }
+  if (fcv.phase === "error") { list.replaceChildren(errorState(t("nav.views.facts"), fcv.error)); return; }
+  if (!fcv.items.length) { list.replaceChildren(factsNothing()); return; }
+  const more = !fcv.next ? [] : [el("button", { class: "btn btn-secondary tk-more", type: "button", "data-key": "more", onclick: loadMoreFacts }, icon("arrow-down", 13), t("facts.loadMore"))];
+  keepFocus(list, () => list.replaceChildren(...factRows(fcv.items), ...more));
+  pane.scrollTop = keep ? top : 0;
+}
+
+async function askFacts(before, limit) {  // one page, or { stop } when nobody waits for it any more
+  const seq = fcv.seq, name = fcv.instance;
+  const late = () => seq !== fcv.seq || name !== state.instance;
+  try {
+    const data = await api(`/api/agents/${state.agent}/${name}/facts?${factParams(before, limit)}`);
+    if (late()) return { stop: true };
+    if (data.old || data.page) return data;
+    return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
+  } catch (e) {
+    return e.message === "401" || late() ? { stop: true } : { error: e.message };
+  }
+}
+
+function takeFacts(page, items) {
+  Object.assign(fcv, { items, next: page.next, counts: page.counts, matches: page.matches, embedder: page.embedder });
+}
+
+async function loadFacts() {  // the first page of the question the toolbar asks
+  fcv.seq += 1;
+  Object.assign(fcv, { phase: "loading", busy: false });
+  fcv.ui.list.setAttribute("aria-busy", "true");
+  const got = await askFacts();
+  if (got.stop) return;
+  if (got.page) takeFacts(got.page, got.page.items); else Object.assign(fcv, { items: [], next: null, counts: null });
+  Object.assign(fcv, { phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
+  drawFacts();
+}
+
+async function loadMoreFacts() {
+  if (fcv.busy || !fcv.next || fcv.phase !== "ok") return;
+  const seq = fcv.seq;
+  fcv.busy = true;
+  const got = await askFacts(fcv.next);
+  if (seq !== fcv.seq) return;
+  fcv.busy = false;
+  if (got.stop) return;
+  if (!got.page) { showToast(got.error || t("summaries.old", { instance: fcv.instance }), "bad"); return; }
+  const here = new Set(fcv.items.map((f) => f.text));  // a fact added or brought back meanwhile stands above already
+  takeFacts(got.page, [...fcv.items, ...got.page.items.filter((f) => !here.has(f.text))]);
+  drawFacts({ keep: true });
+}
+
+async function rereadFacts() {  // the list again, as long as it was, the place on the screen kept
+  const wanted = fcv.items.length;
+  fcv.seq += 1;
+  fcv.busy = false;
+  let items = [], page = null;
+  do {
+    const got = await askFacts(page && page.next, Math.min(FACT_READ_MAX, Math.max(wanted - items.length, 50)));
+    if (got.stop) return;
+    if (!got.page) { showToast(got.error || t("summaries.old", { instance: fcv.instance }), "bad"); return; }
+    page = got.page;
+    items = [...items, ...page.items];
+  } while (page.next && items.length < wanted);
+  takeFacts(page, items);
+  fcv.phase = "ok";
+  drawFacts({ keep: true });
+}
+
+// What a correction leaves on the screen: the row changes where it stands; a corrected text stands in the old one's place,
+// the old one under it when the obsolete ones are shown; a new fact is on top. The core is read again.
+async function showChange(done) {
+  const { before, after, counts } = done, kept = fcv.items.filter((f) => f.text === (before || after).text || f.text !== after.text);
+  fcv.counts = counts;
+  if (fcv.show === "core") { await rereadFacts(); return; }
+  const at = before ? kept.findIndex((f) => f.text === before.text) : -1;
+  if (at < 0) fcv.items = fcv.show === "obsolete" ? fcv.items : [after, ...kept.filter((f) => f.text !== after.text)];
+  else if (before.text === after.text) fcv.items = kept.map((f, i) => (i === at ? after : f));
+  else {
+    const old = { ...before, core: before.core, in_prompt: false, obsolete: true, replaced_by: after.text, obsolete_when: isoLocal(Date.now()) };
+    fcv.items = [...kept.slice(0, at), after, ...(fcv.obsolete ? [old] : []), ...kept.slice(at + 1)];
+  }
+  drawFacts({ keep: true });
+}
+
+function sendFact(action, body) {
+  return api(`/api/agents/${state.agent}/${fcv.instance}/facts/${action}`, { method: "POST", body: JSON.stringify(body) });
+}
+
+async function changeFact(action, f) {  // one click: obsolete / restore / pin / unpin
+  if (fcv.acting.has(f.text)) return;
+  const name = fcv.instance;
+  fcv.acting.add(f.text);
+  drawFacts({ keep: true });
+  try {
+    const done = await sendFact(action, { fact: f.text });
+    fcv.acting.delete(f.text);
+    showToast(t(`facts.done.${action}`));
+    if (name === state.instance) await showChange(done);
+  } catch (e) {
+    fcv.acting.delete(f.text);
+    if (e.message === "401") return;
+    showToast(e.status === 409 ? t("facts.refused") : e.message, "bad");
+    if (name !== state.instance || state.view !== "facts") return;
+    if (e.status === 409) drawFacts({ keep: true }); else await rereadFacts();  // it may have changed: the list as it is now
+  }
+}
+
+function openFact(f, i) {  // the dialog: a new fact (none given), or a correction of one
+  const start = f ? { text: f.text, confidence: f.confidence, core: f.core } : { text: "", confidence: 0.8, core: false };
+  const now = { ...start }, name = fcv.instance;
+  let saving = false, asking = false, refused = "", busy = false;
+  const line = (text) => text.replace(/\s+/g, " ").trim();
+  const dirty = () => line(now.text) !== line(start.text) || now.confidence !== start.confidence || now.core !== start.core;
+  const shown = el("span", { class: "mono" }, start.confidence.toFixed(2));
+  const text = el("textarea", { class: "input", lang: "uk", rows: "3", maxlength: "500", id: "fact-text", oninput: (ev) => { now.text = ev.target.value; sync(); } }, start.text);
+  const range = el("input", { type: "range", min: "0", max: "1", step: "0.05", value: String(start.confidence), id: "fact-confidence",
+                              oninput: (ev) => { now.confidence = Number(ev.target.value); shown.replaceChildren(now.confidence.toFixed(2)); sync(); } });
+  const core = el("input", { type: "checkbox", checked: start.core ? "" : null, onchange: (ev) => { now.core = ev.target.checked; sync(); } });
+  const told = el("div", { class: "fc-told" }), acts = el("div", { class: "dialog-actions" });
+  const close = () => {
+    dialogOpen = false;
+    document.removeEventListener("keydown", onKey, true);
+    backdrop.remove();
+    const back = [...$("#facts").querySelectorAll("[data-key]")].find((n) => n.dataset.key === (f ? `edit-${i}` : "add"));
+    if (back) back.focus({ preventScroll: true });
+  };
+  const leave = () => {  // what was typed is never lost by a stray key or click
+    if (saving) return;
+    if (!dirty() || asking) { close(); return; }
+    asking = true;
+    sync();
+  };
+  const save = async () => {
+    if (saving || !dirty() || !line(now.text)) return;
+    [saving, asking, refused, busy] = [true, false, "", false];
+    sync();
+    const body = f ? { fact: f.text, ...(line(now.text) !== line(start.text) ? { text: now.text } : {}), ...(now.confidence !== start.confidence ? { confidence: now.confidence } : {}),
+                       ...(now.core !== start.core ? { core: now.core } : {}) } : { ...now };
+    try {
+      const done = await sendFact(f ? "correct" : "add", body);
+      saving = false;
+      close();
+      showToast(t(!f ? "facts.done.add" : done.before.text === done.after.text ? "facts.done.same" : "facts.done.correct"));
+      if (name === state.instance && state.view === "facts") await showChange(done);
+    } catch (e) {
+      [saving, busy, refused] = [false, e.status === 409, e.message];
+      if (e.message === "401") { close(); return; }
+      sync();
+    }
+  };
+  const sync = () => {
+    const changed = line(now.text) !== line(start.text), makes = changed && fcv.embedder;
+    told.replaceChildren(...[
+      el("p", { class: "note" }, t(f ? "facts.keepsOld" : "facts.addNote"), makes ? ` ${t(fcv.embedder === "local" ? "facts.embedLocal" : "facts.embedPaid", { provider: fcv.embedder })}` : ""),
+      refused ? el("div", { class: "fc-refused", role: "alert" }, icon(busy ? "hourglass-medium" : "warning-circle", 16), el("span", {}, busy ? t("facts.refused") : refused)) : "",
+      asking ? el("div", { class: "fc-refused", role: "alert" }, icon("warning-circle", 16), el("span", {}, t("facts.leave"))) : ""].filter(Boolean));
+    const plain = (label, onclick) => el("button", { class: "btn btn-secondary", type: "button", disabled: saving ? "" : null, onclick }, label);
+    acts.replaceChildren(...(asking ? [plain(t("facts.discard"), close), plain(t("facts.keepEditing"), () => { asking = false; sync(); text.focus(); })]
+      : [plain(t("common.confirm.cancel"), leave), el("button", { class: "btn btn-primary", type: "button", disabled: saving || !dirty() || !line(now.text) ? "" : null, onclick: save },
+                                                      t(saving ? "facts.saving" : busy ? "facts.tryAgain" : "common.save"))]));
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); leave(); }
+    else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); save(); }
+  };
+  const box = el("div", { class: `dialog confirm fact ${name === "prod" ? "prod" : "dev"}`, role: "dialog", "aria-modal": "true", "aria-label": t(f ? "facts.correct" : "facts.add"),
+                          onclick: (ev) => ev.stopPropagation() },
+    el("div", { class: "dialog-head" }, el("span", { class: `inst-tag ${name === "prod" ? "prod" : ""}`.trim() }, name), el("div", { class: "dialog-title" }, t(f ? "facts.correct" : "facts.add"))),
+    el("div", { class: "field" }, el("label", { for: "fact-text" }, t("facts.text")), text),
+    el("div", { class: "field" }, el("label", { for: "fact-confidence" }, `${t("facts.confidence")} · `, shown), range),
+    el("label", { class: "fc-check" }, core, t("facts.pin")), told, acts);
+  const backdrop = el("div", { class: "dialog-backdrop", onclick: leave }, box);
+  dialogOpen = true;
+  document.addEventListener("keydown", onKey, true);
+  $("#dialog-root").append(backdrop);
+  sync();
+  text.focus();
+  text.setSelectionRange(start.text.length, start.text.length);  // written on at its end
+}
+
+function setFacts(patch) { clearTimeout(fcv.timer); Object.assign(fcv, patch); return loadFacts(); }
+
+function typeFacts(value) {
+  clearTimeout(fcv.timer);
+  const q = value.trim();
+  if (q !== fcv.q) fcv.timer = setTimeout(() => setFacts({ q }), FACT_PAUSE_MS);
+}
+
+function factsFrame() {
+  const filters = ["all", "core", "obsolete"].map((v) => el("input", { type: "radio", name: "fact-filter", value: v, checked: v === fcv.show ? "" : null,
+                                                                        onchange: () => setFacts({ show: v }) }));
+  const box = el("input", { type: "checkbox", onchange: (ev) => setFacts({ obsolete: ev.target.checked }) });
+  const search = el("input", { class: "input", lang: "uk", maxlength: "200", value: fcv.q, placeholder: t("facts.search"), "aria-label": t("facts.searchLabel"),
+                               oninput: (ev) => typeFacts(ev.target.value) });
+  const counted = el("span", { class: "fc-count", role: "status" });
+  const again = el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"), onclick: () => loadFacts() },
+                   icon("arrows-clockwise", 13));
+  const add = el("button", { class: "btn btn-primary", type: "button", "data-key": "add", onclick: () => openFact(null) }, icon("plus", 13), t("facts.add"));
+  const head = el("div", { class: "fc-row fc-head", hidden: "" }, el("span", {}), ["fact", "confidence", "when"].map((k) => el("span", {}, t(`facts.head.${k}`))), el("span", {}));
+  const list = el("div", { class: "fc-list" }, loadingState(t("nav.views.facts"), fcv.instance));
+  const pane = el("div", { class: "sm-pane" }, head, list);
+  fcv.ui = { filters, box, search, counted, add, head, list, pane };
+  $("#facts").replaceChildren(el("div", { class: "tk-bar" },
+    el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("facts.filter") }, filters.map((r, i) =>
+      el("label", { class: "seg-opt" }, r, t(`facts.filters.${["all", "core", "obsolete"][i]}`)))),
+    el("label", { class: "fc-check" }, box, t("facts.showObsolete")),
+    el("div", { class: "log-search tk-search fc-search" }, icon("magnifying-glass", 14), search), counted,
+    el("div", { class: "tk-jump" }, again, add)), pane);
+  drawFactsBar();
+}
+
+async function renderFacts() {
+  clearTimeout(fcv.timer);
+  Object.assign(fcv, { instance: state.instance, items: [], next: null, counts: null, phase: "loading", acting: new Set() });
+  factsFrame();
+  await loadFacts();
 }
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------

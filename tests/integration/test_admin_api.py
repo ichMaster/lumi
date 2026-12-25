@@ -1447,7 +1447,7 @@ def test_v5_8_the_summaries_and_the_facts_are_the_servers_own_pages(her_world):
         assert got["page"] == servers.apps["prod"].get(f"/v1/{panel}{query}", headers=token).json() and got["page"]["items"]
         assert not any(v in r.text for v in all_secret_values())
     page = client.get("/api/agents/lili/prod/summaries", headers=AUTH).json()["page"]
-    assert {i["tier"] for i in page["items"]} == {"session", "digest", "day", "week", "facts"}
+    assert {i["tier"] for i in page["items"]} == {"session", "digest", "day", "week", "facts", "room"}
     facts = client.get("/api/agents/lili/prod/facts?show=core", headers=AUTH).json()["page"]
     assert [f["in_prompt"] for f in facts["items"]] == [True, True, False]
     for bad in ("summaries?since=20.11.2026", "summaries?tier=dream", "facts?show=mine", "facts?limit=0"):
@@ -1516,10 +1516,10 @@ def test_v5_8_a_refused_and_a_failed_correction_are_in_the_audit_with_the_reason
     assert servers.timeouts[-1] == 20.0
     servers.slow.clear()
     assert client.get("/api/agents/lili/prod/facts?obsolete=true", headers=AUTH).json()["page"] == before
-    line, entry = refused(dev + "add", 409, text="факт")  # dev here is a server older than v5.8
+    line, entry = refused(dev + "add", 502, text="факт")  # dev here is a server older than v5.8
     assert line == "dev's server is older than v5.8" and entry["result"] == "refused: its server is older than v5.8"
     (tmp_path / "dev" / "secrets.yaml").unlink()
-    line, entry = refused(dev + "add", 409, text="факт")
+    line, entry = refused(dev + "add", 502, text="факт")
     assert line == "dev has no server.token" and entry["result"] == "refused: no server.token"
     count = len(_entries(tmp_path))
     assert client.post(prod + "delete", headers=AUTH, json={"fact": "любить дощ"}).status_code == 404

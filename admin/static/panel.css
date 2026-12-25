@@ -1447,6 +1447,7 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .tk-ch.sm-dashed { border-style: dashed; }
 .tk-ch.sm-dashed[aria-pressed="true"] { border-color: var(--color-neutral-600); }
 .sm-search { flex: none; width: 200px; min-width: 0; }
+.tk-jump .sm-search .input { width: 100%; padding: 4px 8px 4px 28px; }
 .sm-row { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 12px; }
 .sm-mark { display: flex; flex-direction: column; align-items: center; }
 .sm-mark .tile { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; background: var(--color-neutral-900); color: var(--color-neutral-300); }
@@ -1469,3 +1470,44 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .sm-detail p { margin: 0; white-space: pre-line; text-wrap: pretty; overflow-wrap: anywhere; }
 .sm-body mark { border-radius: 2px; background: color-mix(in srgb, var(--warn) 40%, transparent); color: inherit; }
 .sm-body .dim { font-size: 12px; color: var(--color-neutral-500); }
+
+/* — Memory: the Facts view (v5.8 LUMI-380, Memory.dc.html) — */
+#facts.view { position: absolute; inset: 0; padding: 0; display: flex; flex-direction: column; font-size: 13px; }
+#facts > .state-loading, #facts > .state-error { margin: 20px 24px; }
+.fc-check { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--color-neutral-300); cursor: pointer; }
+.fc-check input { accent-color: var(--color-accent); }
+.fc-search { flex: none; width: 240px; }
+.fc-count { font: 11.5px var(--mono); color: var(--color-neutral-400); }
+.fc-list { display: flex; flex-direction: column; max-width: 1200px; padding: 0 24px 48px; }
+.fc-list[aria-busy="true"] { opacity: .6; }
+.fc-list .tk-more { margin: 14px 0 0; }
+.fc-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) 120px 92px 128px; gap: 14px; align-items: start; padding: 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-text) 7%, transparent); }
+.fc-list .fc-row:hover { background: color-mix(in srgb, var(--color-text) 3%, transparent); }
+.fc-head { position: sticky; top: 0; z-index: 1; max-width: 1152px; margin: 0 24px; padding: 8px 10px; background: var(--color-bg); font-size: 10.5px;
+  letter-spacing: .06em; text-transform: uppercase; color: var(--color-neutral-500); }
+.fc-pin { padding: 3px 0 0; border: 0; background: none; color: var(--color-neutral-600); cursor: pointer; }
+.fc-row.core .fc-pin { color: var(--color-neutral-400); } .fc-row.core .fc-pin.in { color: var(--agent); }
+.fc-pin:disabled { cursor: default; opacity: .5; } .fc-pin:not(:disabled):hover { color: var(--color-text); }
+.fc-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.fc-text .t { font-size: 14.5px; line-height: 1.5; text-wrap: pretty; overflow-wrap: anywhere; }
+.fc-row.gone .t { color: var(--color-neutral-400); text-decoration: line-through; }
+.fc-text .src { font-size: 12px; color: var(--color-neutral-500); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-text .note { font-size: 12px; color: var(--color-neutral-400); overflow-wrap: anywhere; }
+.fc-text mark { border-radius: 2px; background: color-mix(in srgb, var(--warn) 40%, transparent); color: inherit; }
+.fc-conf { display: flex; align-items: center; gap: 8px; padding-top: 4px; font: 12px var(--mono); }
+.fc-conf .bar { flex: 1; height: 5px; border-radius: 3px; background: var(--color-neutral-900); overflow: hidden; }
+.fc-conf .bar div { height: 100%; background: var(--color-neutral-400); }
+.fc-when { padding-top: 3px; font: 12px var(--mono); color: var(--color-neutral-400); }
+.fc-acts { display: flex; gap: 2px; justify-content: flex-end; }
+.fc-acts .btn { padding: 3px 6px; font-size: 12px; color: var(--color-neutral-300); }
+.fc-line { display: flex; align-items: center; gap: 10px; padding: 10px; font-size: 12px; color: var(--agent); }
+.fc-line .rule { flex: 1; height: 1px; background: color-mix(in srgb, var(--agent) 45%, transparent); }
+.dialog.fact { width: min(520px, 100%); }
+.dialog.fact textarea { min-height: 76px; font-size: 14.5px; line-height: 1.5; resize: vertical; }
+.dialog.fact input[type="range"] { width: 100%; accent-color: var(--color-accent); }
+.dialog.fact .mono { font-family: var(--mono); }
+.fc-told { display: flex; flex-direction: column; gap: 8px; } .fc-told .note { margin: 0; font-size: 12px; color: var(--color-neutral-400); text-wrap: pretty; }
+.fc-refused { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 6px; font-size: 12.5px;
+  background: color-mix(in srgb, var(--warn) 12%, transparent); } .fc-refused .icon { flex: none; color: var(--warn); } .fc-refused span { flex: 1; }
+@media (max-width: 860px) { .fc-row { grid-template-columns: 24px minmax(0, 1fr) 92px; } .fc-conf, .fc-head > :nth-child(3), .fc-when, .fc-head > :nth-child(4) { display: none; } }
