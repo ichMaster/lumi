@@ -1,5 +1,5 @@
-"""v5.9 LUMI-384 — the panel's views of what she thinks and writes, in node over the real panel and a real server app: what
-the page asks, what it draws, that her text stays text."""
+"""v5.9 LUMI-384/385 — the panel's views of what she thinks, writes and draws, in node over the real panel and a real server
+app: what the page asks, what it shows, that her text stays text."""
 
 from __future__ import annotations
 
@@ -28,6 +28,11 @@ def _her_eval(tmp_path, view, body):
              + _whole("rhythm") + """
 const press = async (n) => { n.focus(); n.on.click({ target: n }); await quiet(); };
 const pick = async (input, value) => { input.value = value; input.on.change({ target: input }); await quiet(); };
+N.prototype.remove = function () { const p = this.parent; if (p) p.children.splice(p.children.indexOf(this), 1); };
+const blobs = [], revoked = [], live = () => blobs.filter((b) => !revoked.includes(b.url)).length;
+URL.createObjectURL = (b) => { blobs.push({ url: `blob:${blobs.length}`, ...b }); return blobs.at(-1).url; };
+URL.revokeObjectURL = (url) => revoked.push(url);
+const key = async (k, more = {}) => { const ev = { key: k, preventDefault() { ev.kept = true; }, stopPropagation() {}, ...more }; if (document.on && document.on.keydown) document.on.keydown(ev); await quiet(); return !!ev.kept; };
 """)
     return _memory_eval(tmp_path, view, body, extra)[0]
 
@@ -187,12 +192,123 @@ def test_a_late_day_is_dropped_and_each_failure_has_its_words(tmp_path):
     assert got["dev"] == "dev’s server doesn’t serve this yet It runs an older release."
 
 
+# --- the Gallery view and one picture ------------------------------------------------------------------------------------
+
+
+GALLERY = """
+  const tiles = () => byClass("ga-tile").map((x) => [words(byClass("n", x)[0]), words(byClass("d", x)[0]), all(x).filter((n) => n.tag === "img").map((n) => n.attrs.src).length, texts("bad", x)[0] || ""]);
+  const tile = (name) => byClass("ga-tile").find((x) => x.dataset.key.endsWith(name)), box = () => byClass("lightbox", DIALOGS)[0];
+  const facts = () => { const kids = all(box()).find((n) => n.tag === "dl").children.map(words); return Object.fromEntries(kids.flatMap((k, i) => (i % 2 ? [] : [[k, kids[i + 1]]]))); };
+  const place = () => texts("kicker", box())[0], name = () => texts("name", box())[0], image = () => byClass("lb-img", box())[0], notes = () => texts("note", box());
+  const lists = () => calls.map((c) => c[1]).filter((c) => c.includes("/images?")), raws = () => calls.map((c) => c[1]).filter((c) => c.includes("files/raw"));
+  await renderGallery(); await quiet();
+"""
+
+
+def test_the_gallery_shows_her_pictures_and_her_trash(tmp_path):
+    got = _her_eval(tmp_path, "gallery", GALLERY + """
+  const tabs = () => gav.ui.tabs.map((x) => [x.input.value, x.input.checked, words(x.n)]);
+  Object.assign(out, { asked: lists(), tiles: tiles(), tabs: tabs(), sum: words(gav.ui.sum), order: words(gav.ui.order), folder: gav.ui.folder.hidden, live: live(), kinds: [...new Set(blobs.map((b) => b.type))] });
+  gav.ui.tabs[1].input.on.change(); await quiet();
+  Object.assign(out, { trash: [lists().slice(2), tiles(), tabs(), words(gav.ui.order), byClass("gone").length], after: live() });
+  gav.ui.tabs[0].input.on.change(); await quiet();
+  gav.ui.folder.on.change({ target: { value: "/none" } }); await quiet(); out.none = [lists().filter((c) => c.includes("folder=")), texts("state-empty")[0], gav.ui.folder.value, gav.ui.folder.hidden, live()];
+""")
+    assert sorted(got["asked"]) == ["prod/images?limit=1&trash=true", "prod/images?limit=60"]
+    assert [t[0] for t in got["tiles"]] == ["window.png", "night.png", "june.png"] and got["tiles"][0][1] == "2026-11-10 14:39"
+    assert [t[2:] for t in got["tiles"]] == [[1, ""]] * 3 and got["kinds"] == ["image/jpeg"]
+    assert got["tabs"] == [["pictures", True, "· 3"], ["trash", False, "· 1"]] and re.match(r"3 pictures · [\d.]+ (B|KB)$", got["sum"])
+    assert got["order"] == "newest first" and got["folder"] is True and got["live"] == 3  # one folder: nothing to choose
+    asked, trashed, tabs, order, gone = got["trash"]
+    assert "prod/images?limit=60&trash=true" in asked and [t[:2] for t in trashed] == [["lost.png", "moved 2026-11-09 10:00"]]
+    assert tabs == [["pictures", False, "· 3"], ["trash", True, "· 1"]] and order == "last moved first" and gone == 1
+    assert got["after"] == 1  # the pictures of the other tab left the memory
+    assert got["none"][0] == ["prod/images?limit=60&folder=none"] and got["none"][1].startswith("No pictures yet")
+    assert got["none"][2:] == ["/none", False, 0]
+
+
+def test_a_picture_large_says_how_it_was_made(tmp_path):
+    got = _her_eval(tmp_path, "gallery", GALLERY + """
+  await press(tile("window.png"));
+  Object.assign(out, { asked: raws(), place: place(), name: name(), facts: facts(), notes: notes(), src: image().attrs.src === blobs.at(-1).url, page: APP.inert, focus: document.activeElement.attrs["aria-label"] });
+  out.right = await key("ArrowRight"); out.night = [name(), place(), facts(), notes(), live()];
+  await key("ArrowRight"); out.june = [name(), facts(), notes()];
+  await key("ArrowRight"); out.last = [name(), all(box()).find((n) => n.attrs["aria-label"] === "Next picture").disabled, lists().length];
+  out.browser = await key("ArrowLeft", { metaKey: true }); await key("ArrowLeft"); out.left = name();
+  await key("Escape"); out.shut = [DIALOGS.children.length || !!box(), APP.inert, live(), document.activeElement === tile("night.png"), lightbox, !!document.on.keydown];
+  gav.ui.tabs[1].input.on.change(); await quiet(); await press(tile("lost.png")); out.lost = [facts(), notes(), all(box()).filter((n) => n.tag === "button").map((n) => n.attrs["aria-label"])];
+""")
+    assert got["asked"] == ["prod/files/raw?path=art/window.png"] and got["place"] == "1 of 3" and got["name"] == "window.png"
+    facts = got["facts"]
+    assert facts["model"] == "gemini-2.5-flash-image" and facts["asked by"] == "turn · Telegram" and facts["made"] == "2026-11-10 14:39"
+    assert facts["sent to Telegram"].startswith("2026-11-10 ") and "×" in facts["pixels"] and got["notes"] == []
+    assert got["src"] is True and got["page"] is True and got["focus"] == "Close" and got["right"] is True
+    name, place, facts, notes, live = got["night"]
+    assert (name, place, facts["model"], facts["sent to Telegram"]) == ("night.png", "2 of 3", "not recorded", "no") and "asked by" not in facts
+    assert notes == ["No picture call ends at this time: it was added, copied or changed later."] and live == 4  # three small, one large
+    name, facts, notes = got["june"]
+    assert (name, facts["model"], facts["sent to Telegram"]) == ("june.png", "not recorded", "not recorded")
+    assert notes == ["The ledger of paid calls starts on 2026-11-06: an earlier picture has no record."]
+    assert got["last"] == ["june.png", True, 2] and got["browser"] is False and got["left"] == "night.png"
+    assert got["shut"] == [False, False, 3, True, None, False]
+    facts, notes, buttons = got["lost"]
+    assert facts["it was"] == "art/lost.png" and facts["moved"] == "2026-11-09 10:00" and "nothing is ever deleted" in notes[-1]
+    assert buttons == ["Previous picture", "Next picture", "Close"]  # nothing acts on it
+
+
+def test_the_next_page_comes_at_the_end_of_the_grid_and_of_the_pictures(tmp_path):
+    got = _her_eval(tmp_path, "gallery", "LIMIT = 1;" + GALLERY + """
+  out.first = [tiles().map((x) => x[0]), !!button("Load earlier")];
+  const kept = tile("window.png"); gav.ui.pane.scrollTop = 55; await press(button("Load earlier"));
+  out.second = [tiles().map((x) => x[0]), tile("window.png") === kept, gav.ui.pane.scrollTop, document.activeElement === button("Load earlier"), live()];
+  await press(tile("night.png")); await Promise.all([key("ArrowRight"), key("ArrowRight")]); await quiet();
+  out.june = [name(), place(), tiles().length, lists().filter((c) => c.includes("before=")).length];
+  await key("Escape"); out.back = document.activeElement === tile("june.png");
+""")
+    assert got["first"] == [["window.png"], True]
+    assert got["second"] == [["window.png", "night.png"], True, 55, True, 2]  # the page joins below: the grid isn't drawn again
+    assert got["june"] == ["june.png", "3 of 3", 3, 2] and got["back"] is True
+
+
+def test_a_picture_that_cannot_be_shown_says_so_and_the_others_stay(tmp_path):
+    got = _her_eval(tmp_path, "gallery", """
+  let broken = "thumb?path=art%2Fnight"; const well = answer;
+  answer = async (path, o) => (broken && path.includes(broken) ? refused(502, "prod didn’t answer") : well(path, o));
+""" + GALLERY + """
+  out.tiles = tiles().map((x) => [x[0], x[2], x[3]]);
+  broken = "raw?path=art%2Fwindow"; await press(tile("window.png")); out.said = [texts("lb-note", box())[0], facts().model, name()];
+  broken = ""; await key("ArrowRight"); out.next = [name(), texts("lb-note", box())[0], !!image().attrs.src];
+  await key("ArrowLeft"); out.again = texts("lb-note", box())[0];
+  let open; GATE = new Promise((r) => { open = r; }); document.on.keydown({ key: "ArrowRight", preventDefault() {}, stopPropagation() {} }); lightbox(); GATE = null; open(); await quiet();
+  out.late = [!!box(), blobs.length - live()];
+""")
+    assert got["tiles"] == [["window.png", 1, ""], ["night.png", 0, "can’t be shown"], ["june.png", 1, ""]]
+    assert got["said"] == ["This picture can’t be shown: prod didn’t answer", "gemini-2.5-flash-image", "window.png"]
+    assert got["next"] == ["night.png", "", True] and got["again"] == ""
+    assert got["late"][0] is False and got["late"][1] >= 3  # a picture that comes after the close is given back at once
+
+
+def test_the_pictures_leave_the_memory_with_the_view(tmp_path):
+    got = _her_eval(tmp_path, "gallery", """
+  const seen = []; globalThis.IntersectionObserver = class { constructor(f, o) { this.f = f; this.o = o; this.on = new Set(); seen.push(this); } observe(n) { this.on.add(n); } unobserve(n) { this.on.delete(n); } disconnect() { this.on.clear(); this.off = true; } };
+""" + GALLERY + """
+  const eye = seen[0]; out.waiting = [live(), eye.on.size, eye.o.root === gav.ui.pane];
+  eye.f([{ target: tile("night.png"), isIntersecting: true }, { target: tile("june.png"), isIntersecting: false }]); await quiet();
+  out.near = [live(), eye.on.size, tiles().map((x) => x[2])];
+  await press(tile("window.png")); state.view = "state"; leavePictures("state"); await quiet(); out.left = [live(), !!box(), APP.inert, eye.off];
+  state.view = "gallery"; state.instance = "dev"; await renderGallery(); await quiet(); out.dev = [texts("state-empty")[0], tiles().length];
+""")
+    assert got["waiting"] == [0, 3, True] and got["near"] == [1, 2, [0, 1, 0]]
+    assert got["left"] == [0, False, False, True]
+    assert got["dev"] == ["dev’s server doesn’t serve this yet It runs an older release.", 0]
+
+
 def test_the_views_are_in_the_rail_and_every_icon_exists():
     js, html = _js(), (STATIC / "index.html").read_text(encoding="utf-8")
     nav, icons = js[js.index("const NAV = {"):js.index("const BODY")], (STATIC / "icons.js").read_text(encoding="utf-8")
     her = nav[nav.index("nav.groups.her"):nav.index("nav.groups.memory")]
     names = re.findall(r'id: "(\w+)", label: "nav\.views\.\w+", icon: "([a-z-]+)", section: "(\w+)" }', her)
-    assert [n[0] for n in names] == ["state", "history", "thoughts", "journal"]
+    assert [n[0] for n in names] == ["state", "history", "thoughts", "gallery", "journal"]
     kinds = js[js.index("const THOUGHT_ICONS = {"):js.index("};", js.index("const THOUGHT_ICONS = {"))]
     for name in {n[1] for n in names} | set(re.findall(r': "([a-z-]+)"', kinds)):
         assert f'"{name}": "M' in icons, name

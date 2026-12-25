@@ -94,6 +94,7 @@ const NAV = {
       { id: "state", label: "nav.views.state", icon: "gauge", section: "state" },
       { id: "history", label: "nav.views.history", icon: "chats-teardrop", section: "talk" },
       { id: "thoughts", label: "nav.views.thoughts", icon: "cloud", section: "thoughts" },
+      { id: "gallery", label: "nav.views.gallery", icon: "images-square", section: "gallery" },
       { id: "journal", label: "nav.views.journal", icon: "book-open-text", section: "journal" }] },
     { name: "nav.groups.memory", items: [
       { id: "summaries", label: "nav.views.summaries", icon: "stack", section: "summaries" },
@@ -540,12 +541,13 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
                 prompt: renderPrompt, state: renderState, history: renderTalk, summaries: renderSummaries,
-                facts: renderFacts, thoughts: renderThoughts, journal: renderJournal };
+                facts: renderFacts, thoughts: renderThoughts, gallery: renderGallery, journal: renderJournal };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
   if (def.id !== "logs") stopFollow();  // v5.3: the live tail lives only while its view is shown
   if (def.id !== "alerts" && alv.ed) closeRule();  // v5.3: so does the rule editor
+  leavePictures(def.id);  // v5.9: an open picture closes, the last view's pictures leave the page's memory
   const section = $(`#${def.section}`);
   document.querySelectorAll(".view").forEach((s) => { s.hidden = s !== section; });
   const body = BODY[def.section] ? $(BODY[def.section]) : section;
@@ -5332,6 +5334,285 @@ async function renderJournal() {  // the days again, and the day it showed; the 
   if (!list.days.length) { drawJournal(); return; }
   if (state.view === "journal") $("#journal").replaceChildren(el("div", { class: "jr" }, days, page));
   await openDay(list.days.some((d) => d.date === jnv.day) ? jnv.day : list.days[0].date);
+}
+
+// --- the Gallery view (v5.9 LUMI-385, design/v5/handoff/prototype/Gallery.dc.html) --------------------------------------------
+// Her pictures on one instance (/api/agents/<agent>/<instance>/images), the newest first, and those in her trash: a grid
+// whose thumbnails are asked for as they come near the screen, and one picture large with how it was made, as far as the
+// ledgers say. Read-only. The pictures come through fetch (the token stays in a header) and live as blob: addresses.
+const GALLERY_PAGE = 60;
+
+function pictureStore() {  // pictures as blob: addresses, each asked for once; clear() gives their memory back
+  let kept = new Map();
+  const load = async (name, route, path) => {
+    const r = await fetch(`/api/agents/${state.agent}/${name}/${route}?path=${encodeURIComponent(path)}`, { headers: { Authorization: `Bearer ${state.token}` } });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+    return URL.createObjectURL(await r.blob());
+  };
+  return {
+    url(name, route, path) {  // → a promise of the address; one that failed is asked for again
+      const key = `${name}|${route}|${path}`, held = kept;
+      if (!held.has(key)) {
+        held.set(key, load(name, route, path));
+        held.get(key).catch(() => held.delete(key));
+      }
+      return held.get(key);
+    },
+    clear() {
+      const old = kept;
+      kept = new Map();
+      for (const p of old.values()) p.then((url) => URL.revokeObjectURL(url), () => {});
+    },
+  };
+}
+
+const gav = { instance: null, trash: false, folder: null, items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, since: null, counts: {},
+              phase: "loading", error: "", seq: 0, busy: null, ui: null, thumbs: pictureStore(), watch: null };
+let lightbox = null;  // closes the open picture
+
+function leavePictures(view) {  // another view is drawn: an open picture closes, what the last view held is given back
+  if (lightbox) lightbox();
+  if (view === "gallery") return;
+  gav.thumbs.clear();
+  if (gav.watch) gav.watch.disconnect();
+}
+
+function fileSize(n) { return n == null || n < 1024 * 1024 ? sizeOf(n) : `${(n / 1024 / 1024).toFixed(1)} MB`; }
+
+function minuteOf(iso) { return String(iso || "").slice(0, 16).replace("T", " "); }
+
+function nameOf(path) { return path.slice(path.lastIndexOf("/") + 1); }
+
+function folderName(folder) { return folder ? `${folder}/` : t("files.root"); }
+
+function pictureFacts(item) {  // [label, value] of one picture: what is known; a list of files knows less than the gallery
+  const dash = t("gallery.notRecorded"), rows = [];
+  const row = (key, value) => { if (value) rows.push([t(`gallery.${key}`), value]); };
+  row("size", item.size == null ? "" : fileSize(item.size));
+  row("pixels", item.width && item.height ? `${item.width} × ${item.height}` : "");
+  row("made", minuteOf(item.ts || item.modified));
+  if (item.recorded !== undefined) {
+    row("model", item.made ? item.made.model : dash);
+    row("origin", item.made ? [item.made.origin, channelLabel(item.made.channel)].filter(Boolean).join(" · ") : "");
+    row("sent", item.sent.length ? item.sent.map(minuteOf).join(", ") : item.recorded ? t("gallery.notSent") : dash);
+  }
+  row("from", item.from);
+  row("trashed", minuteOf(item.trashed));
+  return rows;
+}
+
+// One picture over the page. `items()` is the list as it is now, `more()` loads its next page (→ whether it grew),
+// `thumb(item)` the small picture to show meanwhile, `back(item)` the node the focus returns to.
+function openLightbox({ instance, items, at, total, more, thumb, back, since }) {
+  const full = pictureStore();
+  let shown = 0, stepping = false, open = true;
+  const button = (key, name, onclick) => el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t(`gallery.${key}`), title: t(`gallery.${key}`), onclick }, icon(name, 15));
+  const prev = button("prev", "arrow-left", () => step(-1)), next = button("next", "arrow-right", () => step(1)), shut = button("close", "x", () => close());
+  const place = el("span", { class: "kicker", role: "status" }), stage = el("div", { class: "lb-stage" }), about = el("div", { class: "lb-about" });
+  const close = () => {
+    open = false;
+    lightbox = null;
+    full.clear();
+    holdPage(null);
+    document.removeEventListener("keydown", onKey, true);
+    root.remove();
+    const to = back(items()[at]);
+    if (to) to.focus({ preventScroll: true });
+  };
+  const draw = () => {
+    const item = items()[at], turn = shown += 1, here = () => open && turn === shown;
+    full.clear();
+    const img = el("img", { class: "lb-img", alt: item.path }), note = el("div", { class: "lb-note", role: "status" }, t("gallery.opening"));
+    const facts = () => about.replaceChildren(el("span", { class: "name" }, nameOf(item.path)), item.path.includes("/") ? el("span", { class: "path" }, item.path) : "",
+      el("dl", {}, pictureFacts(item).flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+      item.recorded === false ? el("p", { class: "note" }, since ? t("gallery.since", { day: since.slice(0, 10) }) : t("gallery.noLedger"))
+        : item.recorded && !item.made ? el("p", { class: "note" }, t("gallery.noCall")) : "",
+      item.trashed ? el("p", { class: "note" }, t("gallery.trashNote")) : "");
+    img.addEventListener("load", () => {  // the first load may be the thumbnail's
+      if (!here() || !img.dataset.full || item.width) return;
+      Object.assign(item, { width: img.naturalWidth, height: img.naturalHeight });
+      facts();
+    });
+    stage.replaceChildren(img, note);
+    facts();
+    place.replaceChildren(t("gallery.place", { i: count(at + 1), n: count(Math.max(total(), items().length)) }));
+    const on = document.activeElement;
+    prev.disabled = at === 0;
+    next.disabled = at + 1 >= items().length && !more;
+    if ((on === prev && prev.disabled) || (on === next && next.disabled)) shut.focus();
+    if (thumb) thumb(item).then((url) => { if (here() && !img.dataset.full) img.setAttribute("src", url); }, () => {});
+    full.url(instance, "files/raw", item.path).then((url) => {
+      if (!here()) return;
+      img.setAttribute("data-full", "true");
+      img.setAttribute("src", url);
+      note.replaceChildren();
+    }, (e) => { if (here()) note.replaceChildren(t("gallery.cannot", { error: e.message })); });
+  };
+  const step = async (by) => {
+    if (stepping || at + by < 0) return;
+    if (at + by >= items().length) {  // the last one listed: the next page
+      if (!more) return;
+      stepping = true;
+      const grew = await more();
+      stepping = false;
+      if (!open) return;
+      if (!grew) { more = null; draw(); return; }
+    }
+    at += by;
+    draw();
+  };
+  const onKey = (ev) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+    const does = { Escape: close, ArrowLeft: () => step(-1), ArrowRight: () => step(1) }[ev.key];
+    if (does) { ev.preventDefault(); ev.stopPropagation(); does(); }
+  };
+  const root = el("div", { class: "lightbox", role: "dialog", "aria-modal": "true", "aria-label": t("gallery.about") },
+    el("div", { class: "lb-pic", onclick: (ev) => { if (ev.target.tagName !== "IMG") close(); } }, stage),
+    el("aside", { class: "lb-side" }, el("div", { class: "lb-head" }, place, prev, next, shut), about, el("div", { class: "lb-keys" }, el("span", {}, t("gallery.keys")), el("span", {}, t("gallery.esc")))));
+  lightbox = close;
+  holdPage(close);
+  document.addEventListener("keydown", onKey, true);
+  $("#dialog-root").append(root);
+  shut.focus();
+  draw();
+}
+
+function galleryParams(before) {
+  const p = new URLSearchParams({ limit: String(GALLERY_PAGE) });
+  if (before) p.set("before", before);
+  if (gav.folder !== null) p.set("folder", gav.folder);
+  if (gav.trash) p.set("trash", "true");
+  return p;
+}
+
+function chosenFolder() { return gav.folder === null ? null : gav.folders.find((f) => f.folder === gav.folder) || { count: 0, bytes: 0 }; }
+
+function galleryTotal() { const f = chosenFolder(); return f ? f.count : gav.total; }
+
+function pictureTile(item) {
+  const box = el("span", { class: "ga-pic" }), at = item.trashed ? minuteOf(item.trashed) : minuteOf(item.ts);
+  const tile = el("button", { class: `ga-tile ${item.trashed ? "gone" : ""}`.trim(), type: "button", "data-key": item.path, title: item.path, onclick: () => openTile(item) },
+    box, el("span", { class: "n" }, nameOf(item.path)), el("span", { class: "d" }, item.trashed ? t("gallery.movedAt", { when: at }) : at));
+  const name = gav.instance;
+  tile.near = () => gav.thumbs.url(name, "thumb", item.path).then((url) => box.replaceChildren(el("img", { src: url, alt: "" })), () => box.replaceChildren(el("span", { class: "bad" }, t("gallery.broken"))));
+  return tile;
+}
+
+function openTile(item) {
+  openLightbox({ instance: gav.instance, items: () => gav.items, at: gav.items.indexOf(item), total: galleryTotal, since: gav.since,
+                 more: async () => { const had = gav.items.length; await loadGalleryEarlier(); return gav.items.length > had; },
+                 thumb: (x) => gav.thumbs.url(gav.instance, "thumb", x.path),
+                 back: (x) => [...gav.ui.grid.children].find((n) => n.dataset.key === x.path) });
+}
+
+function drawGalleryBar() {
+  const { tabs, folder, sum, order } = gav.ui, ok = gav.phase === "ok", f = chosenFolder();
+  tabs.forEach(({ input, n }) => {
+    const c = gav.counts[input.value];
+    input.checked = (input.value === "trash") === gav.trash;
+    n.replaceChildren(c == null ? "" : ` · ${count(c)}`);
+  });
+  order.replaceChildren(t(gav.trash ? "gallery.lastMoved" : "gallery.newest"));
+  folder.hidden = !ok || (gav.folders.length < 2 && gav.folder === null);
+  const known = gav.folder === null || gav.folders.some((x) => x.folder === gav.folder) ? gav.folders : [...gav.folders, { folder: gav.folder, count: 0 }];
+  folder.replaceChildren(el("option", { value: "*" }, t("gallery.allFolders")), ...known.map((x) => el("option", { value: `/${x.folder}` }, `${folderName(x.folder)} · ${count(x.count)}`)));
+  folder.value = gav.folder === null ? "*" : `/${gav.folder}`;
+  sum.replaceChildren(!ok || !galleryTotal() ? "" : `${plural("gallery.count", galleryTotal(), { n: count(galleryTotal()) })} · ${fileSize(f ? f.bytes : gav.bytes)}`);
+}
+
+function watchTiles(tiles) {  // a thumbnail is asked for when its tile comes near the screen
+  if (typeof IntersectionObserver === "undefined") { tiles.forEach((n) => n.near()); return; }
+  if (!gav.watch) {
+    gav.watch = new IntersectionObserver((seen) => {
+      for (const x of seen) if (x.isIntersecting) { gav.watch.unobserve(x.target); x.target.near(); }
+    }, { root: gav.ui.pane, rootMargin: "400px" });
+  }
+  tiles.forEach((n) => gav.watch.observe(n));
+}
+
+function drawGallery(added = null) {  // the whole grid, or only the tiles of the page that just came
+  if (!gav.ui || state.view !== "gallery" || gav.instance !== state.instance) return;
+  const { list, grid, pane } = gav.ui;
+  list.removeAttribute("aria-busy");
+  drawGalleryBar();
+  const more = !gav.next ? "" : el("button", { class: "btn btn-secondary tk-more", type: "button", "data-key": "more", onclick: loadGalleryEarlier }, icon("arrow-down", 13), t("gallery.loadEarlier"));
+  const note = gav.truncated && !gav.next ? el("p", { class: "note" }, t("gallery.truncated")) : "";
+  if (gav.phase === "old") { list.replaceChildren(herOld("images-square", gav.instance)); return; }
+  if (gav.phase === "error") { list.replaceChildren(errorState(t("nav.views.gallery"), gav.error)); return; }
+  if (!gav.items.length) {
+    list.replaceChildren(emptyState(gav.trash ? "trash" : "images-square", t(gav.trash ? "gallery.emptyTrash" : "gallery.empty"),
+                                    t(gav.trash ? "gallery.emptyTrashSub" : "gallery.emptySub", { instance: gav.instance })));
+    return;
+  }
+  const tiles = (added || gav.items).map(pictureTile);
+  keepFocus(list, () => {
+    if (added) grid.append(...tiles); else grid.replaceChildren(...tiles);
+    list.replaceChildren(grid, more, note);
+  });
+  if (!added) pane.scrollTop = 0;
+  watchTiles(tiles);
+}
+
+async function loadGallery() {
+  gav.seq += 1;
+  Object.assign(gav, { phase: "loading", busy: null });
+  gav.thumbs.clear();
+  if (gav.watch) { gav.watch.disconnect(); gav.watch = null; }
+  gav.ui.list.setAttribute("aria-busy", "true");
+  const other = askHer(gav, "images", new URLSearchParams({ limit: "1", ...(gav.trash ? {} : { trash: "true" }) }));  // the other tab's count
+  const got = await askHer(gav, "images", galleryParams());
+  if (got.stop) return;
+  const page = got.page || { items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, recorded_from: null };
+  Object.assign(gav, { items: page.items, next: page.next, total: page.total, bytes: page.bytes, folders: page.folders, truncated: page.truncated, since: page.recorded_from,
+                       counts: { ...gav.counts, [gav.trash ? "trash" : "pictures"]: got.page ? page.total : null }, phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
+  drawGallery();
+  const rest = await other;
+  if (rest.stop || !rest.page) return;
+  gav.counts[gav.trash ? "pictures" : "trash"] = rest.page.total;
+  if (gav.instance === state.instance && state.view === "gallery") drawGalleryBar();
+}
+
+function loadGalleryEarlier() {  // one page at a time: who asks meanwhile waits for the same one
+  if (gav.busy) return gav.busy;
+  if (!gav.next || gav.phase !== "ok") return Promise.resolve();
+  const seq = gav.seq;
+  const asked = (async () => {
+    const got = await askHer(gav, "images", galleryParams(gav.next));
+    if (seq !== gav.seq) return;
+    gav.busy = null;
+    if (got.stop) return;
+    if (!got.page) { showToast(got.error || t("her.old", { instance: gav.instance }), "bad"); return; }
+    Object.assign(gav, { items: [...gav.items, ...got.page.items], next: got.page.next });
+    drawGallery(got.page.items);
+  })();
+  gav.busy = asked;
+  return asked;
+}
+
+function setGallery(patch) {
+  Object.assign(gav, patch);
+  drawGalleryBar();
+  return loadGallery();
+}
+
+function galleryFrame() {
+  const tabs = [["pictures", "images-square"], ["trash", "trash"]].map(([value, name]) => ({ n: el("span", {}), name,
+    input: el("input", { type: "radio", name: "gallery-tab", value, onchange: () => setGallery({ trash: value === "trash", folder: null }) }) }));
+  const folder = el("select", { class: "input", "aria-label": t("gallery.folder"), onchange: (ev) => setGallery({ folder: ev.target.value === "*" ? null : ev.target.value.slice(1) }) });
+  const sum = el("span", { class: "th-total", role: "status" }), order = el("span", { class: "ga-order" }), grid = el("div", { class: "ga-grid" });
+  const list = el("div", { class: "ga-list" }, loadingState(t("nav.views.gallery"), gav.instance)), pane = el("div", { class: "sm-pane" }, list);
+  gav.ui = { tabs, folder, sum, order, grid, list, pane };
+  $("#gallery").replaceChildren(el("div", { class: "tk-bar" },
+    el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("gallery.which") }, tabs.map((x) => el("label", { class: "seg-opt" }, x.input, icon(x.name, 13), t(`gallery.${x.input.value}`), x.n))),
+    folder, sum, el("div", { class: "tk-jump" }, order, againButton(() => loadGallery()))), pane);
+  drawGalleryBar();
+}
+
+async function renderGallery() {
+  if (gav.instance !== state.instance) Object.assign(gav, { folder: null, counts: {} });
+  Object.assign(gav, { instance: state.instance, items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, since: null, phase: "loading" });
+  galleryFrame();
+  await loadGallery();
 }
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------

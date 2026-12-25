@@ -76,15 +76,15 @@ const showToast = (m, tone) => toasts.push(tone ? [m, tone] : [m]), loadingState
 let LIMIT = 0, GATE = null, BUSY = 0, LOST = false, dialogOpen = false, dialogClose = null;
 const refused = (status, detail) => ({ ok: false, status, json: async () => ({ detail }) });
 const over = async (...asked) => {  // an answer is here when its body is: on Linux it comes well after the headers
-  const got = await globalThis.fetch(...asked), body = await got.text();
-  return { ok: got.ok, status: got.status, json: async () => JSON.parse(body) };
+  const got = await globalThis.fetch(...asked), body = Buffer.from(await got.arrayBuffer());
+  return { ok: got.ok, status: got.status, json: async () => JSON.parse(body.toString("utf8")), blob: async () => ({ size: body.length, type: got.headers.get("content-type") }) };
 };
 let flying = 0;  // the requests on their way
 const fetch = async (path, o = {}) => {
   flying += 1;
   try { return await answer(path, o); } finally { flying -= 1; }
 };
-const answer = async (path, o) => {
+let answer = async (path, o) => {
   calls.push([o.method || "GET", decodeURIComponent(path.replace(/\\+/g, " ")).split("/lili/")[1], ...(o.body ? [JSON.parse(o.body)] : [])]);
   if (GATE) await GATE;
   if (o.method && BUSY > 0) { BUSY -= 1; return refused(409, "prod is busy — a turn is running; try again"); }

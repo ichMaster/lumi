@@ -3492,7 +3492,7 @@ def test_v5_6_review_a_late_failure_of_one_instance_leaves_the_others_page(tmp_p
 const state = { view: "prompt", instance: "dev" }, SECTION = new N("section"), out = {};
 const $ = () => SECTION, t = (k) => k;
 document.querySelectorAll = () => [SECTION];
-const viewDef = () => ({ id: "prompt", label: "p", section: "prompt" }), stopFollow = () => {}, closeRule = () => {}, alv = {}, BODY = {};
+const viewDef = () => ({ id: "prompt", label: "p", section: "prompt" }), stopFollow = () => {}, closeRule = () => {}, leavePictures = () => {}, alv = {}, BODY = {};
 const instanceInfo = () => ({ up: true }), loadingState = () => new N("loading"), errorState = () => new N("error");
 let fail;
 const VIEWS = { prompt: async () => {

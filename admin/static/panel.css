@@ -1569,6 +1569,36 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .jr-steps { display: flex; justify-content: space-between; gap: 8px; padding-top: 12px; border-top: 1px solid var(--color-divider); }
 @media (max-width: 860px) { .jr { grid-template-columns: 200px minmax(0, 1fr); } .jr-day { padding: 20px 20px 48px; } .jr-stamp { grid-template-columns: minmax(0, 1fr); } }
 
+/* — Her: the Gallery view and one picture (v5.9 LUMI-385, Gallery.dc.html) — */
+#gallery.view { position: absolute; inset: 0; padding: 0; display: flex; flex-direction: column; font-size: 13px; }
+#gallery > .state-loading, #gallery > .state-error { margin: 20px 24px; }
+.tk-bar select.input { width: auto; min-height: 28px; padding: 2px 8px; font-size: 12px; }
+.ga-order { font-size: 12px; color: var(--color-neutral-500); }
+.ga-list { display: flex; flex-direction: column; gap: 14px; padding: 16px 24px 48px; }
+.ga-list[aria-busy="true"] { opacity: .6; } .ga-list .note { margin: 0; color: var(--color-neutral-500); }
+.ga-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 14px; }
+.ga-tile { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 0; border: 0; border-radius: 6px; background: none; color: inherit; font-family: inherit; text-align: left; cursor: pointer; }
+.ga-pic { display: grid; place-items: center; width: 100%; aspect-ratio: 1; margin-bottom: 3px; border-radius: 6px; overflow: hidden; background: var(--color-surface); box-shadow: inset 0 0 0 1px var(--color-divider); }
+.ga-pic img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.ga-pic .bad { font-size: 11.5px; color: var(--color-neutral-500); }
+.ga-tile:hover .ga-pic { box-shadow: 0 0 0 2px var(--agent); } .ga-tile.gone .ga-pic { opacity: .6; }
+.ga-tile .n { font: 12px var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ga-tile .d { font: 11px var(--mono); color: var(--color-neutral-500); }
+.lightbox { position: fixed; inset: 0; z-index: 60; display: grid; grid-template-columns: minmax(0, 1fr) 320px; grid-template-rows: minmax(0, 1fr);
+  background: color-mix(in srgb, var(--color-bg) 94%, transparent); }
+.lb-pic { display: grid; padding: 32px; min-height: 0; } .lb-stage { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; }
+.lb-img { max-width: 100%; max-height: calc(100vh - 64px); object-fit: contain; border-radius: 8px; } .lb-img:not([src]) { display: none; }
+.lb-img:not([data-full]) { width: min(72vh, 100%); opacity: .7; }
+.lb-note { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); padding: 4px 10px; border-radius: 4px; background: var(--color-surface); font-size: 12px; } .lb-note:empty { display: none; }
+.lb-side { display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 20px; overflow-y: auto; background: var(--color-surface); box-shadow: var(--shadow-lg); font-size: 13px; }
+.lb-head { display: flex; align-items: center; gap: 6px; } .lb-head .kicker { margin-right: auto; } .lb-head .btn { width: 30px; height: 30px; min-height: 30px; padding: 0; }
+.lb-about { display: flex; flex-direction: column; gap: 10px; } .lb-about .name { font: 500 15px var(--mono); overflow-wrap: anywhere; }
+.lb-about .path { font: 11.5px var(--mono); color: var(--color-neutral-500); overflow-wrap: anywhere; } .lb-about .note { margin: 0; font-size: 12px; color: var(--color-neutral-400); text-wrap: pretty; }
+.lb-about dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; margin: 4px 0; font-size: 12.5px; } .lb-about dt { color: var(--color-neutral-500); }
+.lb-about dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.lb-keys { display: flex; justify-content: space-between; margin-top: auto; font: 11px var(--mono); color: var(--color-neutral-500); }
+@media (max-width: 860px) { .lightbox { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; } .lb-side { max-height: 45vh; } .lb-img { max-height: 48vh; } }
+
 /* — Her markdown, as /static/reader.js draws it (v5.9 LUMI-382; the window has its own sizes) — */
 .her-md { min-width: 0; max-width: 66ch; font-size: 16px; line-height: 1.7; text-wrap: pretty; overflow-wrap: break-word; }
 .her-md > :first-child { margin-top: 0; } .her-md > :last-child { margin-bottom: 0; }
