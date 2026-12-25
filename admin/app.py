@@ -110,8 +110,8 @@ def fact_changes(before: Any, after: Any) -> dict[str, Any]:
 
 def fact_asked(asked: dict[str, Any]) -> dict[str, Any]:
     """What the audit keeps of a correction that was not made: what was asked, its texts cut."""
-    def cut(value: Any) -> Any:
-        return value if isinstance(value, bool | int | float) else str(value)[:FACT_ASKED_MAX]
+    def cut(value: Any) -> Any:  # a broken character would keep the entry out of the log (code review #19)
+        return value if isinstance(value, bool | int | float) else str(value)[:FACT_ASKED_MAX].encode("utf-8", "replace").decode("utf-8")
 
     fact, text = asked.get("fact"), asked.get("text")
     out = {"text": [cut(fact), cut(text)] if fact and text and fact != text else cut(text or fact or "")}

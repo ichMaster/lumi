@@ -134,7 +134,8 @@ class FakeServers:
         if name in self.down:
             return 0, None, 5000.0
         if name in self.apps and "/v1/facts/" in url and name not in self.busy:  # v5.8: the real server app writes
-            r = self.apps[name].post(url.split("/", 3)[3], headers=headers, json=body)
+            sent = json.dumps(body).encode("utf-8")  # as urllib_post sends it: a broken character goes as its escape
+            r = self.apps[name].post(url.split("/", 3)[3], headers={"Content-Type": "application/json", **headers}, content=sent)
             return r.status_code, r.json(), 10.0
         if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
             return 401, None, 5.0

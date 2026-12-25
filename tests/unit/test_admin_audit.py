@@ -153,6 +153,16 @@ def test_v5_4_verify_names_the_first_line_that_doesnt_follow(tmp_path, damage, l
     assert json.loads((tmp_path / "audit-head.json").read_text())["verify"]["ok"] is False  # the banner's state
 
 
+def test_v5_8_a_text_with_a_line_separator_is_one_line_of_the_log(tmp_path):  # code review #1
+    audit = Audit(tmp_path / "audit.jsonl", clock=_clock)
+    texts = ["перший\u2028другий", "a\u2029b\x85c\x0bd", "рядок\nі ще"]
+    for text in texts:
+        audit.record("fact added", "prod", "facts", result="refused: busy", changes={"text": text})
+    again = Audit(audit.path, clock=_clock)
+    again.record("restart", "dev", "server")
+    assert again.verify()["ok"] is True and [e["changes"].get("text") for e in again.read()] == [None, *reversed(texts)]
+
+
 def test_v5_4_a_line_put_back_as_it_was_verifies_again(tmp_path):
     audit = _chain(tmp_path, 4)
     lines = _lines(audit.path)

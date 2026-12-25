@@ -1431,7 +1431,7 @@ def test_v5_7_an_older_an_unreachable_and_a_tokenless_server_say_so(her_world, t
 
 def _entries(tmp_path) -> list[dict]:
     path = tmp_path / "admin" / "audit.jsonl"
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line] if path.exists() else []
 
 
 def test_v5_8_the_summaries_and_the_facts_are_the_servers_own_pages(her_world):
@@ -1506,6 +1506,12 @@ def test_v5_8_a_refused_and_a_failed_correction_are_in_the_audit_with_the_reason
     assert "at most 500" in line and len(entry["changes"]["text"]) == 600
     line, entry = refused(prod + "add", 422, text="факт", confidence="багато")
     assert entry["result"].startswith("refused: ") and entry["changes"]["confidence"] == "багато"
+    line, entry = refused(prod + "add", 422, text="х" * 501 + "\u2028")  # a soft line break, as a browser pastes it
+    assert client.post("/api/audit/verify", headers=AUTH).json()["ok"] is True  # code review #1
+    broken = {"Content-Type": "application/json", **AUTH}
+    r = client.post(prod + "add", headers=broken, content=b'{"text": "\\ud83d hi"}')  # half of an emoji (code review #19)
+    entry = _entries(tmp_path)[-1]
+    assert (r.status_code, r.json()["detail"]) == (422, "the text has a broken character") and entry["changes"] == {"text": "? hi"}
     servers.busy.add("prod")
     line, entry = refused(prod + "pin", 409, fact="працює вночі")
     assert line == "prod is busy — a turn is running; try again" and entry["result"] == "refused: busy"

@@ -107,9 +107,10 @@ class Audit:
     @staticmethod
     def _lines(path: Path) -> list[str]:
         try:
-            return path.read_text(encoding="utf-8").splitlines()
+            text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return []
+        return text.removesuffix("\n").split("\n") if text else []  # "\n" alone ends a line: a text may hold U+2028 (v5.8)
 
     def _head_file(self) -> dict[str, Any]:
         try:
