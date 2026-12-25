@@ -132,6 +132,19 @@ out.prose = read("[файл](rain.md) і [розділ](#x) і https://a.com\n\n
     assert got["asked"] == []
 
 
+@both
+def test_v5_9_review_a_long_line_never_holds_the_page(host):
+    """At the reader's 256 KB each of these took from 15 seconds to two minutes."""
+    got = _read(host, r"""
+const long = (piece) => piece.repeat(Math.floor(256000 / piece.length)), start = Date.now();
+for (const text of [long("["), long("[1, 2, "), "http://a" + long(")"), "http://a" + long("]."), long("[a]("), long("*a **b `"), long("![x]("), long("<")]) read(text);
+out.ms = Date.now() - start;
+out.links = press("[a [b](c.md) http://x.org/a_(b)). http://y.org/[1]] http://z.org/a(b", "");
+""")
+    assert got["ms"] < 15000
+    assert got["links"] == [["open", "c.md", False, None], ["external", "http://x.org/a_(b)"], ["external", "http://y.org/[1]"], ["external", "http://z.org/a(b"]]
+
+
 def test_the_panel_serves_the_windows_file_not_a_copy(tmp_path):
     app, *_ = build_world(tmp_path)
     got = TestClient(app).get("/static/reader.js")

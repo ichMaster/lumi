@@ -15,7 +15,7 @@
      external(href)              the button beside an http / https address
      words                       {external, open, openFile(path)}: a title, the button's text, a title */
 const PICTURE_EXT = /\.(png|jpe?g|gif|webp)$/i;
-const READER_INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(https?:\/\/[^\s<>"'«»`]+)/;
+const READER_INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\[([^[\]\n]+)\]\(([^)\s]{1,2000})\))|(https?:\/\/[^\s<>"'«»`]+)/;
 const MD_STARTS = /^(#{1,4}\s|```|>|\||!\[|\s*[-*]\s|\s*\d+\.\s|---\s*$)/;
 
 function readerNode(tag, attrs, kids) {
@@ -32,15 +32,15 @@ function readerNode(tag, attrs, kids) {
 /* v4.5 LUMI-326: a bare http / https address ends at a space, a quote, «» or <>; trailing punctuation and a bracket it
    didn't open stay outside it. → [the address or "" when nothing is left of it, the text after it] */
 function bareUrl(raw) {
-  let url = raw;
-  for (;;) {
-    const last = url.slice(-1);
-    const count = (ch) => url.split(ch).length - 1;
-    if (/[.,;:!?…*_]/.test(last)) url = url.slice(0, -1);
-    else if (last === ")" && count("(") < count(")")) url = url.slice(0, -1);
-    else if (last === "]" && count("[") < count("]")) url = url.slice(0, -1);
-    else break;
+  const count = (ch) => raw.split(ch).length - 1;
+  const unopened = { ")": count(")") - count("("), "]": count("]") - count("[") };  // counted once: an address may be the whole text
+  let end = raw.length;
+  for (; end; end -= 1) {
+    const last = raw[end - 1];
+    if (unopened[last] > 0) unopened[last] -= 1;
+    else if (!/[.,;:!?…*_]/.test(last)) break;
   }
+  const url = raw.slice(0, end);
   return /^https?:\/\/[^/?#\s]+/i.test(url) ? [url, raw.slice(url.length)] : ["", raw];
 }
 
