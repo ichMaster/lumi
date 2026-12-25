@@ -76,7 +76,12 @@ const showToast = (m, tone) => toasts.push(tone ? [m, tone] : [m]), loadingState
 let LIMIT = 0, GATE = null, BUSY = 0, LOST = false, dialogOpen = false, dialogClose = null;
 const refused = (status, detail) => ({ ok: false, status, json: async () => ({ detail }) });
 const over = globalThis.fetch;
+let flying = 0;  // the requests on their way
 const fetch = async (path, o = {}) => {
+  flying += 1;
+  try { return await answer(path, o); } finally { flying -= 1; }
+};
+const answer = async (path, o) => {
   calls.push([o.method || "GET", decodeURIComponent(path.replace(/\\+/g, " ")).split("/lili/")[1], ...(o.body ? [JSON.parse(o.body)] : [])]);
   if (GATE) await GATE;
   if (o.method && BUSY > 0) { BUSY -= 1; return refused(409, "prod is busy — a turn is running; try again"); }
@@ -91,6 +96,7 @@ const texts = (c, n) => byClass(c, n).map(words);
 const button = (text, n) => all(n).find((x) => x.tag === "button" && (words(x).startsWith(text) || x.attrs["aria-label"] === text));
 const wait = (n = 20) => new Promise((r) => setTimeout(r, n));
 const until = async (ok) => { for (let i = 0; i < 2000 && !ok(); i += 1) await wait(5); if (!ok()) throw new Error(`never: ${ok}`); };
+const quiet = async () => { do { await until(() => !flying); await wait(); } while (flying); };  // every answer came and was drawn
 const out = {};
 (async () => {
 """ + body + """
@@ -403,7 +409,7 @@ def test_more_facts_join_below_a_late_answer_changes_nothing_and_a_lost_one_is_r
 def test_the_dialog_belongs_to_its_instance_and_holds_the_page(tmp_path):  # code review #4
     got, _ = _memory_eval(tmp_path, "facts", FACTS + """
   await renderFacts(); button("Correct the fact", row("любить дощ")).on.click(); out.open = [APP.inert, dialogOpen];
-  type("любить зливу"); state.instance = "dev"; const n = calls.length; button("Save", dialog()).on.click(); await until(() => toasts.length); await wait();
+  type("любить зливу"); state.instance = "dev"; const n = calls.length; button("Save", dialog()).on.click(); await until(() => toasts.length); await quiet();
   out.sent = [calls.slice(n).map((c) => c.slice(0, 2)), texts("inst-tag", SECTION), DIALOGS.children.length, APP.inert]; state.instance = "prod";
   await renderFacts(); button("Add a fact").on.click(); type("грає"); logout(); out.out = [DIALOGS.children.length, APP.inert, dialogOpen, dialogClose, "keydown" in document.on];
 """)
@@ -432,8 +438,8 @@ def test_a_lost_answer_in_the_dialog_reads_the_list_behind_it(tmp_path):  # code
   await renderFacts(); button("Correct the fact", row("працює вночі")).on.click(); type("працює вдень"); LOST = true;
   button("Save", dialog()).focus(); button("Save", dialog()).on.click(); await until(() => row("працює вдень"));
   out.lost = [texts("fc-refused", dialog()), rows().map((r) => r[0]), DIALOGS.children.length, words(document.activeElement)];
-  LOST = false; button("Save", dialog()).on.click(); await until(() => !button("Saving…", dialog())); await wait(); out.again = texts("fc-refused", dialog()); esc(); button("Discard it", dialog()).on.click();
-  BUSY = 1; button("Correct the fact", row("ходить пішки")).on.click(); type("бігає"); const n = calls.length; button("Save", dialog()).focus(); button("Save", dialog()).on.click(); await until(() => button("Try again", dialog())); await wait();
+  LOST = false; button("Save", dialog()).on.click(); await until(() => !button("Saving…", dialog())); await quiet(); out.again = texts("fc-refused", dialog()); esc(); button("Discard it", dialog()).on.click();
+  BUSY = 1; button("Correct the fact", row("ходить пішки")).on.click(); type("бігає"); const n = calls.length; button("Save", dialog()).focus(); button("Save", dialog()).on.click(); await until(() => button("Try again", dialog())); await quiet();
   out.busy = [calls.length - n, words(document.activeElement)];
 """)
     assert got["lost"] == [["prod didn't answer — look at the list before trying again"], ["працює вдень", "ходить пішки", "живе з котом", "любить дощ", "п'є чай, не каву"], 1, "Save"]
@@ -454,7 +460,7 @@ def test_a_change_keeps_the_keyboards_place_and_a_double_click_is_one(tmp_path):
 
 def test_the_list_is_read_again_when_a_change_moves_what_belongs_in_it(tmp_path):  # code review #9, #10, #11, #15, #16
     got, _ = _memory_eval(tmp_path, "facts", FACTS + """
-  const names = () => rows().map((r) => r[0]), add = async (text) => { button("Add a fact").on.click(); type(text); const n = toasts.length; button("Save", dialog()).on.click(); await until(() => toasts.length > n); await wait(30); };
+  const names = () => rows().map((r) => r[0]), add = async (text) => { button("Add a fact").on.click(); type(text); const n = toasts.length; button("Save", dialog()).on.click(); await until(() => toasts.length > n); await quiet(); };
   LIMIT = 2; await renderFacts(); LIMIT = 0; await press("працює вночі", "Obsolete"); out.last = [names(), !!button("Load more")];  // the last of the two listed
   await setFacts({ show: "obsolete" }); out.gone = names(); await press("працює вночі", "Restore"); out.stands = rows().find((r) => r[0] === "працює вночі")[1];
   button("Correct the fact", row("працює вночі")).on.click(); type("працює ночами"); button("Save", dialog()).on.click(); await until(() => row("працює вночі") && !DIALOGS.children.length && row("працює вночі").className.includes("gone"));
