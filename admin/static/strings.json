@@ -1011,16 +1011,44 @@
     "empty_obsoleteSub": "A corrected or outdated fact is kept here.",
     "oldSub": "She keeps her facts, but it doesn’t serve them yet."
   },
+  "her": {
+    "old": "{instance}’s server doesn’t serve this yet",
+    "oldSub": "It runs an older release."
+  },
+  "reader": {
+    "external": "A link out of her files",
+    "open": "Open",
+    "openFile": "Open {path}"
+  },
   "thoughts": {
-    "kinds": [
-      "wonder",
-      "learn",
-      "think",
-      "imagine",
-      "catchup"
-    ],
+    "kind": "Kinds",
+    "everyKind": "All",
+    "spokenLabel": "Spoken or silent",
+    "any": "All",
+    "said": "Spoken",
+    "kept": "Silent",
     "spoken": "spoken",
-    "silent": "silent"
+    "silent": "silent",
+    "count": "{n} thoughts",
+    "countOne": "1 thought",
+    "perDay": "about {n} a day",
+    "share": "{n}% spoken",
+    "from": "from {what}",
+    "latest": "Latest",
+    "loadEarlier": "Load earlier",
+    "empty": "No thoughts yet",
+    "emptySub": "She has thought nothing on {instance} so far.",
+    "none": "No thoughts with this choice",
+    "noneBefore": "Nothing up to {day}",
+    "clear": "Clear the choice",
+    "seeds": {
+      "context": "the conversation",
+      "topic": "a topic",
+      "mood": "her mood",
+      "closeness": "the closeness",
+      "recent": "the last messages",
+      "last_thoughts": "her last thoughts"
+    }
   },
   "gallery": {
     "pictures": "Pictures",
@@ -1034,7 +1062,23 @@
     "title": "{agent}’s journal",
     "mood": "Mood",
     "biorhythms": "Biorhythms",
-    "forecast": "Forecast"
+    "forecast": "Forecast",
+    "daysLabel": "The journal’s days",
+    "days": "{n} days",
+    "daysOne": "1 day",
+    "entries": "{n} entries",
+    "entriesOne": "1 entry",
+    "dayOf": "day {i} of {n}",
+    "noStamp": "No stamp: nothing recorded her mood, biorhythms and forecast for this day.",
+    "noStampShort": "no stamp",
+    "noMood": "no mood in the stamp",
+    "older": "Earlier day",
+    "olderNone": "The first day",
+    "newer": "Later day",
+    "newerNone": "The latest day",
+    "truncated": "Only the newest {n} days are listed.",
+    "empty": "No journal yet",
+    "emptySub": "She has written nothing on {instance} so far."
   },
   "files": {
     "upload": "Upload",

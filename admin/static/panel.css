@@ -1512,3 +1512,83 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .fc-refused { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 6px; font-size: 12.5px;
   background: color-mix(in srgb, var(--warn) 12%, transparent); } .fc-refused .icon { flex: none; color: var(--warn); } .fc-refused span { flex: 1; }
 @media (max-width: 860px) { .fc-row { grid-template-columns: 24px minmax(0, 1fr) 92px; } .fc-conf, .fc-head > :nth-child(3), .fc-when, .fc-head > :nth-child(4) { display: none; } }
+
+/* — Her: the Thoughts view (v5.9 LUMI-384, Thoughts.dc.html) — */
+#thoughts.view, #journal.view { position: absolute; inset: 0; padding: 0; display: flex; flex-direction: column; font-size: 13px; }
+#thoughts > .state-loading, #thoughts > .state-error, #journal > .state-loading, #journal > .state-error { margin: 20px 24px; }
+.th-kinds { flex-wrap: wrap; }
+.th-total { font: 11.5px var(--mono); color: var(--color-neutral-400); }
+.th-list { display: flex; flex-direction: column; gap: 2px; padding: 4px 24px 48px; max-width: 960px; }
+.th-list[aria-busy="true"] { opacity: .6; }
+.tk-day .n { font: 11px var(--mono); letter-spacing: 0; text-transform: none; }
+.th-row { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 14px; padding: 10px 12px 12px 8px; border-radius: 6px; }
+.th-row.said { background: color-mix(in srgb, var(--agent) 6%, transparent); }
+.th-at { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.th-at .t { font: 11.5px var(--mono); color: var(--color-neutral-500); }
+.th-at .emoji { font-size: 20px; line-height: 1; }
+.th-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.th-body p { margin: 0; max-width: 66ch; font-size: 15px; line-height: 1.6; text-wrap: pretty; white-space: pre-line; overflow-wrap: anywhere; }
+.th-meta { display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; font-size: 12px; color: var(--color-neutral-400); }
+.th-meta .k, .th-meta .sp { display: flex; align-items: center; gap: 5px; }
+.th-meta .k { color: var(--color-neutral-200); } .th-row.said .sp { color: var(--agent); }
+.th-meta .from { color: var(--color-neutral-500); }
+
+/* — Her: the Journal view (v5.9 LUMI-384, Journal.dc.html) — */
+.jr { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.jr-none { padding: 0 24px; }
+.jr-days { display: flex; flex-direction: column; gap: 2px; padding: 14px 10px 24px 20px; overflow-y: auto; border-right: 1px solid var(--color-divider); }
+.jr-month { display: flex; align-items: center; justify-content: space-between; padding: 10px 8px 6px; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--color-neutral-500); }
+.jr-month:first-child { padding-top: 0; }
+.jr-month .n { font: 11px var(--mono); letter-spacing: 0; text-transform: none; }
+.jr-pick { flex: none; display: flex; flex-direction: column; gap: 2px; padding: 7px 8px; border: 0; border-radius: 5px; background: transparent; color: inherit;
+  font-family: inherit; text-align: left; cursor: pointer; }
+.jr-pick:hover { background: color-mix(in srgb, var(--color-text) 5%, transparent); }
+.jr-pick[aria-current="true"] { background: color-mix(in srgb, var(--agent) 10%, transparent); box-shadow: inset 2px 0 0 var(--agent); }
+.jr-pick .d { display: flex; justify-content: space-between; gap: 8px; font: 12px var(--mono); color: var(--color-neutral-300); }
+.jr-pick .d .n { color: var(--color-neutral-500); }
+.jr-pick .m { font-size: 12.5px; color: var(--color-neutral-400); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.jr-pick .m[lang="en"] { color: var(--color-neutral-500); }
+.jr-page { overflow-y: auto; }
+.jr-page[aria-busy="true"] .jr-day { opacity: .6; }
+.jr-page > .state-loading, .jr-page > .state-error { margin: 28px 40px; }
+.jr-day { display: flex; flex-direction: column; gap: 24px; max-width: 820px; padding: 28px 40px 64px; }
+.jr-day header { display: flex; flex-direction: column; gap: 4px; }
+.jr-day h1 { margin: 0; font-size: 28px; }
+.jr-day .meta { font: 12px var(--mono); color: var(--color-neutral-500); }
+.jr-day .note, .jr-days .note { margin: 0; font-size: 12.5px; color: var(--color-neutral-500); } .jr-days .note { padding: 8px; }
+.jr-stamp { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 1px; border-radius: 8px; overflow: hidden; background: var(--color-divider); }
+.jr-stamp .cell { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--color-surface); }
+.jr-stamp .cell:not(.wide):has(+ .wide):first-child, .jr-stamp .cell:only-child, .jr-stamp .cell.wide { grid-column: 1 / -1; }
+.jr-stamp .cell.wide { font-size: 14px; line-height: 1.5; color: var(--color-neutral-200); }
+.jr-stamp .mood { font-size: 16px; line-height: 1.45; text-wrap: pretty; }
+.jr-stamp .bio { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--color-neutral-300); }
+.jr-stamp .bio .v { font-family: var(--mono); color: var(--color-text); }
+.jr-entry { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 16px; }
+.jr-entry .at { font: 12px/26px var(--mono); color: var(--agent); }
+.jr-steps { display: flex; justify-content: space-between; gap: 8px; padding-top: 12px; border-top: 1px solid var(--color-divider); }
+@media (max-width: 860px) { .jr { grid-template-columns: 200px minmax(0, 1fr); } .jr-day { padding: 20px 20px 48px; } .jr-stamp { grid-template-columns: minmax(0, 1fr); } }
+
+/* — Her markdown, as /static/reader.js draws it (v5.9 LUMI-382; the window has its own sizes) — */
+.her-md { min-width: 0; max-width: 66ch; font-size: 16px; line-height: 1.7; text-wrap: pretty; overflow-wrap: break-word; }
+.her-md > :first-child { margin-top: 0; } .her-md > :last-child { margin-bottom: 0; }
+.her-md .rp { margin: 0 0 14px; }
+.her-md .rh { line-height: 1.25; text-wrap: balance; scroll-margin-top: 16px; }
+.her-md h1 { font-size: 24px; margin: 4px 0 14px; } .her-md h2 { font-size: 19px; margin: 28px 0 10px; }
+.her-md h3 { font-size: 16.5px; margin: 22px 0 8px; } .her-md h4 { font-size: 14px; margin: 20px 0 8px; color: var(--color-neutral-300); }
+.her-md .rlist { margin: 0 0 14px; padding-left: 1.4em; } .her-md .rlist li { padding-left: 4px; } .her-md .rlist li::marker { color: var(--agent); }
+.her-md .rquote { margin: 0 0 14px; padding: 2px 0 2px 14px; border-left: 2px solid color-mix(in srgb, var(--agent) 50%, transparent); color: var(--color-neutral-300); }
+.her-md .rcode { margin: 0 0 14px; padding: 12px 14px; border-radius: 6px; background: var(--color-surface); font: 13px/1.6 var(--mono); white-space: pre; overflow-x: auto; }
+.her-md .icode { padding: 1px 5px; border-radius: 3px; background: var(--color-surface); font: .86em var(--mono); }
+.her-md .rrule { height: 1px; margin: 28px 0; border: 0; background: var(--color-divider); }
+.her-md .rtable { margin: 0 0 16px; overflow-x: auto; } .her-md table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.5; }
+.her-md th { padding: 6px 14px 6px 0; text-align: left; border-bottom: 1px solid var(--color-neutral-600); }
+.her-md td { padding: 7px 14px 7px 0; vertical-align: top; border-bottom: 1px solid var(--color-divider); }
+.her-md .ilink, .her-md .xopen { display: inline; padding: 0; border: 0; background: none; font: inherit; color: var(--color-accent); text-align: inherit; cursor: pointer; }
+.her-md .ilink { text-decoration: underline; text-underline-offset: 3px; } .her-md .ilink:hover, .her-md .xopen:hover { color: var(--color-text); }
+.her-md .xlink .xtext { text-decoration: underline dotted; text-underline-offset: 3px; } .her-md .xaddr { font: .74em var(--mono); color: var(--color-neutral-500); overflow-wrap: anywhere; }
+.her-md .xopen { margin-left: 4px; font-size: .76em; font-weight: 600; }
+.her-md .rfig { display: flex; flex-direction: column; gap: 6px; width: min(100%, 420px); margin: 6px 0 18px; }
+.her-md .rthumb { display: block; width: 100%; aspect-ratio: 1; padding: 0; border: 0; border-radius: 6px; overflow: hidden; background: var(--color-surface); cursor: zoom-in; }
+.her-md .rthumb img { display: block; width: 100%; height: 100%; object-fit: cover; } .her-md .rfig.broken .rthumb { cursor: default; }
+.her-md .rcap { font: 11px var(--mono); color: var(--color-neutral-500); overflow-wrap: anywhere; }

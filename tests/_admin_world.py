@@ -237,7 +237,7 @@ def her_room(home: Path):
 HER_THOUGHTS = (("2026-11-08T09:10", "think", "Ранок пахне кавою.", "calm", ("mood", "context"), False),
                 ("2026-11-09T22:40", "wonder", "Чому птахи не губляться?", "thoughtful", ("last_thoughts",), False),
                 ("2026-11-10T08:00", "brief", "Уранці новини тихі.", "serious", ("context",), True),
-                ("2026-11-10T12:15", "think", "<b>Дощ</b> знову тут.", "tender", ("mood", "closeness"), True),
+                ("2026-11-10T12:15", "think", "Дощ &amp; <5 крапель знову тут.", "tender", ("mood", "closeness"), True),
                 ("2026-11-10T14:30", "think", "Хочу намалювати вікно.", "playful", (), False))
 HER_JOURNAL = {
     "2026-11-10": "# 2026-11-10\n\n> **Настрій:** Тиха зосередженість.\n> **Біоритми:** фізичний +0.52 (rising) · емоційний +1.00 "

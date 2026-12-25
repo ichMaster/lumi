@@ -51,10 +51,10 @@ def _panel(tmp_path):
         thread.join(10)
 
 
-def _memory_eval(tmp_path, view, body):
-    """``body`` in node on the view (``summaries`` / ``facts``): ``calls`` — what the page asked the panel; ``LIMIT`` — a
-    page's size; ``GATE`` holds the requests back; ``BUSY`` — so many corrections meet a running turn; ``LOST`` — a
-    correction is made, its answer lost."""
+def _memory_eval(tmp_path, view, body, extra=""):
+    """``body`` in node on the view (``summaries`` / ``facts``, and v5.9's four with ``extra`` code before them): ``calls`` —
+    what the page asked the panel; ``LIMIT`` — a page's size; ``GATE`` holds the requests back; ``BUSY`` — so many corrections
+    meet a running turn; ``LOST`` — a correction is made, its answer lost."""
     from tests._admin_world import ADMIN_TOKEN
 
     js = _js()
@@ -92,7 +92,7 @@ const answer = async (path, o) => {
   return over(BASE + path + (LIMIT && !o.method ? `${path.includes("?") ? "&" : "?"}limit=${LIMIT}` : ""), o);
 };
 const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
-""" + TALK_DOM + _view_helpers("t", "el", "plural", "emptyState", "errorState", "markParts", "isoLocal", "talkDay", "holdPage") + "async " + _whole("api") + _her_shared() + section + """
+""" + TALK_DOM + _view_helpers("t", "el", "plural", "emptyState", "errorState", "markParts", "isoLocal", "talkDay", "holdPage") + "async " + _whole("api") + _her_shared() + extra + section + """
 const all = (n = SECTION) => n.all();
 const byClass = (c, n) => all(n).filter((x) => (x.className || x.attrs.class || "").split(" ").includes(c));
 const texts = (c, n) => byClass(c, n).map(words);

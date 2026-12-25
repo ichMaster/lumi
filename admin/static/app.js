@@ -92,7 +92,9 @@ const NAV = {
   agent: [
     { name: "nav.groups.her", items: [
       { id: "state", label: "nav.views.state", icon: "gauge", section: "state" },
-      { id: "history", label: "nav.views.history", icon: "chats-teardrop", section: "talk" }] },
+      { id: "history", label: "nav.views.history", icon: "chats-teardrop", section: "talk" },
+      { id: "thoughts", label: "nav.views.thoughts", icon: "cloud", section: "thoughts" },
+      { id: "journal", label: "nav.views.journal", icon: "book-open-text", section: "journal" }] },
     { name: "nav.groups.memory", items: [
       { id: "summaries", label: "nav.views.summaries", icon: "stack", section: "summaries" },
       { id: "facts", label: "nav.views.facts", icon: "list-bullets", section: "facts" }] },
@@ -538,7 +540,7 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
                 prompt: renderPrompt, state: renderState, history: renderTalk, summaries: renderSummaries,
-                facts: renderFacts };
+                facts: renderFacts, thoughts: renderThoughts, journal: renderJournal };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -5059,6 +5061,277 @@ async function renderFacts() {
   Object.assign(fcv, { instance: state.instance, items: [], next: null, counts: null, phase: "loading", acting: new Set() });
   factsFrame();
   await loadFacts();
+}
+
+// --- her: what the four views of v5.9 share -----------------------------------------------------------------------------------
+async function askHer(v, path, params) {  // one answer of an instance's route, or { stop } when nobody waits for it any more
+  const seq = v.seq, name = v.instance, query = params ? String(params) : "";
+  const late = () => seq !== v.seq || name !== state.instance;
+  try {
+    const data = await api(`/api/agents/${state.agent}/${name}/${path}${query ? `?${query}` : ""}`);
+    if (late()) return { stop: true };
+    if (data.old || data.page) return data;
+    return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
+  } catch (e) {
+    return e.message === "401" || late() ? { stop: true } : { error: e.message };  // a refusal in the server's words
+  }
+}
+
+function herOld(iconName, name) { return emptyState(iconName, t("her.old", { instance: name }), t("her.oldSub")); }
+
+function againButton(onclick) {
+  return el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"), onclick },
+    icon("arrows-clockwise", 13));
+}
+
+function openOutside(href) { window.open(href, "_blank", "noopener,noreferrer"); }  // an address from her text: a new tab that knows nothing of this one
+
+// What this page gives /static/reader.js, the window's renderer of her markdown (desktop/ui/reader.js).
+function readerHost(own) {
+  return { plain: false, open: () => {}, jump: () => {}, picture: () => Promise.reject(new Error("no pictures here")), external: openOutside,
+           words: { external: t("reader.external"), open: t("reader.open"), openFile: (path) => t("reader.openFile", { path }) }, ...own };
+}
+
+// --- the Thoughts view (v5.9 LUMI-384, design/v5/handoff/prototype/Thoughts.dc.html) ------------------------------------------
+// One instance's thought stream (/api/agents/<agent>/<instance>/thoughts), the newest first under their days: each with its
+// time, her face for its emotion, its kind, whether it was spoken, the states that fed it. The chips choose kinds, several at
+// once, none chosen is every kind; the counts are the server's, over the whole stream. Read-only; a text is a text node.
+const THOUGHT_ICONS = { think: "cloud", wonder: "sparkle", learn: "book-open", imagine: "paint-brush", catchup: "newspaper", brief: "sun-horizon",
+                        explore: "compass", journal: "book-open-text", prompt: "chat-text", search: "magnifying-glass", lookup: "magnifying-glass",
+                        share: "paper-plane-tilt", review: "clock-counter-clockwise", recall: "clock-counter-clockwise", note: "note-pencil",
+                        events: "calendar-blank", gaze: "eye", dream: "moon" };
+const THOUGHT_PAGE = 50;
+const thv = { instance: null, kinds: new Set(), spoken: "", date: "", items: [], next: null, stats: null, days: {}, counts: null, phase: "loading",
+              error: "", seq: 0, busy: false, ui: null };
+
+function thoughtParams(before) {
+  const p = new URLSearchParams({ limit: String(THOUGHT_PAGE) });
+  if (before) p.set("before", before);
+  else if (thv.date) p.set("date", thv.date);
+  for (const kind of thv.kinds) p.append("kind", kind);
+  if (thv.spoken) p.set("spoken", thv.spoken);
+  return p;
+}
+
+function seedLabel(name) { return STRINGS.thoughts.seeds[name] || name; }
+
+function thoughtRow(x) {
+  return el("article", { class: `th-row ${x.spoken ? "said" : ""}`.trim() },
+    el("div", { class: "th-at" }, el("span", { class: "t", title: x.when }, x.when.slice(11, 16)),
+      el("span", { class: "emoji", title: x.emotion }, HER_EMOJI[x.emotion] || "")),
+    el("div", { class: "th-body" },
+      el("div", { class: "th-meta" }, el("span", { class: "k" }, icon(THOUGHT_ICONS[x.kind] || "cloud", 13), x.kind), el("span", {}, x.emotion),
+        el("span", { class: "sp" }, icon(x.spoken ? "speaker-high" : "eye-slash", 13), t(x.spoken ? "thoughts.spoken" : "thoughts.silent")),
+        (x.seeds || []).length ? el("span", { class: "from" }, t("thoughts.from", { what: x.seeds.map(seedLabel).join(" · ") })) : ""),
+      paragraphs(x.text).map((p) => el("p", { lang: "uk" }, p))));
+}
+
+function thoughtRows(items, today) {
+  const out = [];
+  let day = null;
+  for (const x of items) {
+    const d = x.when.slice(0, 10), n = thv.days[d];
+    if (d !== day) out.push(el("div", { class: "tk-day", "data-day": d }, talkDay(d, today), n ? el("span", { class: "n" }, plural("thoughts.count", n, { n: count(n) })) : "",
+                                 el("span", { class: "rule" })));
+    out.push(thoughtRow(x));
+    day = d;
+  }
+  return out;
+}
+
+function thoughtNothing() {
+  const filtered = thv.kinds.size || thv.spoken;
+  if (!Object.keys(thv.counts || {}).length) return emptyState("cloud", t("thoughts.empty"), t("thoughts.emptySub", { instance: thv.instance }));
+  return el("div", { class: "tk-none" }, icon("cloud", 26), el("span", { class: "t" }, t(thv.date && thv.stats.total ? "thoughts.noneBefore" : "thoughts.none", { day: thv.date })),
+    el("div", { class: "acts" },
+      filtered ? el("button", { class: "btn btn-secondary", type: "button", onclick: () => setThoughts({ kinds: new Set(), spoken: "" }) }, t("thoughts.clear")) : "",
+      thv.date ? el("button", { class: "btn btn-secondary", type: "button", onclick: () => setThoughts({ date: "" }) }, t("thoughts.latest")) : ""));
+}
+
+function drawThoughtsBar() {
+  const { chips, total, date, latest, spoken } = thv.ui, s = thv.phase === "ok" ? thv.stats : null;
+  const kinds = [...new Set([...Object.keys(thv.counts || {}).sort((a, b) => thv.counts[b] - thv.counts[a] || (a < b ? -1 : 1)), ...thv.kinds])];
+  const chip = (key, on, onclick, ...inside) => el("button", { class: "log-chip tk-ch", type: "button", "data-key": `kind-${key}`, "aria-pressed": String(on), onclick }, ...inside);
+  keepFocus(chips, () => chips.replaceChildren(...(kinds.length ? [chip("", !thv.kinds.size, () => setThoughts({ kinds: new Set() }), t("thoughts.everyKind"))] : []),
+    ...kinds.map((k) => chip(k, thv.kinds.has(k), () => toggleKind(k), icon(THOUGHT_ICONS[k] || "cloud", 13), k, el("span", { class: "n" }, count((thv.counts || {})[k] || 0))))));
+  spoken.forEach((r) => { r.checked = r.value === thv.spoken; });
+  total.replaceChildren(!s || !s.total ? "" : [plural("thoughts.count", s.total, { n: count(s.total) }), t("thoughts.perDay", { n: s.per_day }),
+                                               thv.spoken ? "" : t("thoughts.share", { n: Math.round(s.spoken_share * 100) })].filter(Boolean).join(" · "));
+  if (document.activeElement !== date) date.value = thv.date;
+  latest.hidden = !thv.date;
+}
+
+function drawThoughts({ keep = false } = {}) {
+  if (!thv.ui || state.view !== "thoughts" || thv.instance !== state.instance) return;
+  const { list, pane } = thv.ui, top = pane.scrollTop;
+  list.removeAttribute("aria-busy");
+  drawThoughtsBar();
+  if (thv.phase === "old") { list.replaceChildren(herOld("cloud", thv.instance)); return; }
+  if (thv.phase === "error") { list.replaceChildren(errorState(t("nav.views.thoughts"), thv.error)); return; }
+  if (!thv.items.length) { list.replaceChildren(thoughtNothing()); return; }
+  const more = !thv.next ? [] : [el("button", { class: "btn btn-secondary tk-more", type: "button", "data-key": "more", onclick: loadThoughtsEarlier },
+                                    icon("arrow-down", 13), t("thoughts.loadEarlier"))];
+  keepFocus(list, () => list.replaceChildren(...thoughtRows(thv.items, isoLocal(Date.now()).slice(0, 10)), ...more));
+  pane.scrollTop = keep ? top : 0;
+}
+
+async function loadThoughts() {
+  thv.seq += 1;
+  Object.assign(thv, { phase: "loading", busy: false });
+  thv.ui.list.setAttribute("aria-busy", "true");
+  const got = await askHer(thv, "thoughts", thoughtParams());
+  if (got.stop) return;
+  const page = got.page || { items: [], next: null, stats: null, days: {}, kind_counts: null };
+  Object.assign(thv, { items: page.items, next: page.next, stats: page.stats, days: page.days, counts: page.kind_counts,
+                       phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
+  drawThoughts();
+}
+
+async function loadThoughtsEarlier() {
+  if (thv.busy || !thv.next || thv.phase !== "ok") return;
+  const seq = thv.seq;
+  thv.busy = true;
+  const got = await askHer(thv, "thoughts", thoughtParams(thv.next));
+  if (seq !== thv.seq) return;
+  thv.busy = false;
+  if (got.stop) return;
+  if (!got.page) { showToast(got.error || t("her.old", { instance: thv.instance }), "bad"); return; }
+  Object.assign(thv, { items: [...thv.items, ...got.page.items], next: got.page.next, days: { ...got.page.days, ...thv.days } });
+  drawThoughts({ keep: true });
+}
+
+function setThoughts(patch) {
+  Object.assign(thv, patch);
+  drawThoughtsBar();
+  return loadThoughts();
+}
+
+function toggleKind(kind) {
+  const kinds = new Set(thv.kinds);
+  if (!kinds.delete(kind)) kinds.add(kind);
+  return setThoughts({ kinds });
+}
+
+function thoughtsFrame() {
+  const chips = el("div", { class: "tk-chips th-kinds", role: "group", "aria-label": t("thoughts.kind") });
+  const spoken = ["", "true", "false"].map((v) => el("input", { type: "radio", name: "thought-spoken", value: v, onchange: () => setThoughts({ spoken: v }) }));
+  const total = el("span", { class: "th-total", role: "status" });
+  const date = el("input", { class: "input mono", type: "date", "aria-label": t("history.jumpTo"),
+                             onchange: (ev) => { if (ev.target.value >= "2000" || !ev.target.value) setThoughts({ date: ev.target.value }); } });
+  const latest = el("button", { class: "btn btn-ghost", type: "button", onclick: () => { date.value = ""; setThoughts({ date: "" }); } }, t("thoughts.latest"));
+  const list = el("div", { class: "th-list" }, loadingState(t("nav.views.thoughts"), thv.instance));
+  const pane = el("div", { class: "sm-pane" }, list);
+  thv.ui = { chips, spoken, total, date, latest, list, pane };
+  $("#thoughts").replaceChildren(el("div", { class: "tk-bar" }, chips,
+    el("div", { class: "seg", role: "radiogroup", "aria-label": t("thoughts.spokenLabel") }, spoken.map((r, i) => el("label", { class: "seg-opt" }, r, t(`thoughts.${["any", "said", "kept"][i]}`)))),
+    total, el("div", { class: "tk-jump" }, latest, el("label", {}, t("history.jumpTo"), date), againButton(() => loadThoughts()))), pane);
+  drawThoughtsBar();
+}
+
+async function renderThoughts() {
+  Object.assign(thv, { instance: state.instance, items: [], next: null, stats: null, days: {}, counts: null, phase: "loading" });
+  thoughtsFrame();
+  await loadThoughts();
+}
+
+// --- the Journal view (v5.9 LUMI-384, design/v5/handoff/prototype/Journal.dc.html) --------------------------------------------
+// Her journal on one instance (/api/agents/<agent>/<instance>/journal and /journal/<date>): the days by month, one day beside
+// them — its stamp, which the code wrote, apart from her entries. Her prose goes through the shared reader as prose: no link
+// into her files and no picture, since the journal lives outside her sandbox.
+const jnv = { instance: null, days: [], truncated: false, day: null, entry: null, phase: "loading", error: "", dayError: "", seq: 0, ui: null };
+
+function monthName(ymd) { return new Date(`${ymd.slice(0, 7)}-01T00:00:00Z`).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" }); }
+
+function weekdayName(ymd, how) { return new Date(`${ymd}T00:00:00Z`).toLocaleDateString("en-US", { weekday: how, timeZone: "UTC" }); }
+
+function journalDays() {
+  const months = {};
+  for (const d of jnv.days) months[d.date.slice(0, 7)] = (months[d.date.slice(0, 7)] || 0) + 1;
+  const out = [];
+  let month = null;
+  for (const d of jnv.days) {
+    const m = d.date.slice(0, 7);
+    if (m !== month) out.push(el("div", { class: "jr-month" }, el("span", {}, monthName(d.date)), el("span", { class: "n" }, plural("journal.days", months[m], { n: months[m] }))));
+    month = m;
+    out.push(el("button", { class: "jr-pick", type: "button", "data-key": `day-${d.date}`, "aria-current": String(d.date === jnv.day), onclick: () => openDay(d.date) },
+      el("span", { class: "d" }, `${d.date.slice(5)} · ${weekdayName(d.date, "short")}`, el("span", { class: "n" }, plural("journal.entries", d.sections, { n: d.sections }))),
+      el("span", { class: "m", lang: d.mood ? "uk" : "en" }, d.mood || t(d.stamp ? "journal.noMood" : "journal.noStampShort"))));
+  }
+  if (jnv.truncated) out.push(el("p", { class: "note" }, t("journal.truncated", { n: count(jnv.days.length) })));
+  return out;
+}
+
+function journalStamp(stamp) {
+  if (!stamp) return el("p", { class: "note" }, t("journal.noStamp"));
+  const cell = (key, cls, ...inside) => el("div", { class: `cell ${cls}`.trim() }, el("span", { class: "kicker" }, t(`journal.${key}`)), ...inside);
+  return el("div", { class: "jr-stamp" },
+    stamp.mood ? cell("mood", "", el("span", { class: "mood", lang: "uk" }, stamp.mood)) : "",
+    (stamp.biorhythms || []).length ? cell("biorhythms", "", stamp.biorhythms.map((b) => el("span", { class: "bio" }, el("span", { lang: "uk" }, b.name),
+      el("span", { class: "v" }, `${rhythm(b.value)} ${b.label}`)))) : "",
+    stamp.forecast ? cell("forecast", "wide", el("span", { lang: "uk" }, stamp.forecast)) : "");
+}
+
+function journalStep(day, key, iconName) {
+  return el("button", { class: "btn btn-secondary", type: "button", "data-key": key, disabled: day ? null : "", onclick: () => openDay(day.date) },
+    key === "older" ? icon(iconName, 13) : "", day ? `${t(`journal.${key}`)} · ${day.date.slice(5)}` : t(`journal.${key}None`), key === "newer" ? icon(iconName, 13) : "");
+}
+
+function journalPage() {
+  const entry = jnv.entry, i = entry ? jnv.days.findIndex((d) => d.date === entry.date) : -1, day = jnv.days[i];
+  if (jnv.dayError) return errorState(t("nav.views.journal"), jnv.dayError);
+  if (!day) return loadingState(t("nav.views.journal"), jnv.instance);
+  const host = readerHost({ plain: true });
+  return el("article", { class: "jr-day" },
+    el("header", {}, el("span", { class: "kicker hers" }, t("journal.title", { agent: agentName() })), el("h1", {}, `${weekdayName(day.date, "long")}, ${day.date}`),
+      el("span", { class: "meta" }, [plural("journal.entries", day.sections, { n: day.sections }), sizeOf(day.size),
+                                     t("journal.dayOf", { i: count(jnv.days.length - i), n: count(jnv.days.length) })].join(" · "))),
+    journalStamp(entry.stamp),
+    (entry.sections || []).map((s) => el("div", { class: "jr-entry" }, el("span", { class: "at" }, s.time || ""), el("div", { class: "her-md", lang: "uk" }, readerBlocks(host, s.text, "").blocks))),
+    el("div", { class: "jr-steps" }, journalStep(jnv.days[i + 1], "older", "arrow-left"), journalStep(jnv.days[i - 1], "newer", "arrow-right")));
+}
+
+function drawJournal() {
+  if (!jnv.ui || state.view !== "journal" || jnv.instance !== state.instance) return;
+  const root = $("#journal"), { days, page } = jnv.ui;
+  if (jnv.phase !== "ok" || !jnv.days.length) {
+    root.replaceChildren(el("div", { class: "jr-none" }, jnv.phase === "old" ? herOld("book-open-text", jnv.instance)
+      : jnv.phase === "error" ? errorState(t("nav.views.journal"), jnv.error)
+        : emptyState("book-open-text", t("journal.empty"), t("journal.emptySub", { instance: jnv.instance }))));
+    return;
+  }
+  keepFocus(root, () => {
+    days.replaceChildren(...journalDays());
+    page.replaceChildren(journalPage());
+  });
+}
+
+async function openDay(date) {  // the day it shows stays until the asked one is here
+  jnv.seq += 1;
+  Object.assign(jnv, { day: date, dayError: "" });
+  jnv.ui.page.setAttribute("aria-busy", "true");
+  drawJournal();
+  const current = [...jnv.ui.days.children].find((n) => n.dataset.key === `day-${date}`);
+  if (current) current.scrollIntoView({ block: "nearest" });
+  const got = await askHer(jnv, `journal/${date}`);
+  if (got.stop) return;
+  Object.assign(jnv, { entry: got.page || null, dayError: got.page ? "" : got.error || t("her.old", { instance: jnv.instance }) });
+  jnv.ui.page.removeAttribute("aria-busy");
+  jnv.ui.page.scrollTop = 0;
+  drawJournal();
+}
+
+async function renderJournal() {  // the days again, and the day it showed; the newest when this instance has none of that date
+  jnv.seq += 1;
+  Object.assign(jnv, { instance: state.instance, days: [], entry: null, dayError: "", phase: "loading" });
+  const days = el("nav", { class: "jr-days", "aria-label": t("journal.daysLabel") }), page = el("div", { class: "jr-page" });
+  jnv.ui = { days, page };
+  const got = await askHer(jnv, "journal");
+  if (got.stop) return;
+  const list = got.page || { days: [], truncated: false };
+  Object.assign(jnv, { days: list.days, truncated: list.truncated, phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
+  if (!list.days.length) { drawJournal(); return; }
+  if (state.view === "journal") $("#journal").replaceChildren(el("div", { class: "jr" }, days, page));
+  await openDay(list.days.some((d) => d.date === jnv.day) ? jnv.day : list.days[0].date);
 }
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------
