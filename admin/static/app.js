@@ -90,7 +90,8 @@ const NAV = {
       { id: "audit", label: "nav.views.audit", icon: "fingerprint", both: true, section: "audit" }] }],
   agent: [
     { name: "nav.groups.her", items: [
-      { id: "state", label: "nav.views.state", icon: "gauge", section: "state" }] },
+      { id: "state", label: "nav.views.state", icon: "gauge", section: "state" },
+      { id: "history", label: "nav.views.history", icon: "chats-teardrop", section: "talk" }] },
     { name: "nav.groups.howSheRuns", items: [
       { id: "usage", label: "nav.views.usage", icon: "chart-bar", both: true, section: "usage" },
       { id: "tools", label: "nav.views.tools", icon: "wrench", both: true, section: "tools" },
@@ -526,7 +527,7 @@ const VIEWS = { overview: renderOverview, health: renderHealth, incidents: rende
                 logs: renderLogs, alerts: renderAlerts,
                 settings: renderSettings, secrets: renderSecrets, confighistory: renderHistory, promote: renderPromote, audit: renderAudit,
                 usage: renderUsage, tools: renderTools, schedule: renderSchedule, models: renderModels, texts: renderTexts,
-                prompt: renderPrompt, state: renderState };
+                prompt: renderPrompt, state: renderState, history: renderTalk };
 
 async function renderView(loading) {
   const def = viewDef(state.view);
@@ -761,7 +762,9 @@ function herOn(name, d) {  // v5.7: her mood and her last reply on one instance,
       el("div", { class: "feel" }, r.emotion ? [el("span", { class: "emoji" }, HER_EMOJI[r.emotion] || ""), el("span", {}, r.emotion)] : "",
         el("span", { class: "m" }, [r.emotion && r.intensity != null ? intensityText(r.intensity) : "", whenShort(r.when, d.today.date),
           channelLabel(r.channel)].filter(Boolean).join(" · "))),
-      el("p", { class: "said", lang: "uk" }, oneLine(r.text, 240))]);
+      el("p", { class: "said", lang: "uk" }, oneLine(r.text, 240))],
+    d.old ? "" : el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => openTalk(name) },
+      icon("chats-teardrop", 13), t("overview.openConversation")));
 }
 
 const herSeen = {};  // instance → { key, at, data }: her state for the card, read again after a new turn or HER_FRESH_MS
@@ -4175,6 +4178,296 @@ async function renderState() {
   if (sv.instance !== name) sv.reading = false;
   Object.assign(sv, { instance: name, data });
   if (!same) drawState();  // the refresh every 30 s leaves an unchanged page alone (a selected text stays selected)
+}
+
+// --- the History view (v5.7 LUMI-375, design/v5/handoff/prototype/History.dc.html) ----------------------------------------
+// One instance's conversation by pages (/api/agents/<agent>/<instance>/history), the newest at the bottom, older pages on
+// request with the place on the screen kept: the days, the owner's lines plain, hers in her color with the emotion and
+// the move, a reply's pictures as thumbnails and its tools folded. The search (a substring, 30 days unless all time)
+// lists the matching messages; one opens its day. "Jump to" ends the list at a date. A text is only ever a text node;
+// a thumbnail is fetched with the panel's token into a blob. Every load has a number: a late answer is dropped.
+const TALK_PAGE = 60;
+const TALK_DAY_PAGES = 25;  // a found message is looked for this many pages back from its day's end
+const TALK_PAUSE_MS = 350;  // the search waits for the typing to pause
+const TALK_CHANNELS = { window: ["window"], telegram: ["telegram"], tui: ["tui"], other: ["cli", "api", "none"] };
+const TALK_ICONS = { window: "app-window", telegram: "paper-plane-tilt", tui: "terminal", cli: "terminal-window", api: "plugs",
+                     other: "dots-three" };
+const hv = { instance: null, q: "", all: false, date: "", off: new Set(), items: [], next: null, nextDay: null, search: null,
+             toolsFrom: null, phase: "loading", error: "", seq: 0, busy: false, at: 0, open: new Set(), found: null, timer: null,
+             thumbs: new Map(), ui: null };
+
+function talkChannels(off) {  // the toggles → the API's channels; all on: none named (every message)
+  return off.size ? Object.keys(TALK_CHANNELS).filter((c) => !off.has(c)).flatMap((c) => TALK_CHANNELS[c]) : [];
+}
+
+function talkParams(before) {
+  const p = new URLSearchParams({ limit: String(TALK_PAGE) });
+  if (before) p.set("before", before);
+  else if (hv.date) p.set("date", hv.date);
+  for (const c of talkChannels(hv.off)) p.append("channel", c);
+  if (hv.q) p.set("q", hv.q);
+  if (hv.q && hv.all) p.set("all", "true");
+  return p;
+}
+
+function talkDay(ymd, today) {  // "Wednesday · 2026-11-19", "Today · Thursday · 2026-11-20"
+  const name = new Date(`${ymd}T00:00:00Z`).toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+  return [ymd === today ? t("history.today") : "", name, ymd].filter(Boolean).join(" · ");
+}
+
+function toolsSummary(tools) {  // "5 tools · 4 kinds", "1 tool · journal_read", and how many failed (any outcome but ok)
+  const kinds = new Set(tools.map((x) => x.tool));
+  return { text: `${plural("history.tools", tools.length, { n: tools.length })} · ${kinds.size === 1 ? tools[0].tool
+             : t("history.kinds", { n: kinds.size })}`, failed: tools.filter((x) => x.outcome !== "ok").length };
+}
+
+function outcomeText(outcome) { return String(outcome || "?").replace(/^error:\s*/, ""); }
+
+function talkTools(m) {
+  const sum = toolsSummary(m.tools), open = hv.open.has(m);
+  return el("div", { class: "tk-tools" },
+    el("button", { class: "tk-chip", type: "button", "aria-expanded": String(open), onclick: () => {
+      if (open) hv.open.delete(m); else hv.open.add(m);
+      drawTalk({ keep: true });
+    } }, icon(open ? "caret-down" : "caret-right", 11), icon("wrench", 12), sum.text,
+    sum.failed ? el("span", { class: "bad" }, `· ${t("history.failed", { n: sum.failed })}`) : ""),
+    !open ? "" : el("div", { class: "tk-table" }, m.tools.map((x) => el("div", { class: x.outcome === "ok" ? "row" : "row bad" },
+      icon(x.outcome === "ok" ? "check" : "x", 12), el("span", { class: "n" }, x.tool), el("span", { class: "in", title: x.input }, x.input),
+      el("span", { class: "res" }, outcomeText(x.outcome)), el("span", { class: "ms" }, ms(x.ms))))));
+}
+
+function thumbUrl(name, path) {  // the thumbnail's blob: URL, or null; asked for once per picture
+  const key = `${name}|${path}`;
+  if (!hv.thumbs.has(key)) {
+    hv.thumbs.set(key, fetch(`/api/agents/${state.agent}/${name}/thumb?path=${encodeURIComponent(path)}`,
+                             { headers: { Authorization: `Bearer ${state.token}` } })
+      .then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null));
+  }
+  return hv.thumbs.get(key);
+}
+
+function dropThumbs() {
+  for (const p of hv.thumbs.values()) p.then((url) => { if (url) URL.revokeObjectURL(url); });
+  hv.thumbs = new Map();
+}
+
+function talkPicture(path) {
+  const box = el("span", { class: "thumb" });
+  thumbUrl(hv.instance, path).then((url) => { if (url) box.append(el("img", { src: url, alt: "" })); });
+  return el("div", { class: "tk-pic", title: path }, box, el("span", {}, path));
+}
+
+function talkRow(m, i) {
+  const hers = m.role === "lili", now = hv.q ? i === hv.at : m === hv.found;
+  const feel = [m.emotion ? el("span", { class: "emoji" }, HER_EMOJI[m.emotion] || "") : "",
+                [m.emotion, m.move, m.own ? t("agentState.spokeFirst") : ""].filter(Boolean).join(" · ")];
+  return el("div", { class: `tk-row ${hers ? "hers" : ""} ${now ? "now" : ""}`.replace(/\s+/g, " ").trim(), "data-i": i },
+    el("span", { class: "at", title: m.when }, m.when.slice(11, 16)),
+    el("span", { class: "who" }, el("span", { class: "n" }, hers ? agentName() : t("history.owner")),
+      m.channel ? el("span", { class: "ch" }, icon(TALK_ICONS[m.channel] || "dots-three", 11), channelLabel(m.channel)) : ""),
+    el("div", { class: "body" }, feel[1] ? el("span", { class: "feel" }, feel) : "",
+      el("div", { class: "text", lang: "uk" }, hv.q ? markParts(m.text, hv.q, false).map((x) => (x.hit ? el("mark", {}, x.t) : x.t)) : m.text),
+      m.cut ? el("span", { class: "dim" }, t("history.cut")) : "", (m.pictures || []).map(talkPicture),
+      (m.tools || []).length ? talkTools(m) : "",
+      hv.q ? el("button", { class: "btn btn-ghost tk-open", type: "button", onclick: () => openFound(m) }, t("history.openDay"),
+                icon("arrow-right", 12)) : ""));
+}
+
+function talkRows(items, toolsFrom, today) {  // newest first → the list, oldest first: the days, the ledger's start, the rows
+  const out = [], from = toolsFrom ? Date.parse(toolsFrom) : NaN;
+  let day = null, before = false;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const m = items[i], d = m.when.slice(0, 10), older = Date.parse(m.when) < from;
+    if (before && !older) out.push(el("div", { class: "tk-ledger" }, icon("wrench", 12), t("history.toolsFrom")));
+    if (d !== day) out.push(el("div", { class: "tk-day", "data-day": d }, talkDay(d, today), el("span", { class: "rule" })));
+    out.push(talkRow(m, i));
+    [day, before] = [d, older];
+  }
+  return out;
+}
+
+function talkNothing() {  // no message to show: which question found none
+  if (!hv.q) {
+    const filtered = hv.off.size || hv.date;
+    return emptyState("chats-teardrop", t(filtered ? "history.emptyFilter" : "history.empty"),
+                      t(filtered ? "history.emptyFilterSub" : "history.emptySub", { instance: hv.instance }));
+  }
+  const s = hv.search || {}, names = Object.keys(TALK_CHANNELS).filter((c) => !hv.off.has(c));
+  const channels = hv.off.size ? names.map((c) => (c === "other" ? t("history.other") : channelLabel(c))).join(", ") : t("history.allChannels");
+  return el("div", { class: "tk-none" }, icon("magnifying-glass", 26),
+    el("span", { class: "t", lang: "uk" }, t("history.noResults", { q: hv.q })),
+    el("span", { class: "s" }, t(s.days == null ? "history.searchedAll" : "history.searched", { days: s.days, n: count(s.messages), channels })),
+    el("div", { class: "acts" },
+      el("button", { class: "btn btn-secondary", type: "button", onclick: () => setTalk({ q: "", all: false }) }, t("history.clear")),
+      s.days == null ? "" : el("button", { class: "btn btn-secondary", type: "button", onclick: () => setTalk({ all: true }) },
+                               t("history.allTime"))));
+}
+
+function drawTalkBar() {
+  const { counter, chips, newest, search, date } = hv.ui;
+  const n = hv.search ? hv.search.matches : 0;
+  if (search.value.trim() !== hv.q && document.activeElement !== search) search.value = hv.q;
+  date.value = hv.date;
+  newest.hidden = !hv.date;
+  chips.forEach((b) => b.setAttribute("aria-pressed", String(!hv.off.has(b.dataset.channel))));
+  counter.replaceChildren(...(!hv.q || !hv.search || hv.phase !== "ok" ? [] : [
+    el("span", {}, n ? t("history.matches", { n: count(n), i: count(hv.at + 1) }) : t("history.noMatches")),
+    ...(n ? [["caret-up", 1, "history.older"], ["caret-down", -1, "history.newer"]].map(([name, step, key]) =>
+      el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t(key), title: t(key),
+                     onclick: () => stepMatch(step) }, icon(name, 12))) : [])]));
+}
+
+// keep: the message on the screen stays where it is (a fold opened; an older page put above it).
+function drawTalk({ keep = false } = {}) {
+  if (!hv.ui || state.view !== "history" || hv.instance !== state.instance) return;
+  const { list, pane } = hv.ui, name = hv.instance;
+  const top = pane.scrollTop, below = pane.scrollHeight - top;
+  list.removeAttribute("aria-busy");
+  drawTalkBar();
+  if (hv.phase === "old") { list.replaceChildren(emptyState("chats-teardrop", t("history.old", { instance: name }), t("history.oldSub"))); return; }
+  if (hv.phase === "error") {
+    list.replaceChildren(errorState(t("nav.views.history"), t("history.unreachable", { instance: name, error: hv.error })));
+    return;
+  }
+  if (!hv.items.length) { list.replaceChildren(talkNothing()); return; }
+  const more = hv.next ? el("button", { class: "btn btn-secondary tk-more", type: "button", onclick: loadTalkEarlier }, icon("arrow-up", 13),
+                            t("history.loadEarlier", { day: hv.nextDay }))
+    : hv.search && hv.search.days != null ? el("div", { class: "tk-ledger" }, t("history.only30", { days: hv.search.days }),
+      el("button", { class: "btn btn-ghost", type: "button", onclick: () => setTalk({ all: true }) }, t("history.allTime"))) : "";
+  list.replaceChildren(...[more, ...talkRows(hv.items, hv.toolsFrom, isoLocal(Date.now()).slice(0, 10))].filter(Boolean));
+  if (keep === "bottom") pane.scrollTop = pane.scrollHeight - below;  // a page added above
+  else if (keep) pane.scrollTop = top;
+}
+
+function takeTalk(page, fresh) {
+  hv.items = fresh ? page.items : [...hv.items, ...page.items];
+  Object.assign(hv, { next: page.next, nextDay: page.next_day, search: page.search, toolsFrom: page.tools_from, phase: "ok" });
+}
+
+async function loadTalk() {  // the first page of the question the toolbar asks
+  const seq = ++hv.seq, name = hv.instance;
+  Object.assign(hv, { busy: false, at: 0, found: null, open: new Set() });
+  hv.ui.list.setAttribute("aria-busy", "true");
+  let data = null;
+  try { data = await api(`/api/agents/${state.agent}/${name}/history?${talkParams()}`); } catch (e) {
+    if (e.message === "401" || seq !== hv.seq) return false;
+    data = { error: e.message };
+  }
+  if (seq !== hv.seq || name !== state.instance) return false;
+  if (data.old || data.error || !data.page) Object.assign(hv, { items: [], next: null, search: null, phase: data.old ? "old" : "error", error: data.error || "" });
+  else takeTalk(data.page, true);
+  drawTalk();
+  if (hv.q) showMatch(); else talkScroll(hv.date);
+  return hv.phase === "ok";
+}
+
+async function loadTalkEarlier() {  // one older page above; false when there is none (or it isn't wanted any more)
+  if (hv.busy || !hv.next || hv.phase !== "ok") return false;
+  const seq = hv.seq, name = hv.instance;
+  hv.busy = true;
+  try {
+    const data = await api(`/api/agents/${state.agent}/${name}/history?${talkParams(hv.next)}`);
+    if (seq !== hv.seq || name !== state.instance) return false;
+    if (!data.page) throw new Error(t("history.unreachable", { instance: name, error: data.error || "—" }));
+    takeTalk(data.page, false);
+    drawTalk({ keep: "bottom" });
+    return true;
+  } catch (e) {
+    if (e.message !== "401" && seq === hv.seq) showToast(e.message, "bad");
+    return false;
+  } finally {
+    if (seq === hv.seq) hv.busy = false;
+  }
+}
+
+function talkScroll(day) {  // the newest at the bottom; a chosen day from its beginning, when the page holds it
+  const { pane, list } = hv.ui;
+  const at = day ? [...list.querySelectorAll(".tk-day")].find((n) => n.dataset.day === day) : null;
+  if (at) at.scrollIntoView({ block: "start" }); else pane.scrollTop = pane.scrollHeight;
+}
+
+function talkRowAt(i) { return [...hv.ui.list.querySelectorAll(".tk-row")].find((n) => n.dataset.i === String(i)); }
+
+function showMatch() {
+  const row = talkRowAt(hv.at);
+  if (row) row.scrollIntoView({ block: "center" });
+}
+
+async function stepMatch(step) {  // 1: an older match (its page read when it isn't here yet), -1: a newer one
+  const at = hv.at + step;
+  if (at < 0) return;
+  if (at >= hv.items.length && !await loadTalkEarlier()) return;
+  if (at >= hv.items.length) return;
+  hv.at = at;
+  drawTalk({ keep: true });
+  showMatch();
+}
+
+async function openFound(m) {  // a found message in its day: every channel, the pages back until it is here
+  clearTimeout(hv.timer);
+  Object.assign(hv, { q: "", all: false, date: m.when.slice(0, 10), off: new Set() });
+  hv.ui.search.value = "";
+  if (!await loadTalk()) return;
+  const same = (x) => x.when === m.when && x.role === m.role && x.text === m.text;
+  const seq = hv.seq;
+  for (let i = 0; i < TALK_DAY_PAGES && !hv.items.some(same); i += 1) if (!await loadTalkEarlier()) break;
+  if (seq !== hv.seq) return;
+  hv.found = hv.items.find(same) || null;
+  drawTalk({ keep: true });
+  const row = hv.found && talkRowAt(hv.items.indexOf(hv.found));
+  if (row) row.scrollIntoView({ block: "center" });
+}
+
+function setTalk(patch) { clearTimeout(hv.timer); Object.assign(hv, patch); drawTalkBar(); return loadTalk(); }
+
+function toggleTalkChannel(name) {  // one stays on
+  const off = new Set(hv.off);
+  if (!off.delete(name)) off.add(name);
+  if (off.size < Object.keys(TALK_CHANNELS).length) setTalk({ off });
+}
+
+function typeTalk(value) {  // a search starts from the newest message, whatever date was open
+  clearTimeout(hv.timer);
+  const q = value.trim();
+  if (q === hv.q) return;
+  hv.timer = setTimeout(() => setTalk({ q, date: "", all: q ? hv.all : false }), TALK_PAUSE_MS);
+}
+
+function talkFrame() {
+  const search = el("input", { class: "input", lang: "uk", maxlength: "200", value: hv.q, placeholder: t("history.search"),
+    "aria-label": t("history.searchLabel"), oninput: (ev) => typeTalk(ev.target.value),
+    onkeydown: (ev) => { if (ev.key === "Enter" && hv.q && ev.target.value.trim() === hv.q) { ev.preventDefault(); stepMatch(ev.shiftKey ? -1 : 1); } } });
+  const chips = Object.keys(TALK_CHANNELS).map((c) => el("button", { class: "log-chip tk-ch", type: "button", "data-channel": c,
+    title: c === "other" ? t("history.otherTitle") : null, onclick: () => toggleTalkChannel(c) }, icon(TALK_ICONS[c], 13),
+    c === "other" ? t("history.other") : channelLabel(c)));
+  const date = el("input", { class: "input mono", type: "date", "aria-label": t("history.jumpTo"),
+                             onchange: (ev) => { hv.ui.search.value = ""; setTalk({ date: ev.target.value, q: "", all: false }); } });
+  const newest = el("button", { class: "btn btn-ghost", type: "button", onclick: () => setTalk({ date: "" }) }, t("history.newest"));
+  const again = el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"),
+                               onclick: () => loadTalk() }, icon("arrows-clockwise", 13));
+  const counter = el("div", { class: "tk-count", role: "status" });
+  const list = el("div", { class: "tk-list" }, loadingState(t("nav.views.history"), hv.instance));
+  const pane = el("div", { class: "tk-pane" }, list);
+  hv.ui = { search, chips, date, newest, counter, list, pane };
+  $("#talk").replaceChildren(el("div", { class: "tk-bar" },
+    el("div", { class: "log-search tk-search" }, icon("magnifying-glass", 14), search), counter,
+    el("div", { class: "tk-chips", role: "group", "aria-label": t("history.channelsLabel") }, chips),
+    el("div", { class: "tk-jump" }, newest, el("label", {}, icon("calendar-blank", 14), t("history.jumpTo"), date), again)), pane);
+  drawTalkBar();
+}
+
+async function renderTalk() {
+  clearTimeout(hv.timer);
+  if (hv.instance !== state.instance) { dropThumbs(); Object.assign(hv, { instance: state.instance, date: "" }); }
+  Object.assign(hv, { items: [], next: null, search: null, phase: "loading" });
+  talkFrame();
+  await loadTalk();
+}
+
+function openTalk(name) {  // the Overview's "Open the conversation": that instance's newest messages, no filter
+  Object.assign(hv, { q: "", all: false, date: "", off: new Set() });
+  setInstance(name);
+  go("history");
 }
 
 // --- the Schedule view (v5.5 LUMI-365, design/v5/handoff/prototype/Schedule.dc.html) ----------------------------------

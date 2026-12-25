@@ -3751,7 +3751,7 @@ def _state_eval(tmp_path, body):
     import json
 
     js = _js()
-    section = js[js.index("// --- the State view (v5.7"):js.index("// --- the Schedule view")]
+    section = js[js.index("// --- the State view (v5.7"):js.index("// --- the History view")]
     script = (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
               + f"\nconst STRINGS = {json.dumps(_strings())};\nconst A = {json.dumps(_her_answers(tmp_path))};\n" + """
 const state = { view: "state", instance: "prod", agent: "lili", instances: ["prod", "dev"] };
@@ -3864,8 +3864,8 @@ def test_v5_7_the_overviews_agent_card_has_her_mood_and_last_reply_per_instance(
 """)
     prod, dev = got["her"]
     assert prod == ("Mood of the day Тиха зосередженість. Last reply 🥰 tender intensity 0.6 · 14:55 · window "
-                    "Перший рядок. Другий абзац.")
-    assert dev == "Mood of the day Today’s state isn’t ready yet."
+                    "Перший рядок. Другий абзац. Open the conversation")
+    assert dev == "Mood of the day Today’s state isn’t ready yet. Open the conversation"
     assert got["bare"] == got["down"] == got["old"] == []
 
 
@@ -3910,4 +3910,214 @@ def test_v5_7_the_state_view_is_the_first_of_her_group_and_refreshes_with_the_pa
     assert agent.index("nav.groups.her") < agent.index('id: "state"') < agent.index("nav.groups.howSheRuns")
     assert '"state"].includes(state.view)) refresh()' in js
     assert '<section id="state"' in (STATIC / "index.html").read_text(encoding="utf-8")
+
+
+# --- v5.7 LUMI-375: the History view, over the pages of a real server ---------------------------------------------------
+
+
+TALK_DOM = """
+N.prototype.removeAttribute = function (k) { delete this.attrs[k]; };
+Object.defineProperty(N.prototype, "value", { get() { return this.typed ?? this.attrs.value ?? ""; }, set(v) { this.typed = v; } });
+Object.defineProperty(N.prototype, "dataset", { get() { return Object.fromEntries(Object.entries(this.attrs)
+  .filter(([k]) => k.startsWith("data-")).map(([k, v]) => [k.slice(5), v])); } });
+Object.assign(N.prototype, { scrollTop: 0, scrollHeight: 1000, scrollIntoView(o) { scrolls.push([this.className, words(this).slice(0, 40), o.block]); } });
+"""
+
+
+def _talk_eval(tmp_path, body, *, page=4):
+    """The History view in node: ``A`` holds the panel's real answers by their query (prod: ``lili_server``'s
+    conversation, read ``page`` messages at a time), ``calls`` the queries asked, ``GATE`` holds the answers back."""
+    import json
+    from urllib.parse import urlencode
+
+    from fastapi.testclient import TestClient
+
+    from tests._admin_world import AUTH, build_world, lili_server
+
+    app, _cfg, _runner, servers, _health = build_world(tmp_path)
+    client = TestClient(app)
+    servers.apps["prod"] = lili_server(tmp_path, "prod")
+    answers = {}
+
+    def ask(name="prod", **query):
+        params = [(k, x) for k, v in query.items() for x in (v if isinstance(v, list) else [v])]
+        key = f"/api/agents/lili/{name}/history?" + "&".join(f"{k}={v}" for k, v in params)
+        r = client.get(f"/api/agents/lili/{name}/history?{urlencode(params)}", headers=AUTH)
+        assert r.status_code == 200, r.text
+        answers[key] = r.json()
+        return r.json()["page"]
+
+    def whole(**query):  # every page of a question
+        got = ask(limit=page, **query)
+        while got and got["next"]:
+            rest = {k: v for k, v in query.items() if k != "date"}
+            got = ask(limit=page, before=got["next"], **rest)
+
+    for query in ({}, {"date": "2026-11-09"}, {"q": "птах"}, {"q": "птах", "all": "true"}, {"q": "кит"}, {"q": "кит", "all": "true"},
+                  {"channel": ["telegram", "tui", "cli", "api", "none"]}, {"channel": ["cli", "api", "none"]}):
+        whole(**query)
+    ask("dev", limit=page)
+    js = _js()
+    section = js[js.index("// --- the History view (v5.7"):js.index("// --- the Schedule view")]
+    for old, new in (("const TALK_PAGE = 60;", f"const TALK_PAGE = {page};"), ("const TALK_PAUSE_MS = 350;", "const TALK_PAUSE_MS = 5;")):
+        assert old in section
+        section = section.replace(old, new)
+    script = (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
+              + f"\nconst STRINGS = {json.dumps(_strings())};\nconst A = {json.dumps(answers)};\n" + """
+const state = { view: "history", instance: "prod", agent: "lili", token: "TOKEN-XYZ-123", instances: ["prod", "dev"] };
+const SECTION = new N("section"), calls = [], toasts = [], scrolls = [], fetched = [], went = [];
+const $ = (sel) => sel === "#talk" ? SECTION : null;
+const pad2 = (n) => String(n).padStart(2, "0"), clock = (d) => d.toTimeString().slice(0, 8);
+const count = (n) => n == null ? "—" : String(n), agentName = () => "Lili";
+const showToast = (m, tone) => toasts.push([m, tone]), retryNow = () => {}, loadingState = () => el("div", { class: "state-loading" });
+const setInstance = (n) => { state.instance = n; }, go = (v) => went.push([v, state.instance]);
+const fetch = async (url, o) => { fetched.push([url, o.headers.Authorization]); return { ok: !url.includes("none"), blob: async () => "BLOB" }; };
+URL.createObjectURL = (b) => `blob:${b}`; URL.revokeObjectURL = (u) => fetched.push(["revoked", u]);
+let GATE = null;
+const api = async (path) => {
+  const key = decodeURIComponent(path.replace(/\\+/g, " "));
+  calls.push(key.split("?")[1]);
+  if (GATE) await GATE;
+  if (!(key in A)) throw new Error(`unexpected ${key}`);
+  return structuredClone(A[key]);
+};
+const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
+""" + TALK_DOM + _view_helpers("t", "el", "plural", "emptyState", "errorState", "markParts", "isoLocal") + _her_shared() + section + """
+const all = (n = SECTION) => n.all();
+const byClass = (c, n) => all(n).filter((x) => (x.className || x.attrs.class || "").split(" ").includes(c));
+const texts = (c, n) => byClass(c, n).map(words);
+const button = (text) => all().find((n) => n.tag === "button" && words(n).startsWith(text));
+const wait = (n = 20) => new Promise((r) => setTimeout(r, n));
+const rows = () => byClass("tk-row").map((r) => words(byClass("text", r)[0]));
+const list = () => byClass("tk-list")[0].children.filter((n) => n instanceof N).map((n) => n.className.split(" ")[0]);
+const out = {};
+(async () => {
+""" + body + """
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})().catch((e) => { console.error(e); process.exit(1); });
+""")
+    return _node_eval(script)
+
+
+def test_v5_7_the_history_pages_back_to_the_beginning_with_the_place_kept(tmp_path):
+    got = _talk_eval(tmp_path, """
+  await renderTalk(); await wait();
+  Object.assign(out, { asked: [...calls], rows: rows(), list: list(), more: words(button("Load earlier")), end: hv.ui.pane.scrollTop,
+    pic: texts("tk-pic"), img: all().filter((n) => n.tag === "img").map((n) => n.attrs.src), thumbs: fetched.map((x) => x), html: all().some((n) => "innerHTML" in n.attrs) });
+  hv.ui.pane.scrollTop = 30; Object.defineProperty(hv.ui.pane, "scrollHeight", { get: () => rows().length * 250 });
+  await button("Load earlier").on.click(); out.place = hv.ui.pane.scrollTop;  // four more rows of 250 px stand above
+  await button("Load earlier").on.click();
+  Object.assign(out, { days: texts("tk-day"), full: rows().length, whole: list(), gone: !button("Load earlier"), again: fetched.length,
+    own: words(byClass("tk-row").find((r) => words(r).includes("дощ"))), first: words(byClass("tk-row")[0]) });
+""")
+    assert got["asked"] == ["limit=4"]
+    assert got["rows"] == ["Покажи, що намалювала.", "Ось — сіре небо і одне жовте вікно.", "Як пройшов твій день?", "Тихо. Я думала про тебе."]
+    assert got["list"] == ["btn", "tk-day", "tk-row", "tk-row", "tk-row", "tk-row"]
+    assert got["more"] == "Load earlier · 2026-11-09" and got["end"] == 1000  # opened at the newest
+    assert got["pic"] == ["art/window.png"] and got["img"] == ["blob:BLOB"] and got["html"] is False
+    assert got["thumbs"] == [["/api/agents/lili/prod/thumb?path=art%2Fwindow.png", "Bearer TOKEN-XYZ-123"]]
+    assert got["place"] == 1030 and got["again"] == 1  # the same message stays on the screen; no second fetch
+    assert got["days"] == ["Sunday · 2026-11-08", "Monday · 2026-11-09", "Tuesday · 2026-11-10"]
+    assert got["full"] == 9 and got["gone"] is True
+    assert got["whole"].count("tk-ledger") == 1 and got["whole"].index("tk-ledger") == 5  # after her own line of 11-09
+    assert got["own"] == "15:00 Lili 😏 playful · she spoke first Я тут подумала про дощ…"
+    assert got["first"] == "15:00 Owner window Добраніч, Лілі."
+
+
+def test_v5_7_a_replys_tools_are_folded_and_the_failed_ones_named(tmp_path):
+    got = _talk_eval(tmp_path, """
+  await renderTalk(); await loadTalkEarlier();
+  const chip = () => byClass("tk-chip")[0];
+  out.sum = words(chip()); out.folded = texts("tk-table"); chip().on.click();
+  Object.assign(out, { rows: byClass("tk-table")[0].children.map((r) => [r.className, words(r)]), open: chip().attrs["aria-expanded"] });
+  chip().on.click(); out.shut = byClass("tk-table").length;
+  out.one = toolsSummary([{ tool: "journal_read", outcome: "ok" }]); out.same = toolsSummary([{ tool: "a", outcome: "ok" }, { tool: "a", outcome: "refused" }]);
+""")
+    assert got["sum"] == "5 tools · 4 kinds · 2 failed" and got["folded"] == []
+    assert got["rows"][0] == ["row", "news_search query=news_search ok 412 ms"]
+    assert got["rows"][1] == ["row bad", "web_lookup query=web_lookup TimeoutError 15.0 s"]
+    assert [r[0] for r in got["rows"]] == ["row", "row bad", "row", "row bad", "row"]
+    assert got["open"] == "true" and got["shut"] == 0
+    assert got["one"] == {"text": "1 tool · journal_read", "failed": 0} and got["same"] == {"text": "2 tools · a", "failed": 1}
+
+
+def test_v5_7_the_search_counts_walks_the_matches_and_opens_a_found_day(tmp_path):
+    got = _talk_eval(tmp_path, """
+  await renderTalk();
+  hv.ui.search.value = "пта"; hv.ui.search.on.input({ target: hv.ui.search }); hv.ui.search.value = "птах";
+  hv.ui.search.on.input({ target: hv.ui.search }); await wait();
+  Object.assign(out, { asked: calls.slice(1), count: words(hv.ui.counter), marks: all().filter((n) => n.tag === "mark").map(words),
+    now: texts("now").map((x) => x.slice(0, 30)), foot: texts("tk-ledger") });
+  await stepMatch(1); out.second = [words(hv.ui.counter), texts("now")[0].slice(0, 11), scrolls.at(-1)[2]];
+  await stepMatch(1); out.last = words(hv.ui.counter);  // no older one: it stays
+  hv.ui.search.on.keydown({ key: "Enter", shiftKey: true, target: hv.ui.search, preventDefault() {} }); await wait(); out.back = words(hv.ui.counter);
+  await stepMatch(1); scrolls.length = 0;
+  await button("Open its day").on.click(); await wait();
+  Object.assign(out, { q: hv.q, date: hv.date, day: calls.at(-1), found: texts("now").map((x) => x.slice(0, 60)), scrolled: scrolls.at(-1).slice(2),
+    newest: hv.ui.newest.hidden, box: hv.ui.search.value });
+  await hv.ui.newest.on.click(); out.home = [calls.at(-1), hv.ui.newest.hidden];
+""")
+    assert got["asked"] == ["limit=4&q=птах"]  # one question once the typing paused
+    assert got["count"] == "2 matches · 1 of 2" and got["marks"] == ["птах", "Птах"]
+    assert got["now"][0].startswith("15:40 Lili") and got["foot"] == ["These are the last 30 days. Search all time"]
+    assert got["second"] == ["2 matches · 2 of 2", "15:40 Owner", "center"] and got["last"] == "2 matches · 2 of 2"
+    assert got["back"] == "2 matches · 1 of 2"
+    assert (got["q"], got["date"], got["box"]) == ("", "2026-11-09", "") and got["day"].startswith("limit=4&date=2026-11-09")
+    assert got["found"] == ["15:40 Owner TUI Знайди, що пишуть про птахів."] and got["scrolled"] == ["center"]
+    assert got["newest"] is False and got["home"] == ["limit=4", True]
+
+
+def test_v5_7_nothing_found_says_what_was_searched_and_offers_all_time(tmp_path):
+    got = _talk_eval(tmp_path, """
+  await renderTalk(); await setTalk({ q: "кит" });
+  Object.assign(out, { none: texts("tk-none")[0], count: words(hv.ui.counter) });
+  await button("Search all time").on.click(); out.all = [calls.at(-1), texts("tk-none")[0], !button("Search all time")];
+  await button("Clear search").on.click(); out.cleared = [calls.at(-1), rows().length, hv.all];
+""")
+    assert got["none"] == "Nothing matches «кит» Searched 30 days, 9 messages, all channels. Clear search Search all time"
+    assert got["count"] == "no matches"
+    assert got["all"] == ["limit=4&q=кит&all=true", "Nothing matches «кит» Searched all time, 9 messages, all channels. Clear search", True]
+    assert got["cleared"] == ["limit=4", 4, False]
+
+
+def test_v5_7_the_channels_filter_one_stays_on_and_a_date_opens_from_its_beginning(tmp_path):
+    got = _talk_eval(tmp_path, """
+  await renderTalk();
+  const chip = (c) => hv.ui.chips.find((b) => b.dataset.channel === c);
+  chip("window").on.click(); await wait(); out.noWindow = [calls.at(-1), rows(), chip("window").attrs["aria-pressed"], chip("tui").attrs["aria-pressed"]];
+  Object.assign(hv, { off: new Set(["window", "telegram", "tui"]) }); await loadTalk(); out.other = [calls.at(-1), rows()];
+  const n = calls.length; chip("other").on.click(); await wait(); out.stays = calls.length === n && !hv.off.has("other");
+  hv.off = new Set(); scrolls.length = 0;
+  hv.ui.date.on.change({ target: { value: "2026-11-09" } }); await wait(); out.date = [calls.at(-1), rows(), scrolls.at(-1)];
+""")
+    assert got["noWindow"][0] == "limit=4&channel=telegram&channel=tui&channel=cli&channel=api&channel=none"
+    assert got["noWindow"][1][-1] == "Ось — сіре небо і одне жовте вікно." and got["noWindow"][2:] == ["false", "true"]
+    assert got["other"] == ["limit=4&channel=cli&channel=api&channel=none", ["Я тут подумала про дощ…"]] and got["stays"] is True
+    assert got["date"][0] == "limit=4&date=2026-11-09" and got["date"][1][-1].startswith("Знайшла кілька речей.")
+    assert got["date"][2] == ["tk-day", "Monday · 2026-11-09", "start"]
+
+
+def test_v5_7_a_late_answer_never_replaces_the_page_on_the_screen(tmp_path):
+    got = _talk_eval(tmp_path, """
+  await renderTalk(); const page = rows();
+  let open; GATE = new Promise((r) => { open = r; });
+  const older = loadTalkEarlier(), twice = await loadTalkEarlier();  // the second click while the first is on its way
+  const asked = calls.length;
+  GATE = null; const search = setTalk({ q: "птах" }); await search; out.search = rows().length;
+  open(); await older; out.after = [rows().length, hv.q, twice, asked];  // the older page belonged to the old question
+  GATE = new Promise((r) => { open = r; });
+  const first = setTalk({ q: "" }); state.instance = "dev"; GATE = null; await renderTalk();
+  out.dev = words(SECTION).includes("dev’s server is older than v5.7"); open(); await first;
+  Object.assign(out, { kept: rows().length, inst: hv.instance, revoked: fetched.some((x) => x[0] === "revoked"), toasts });
+  A["/api/agents/lili/dev/history?limit=4"] = { instance: "dev", old: false, error: "unreachable", page: null };
+  await loadTalk(); out.down = words(byClass("tk-list")[0]);
+  A["/api/agents/lili/dev/history?limit=4"].error = null; A["/api/agents/lili/dev/history?limit=4"].page = { items: [], next: null, next_day: null, search: null, tools_from: null };
+  await loadTalk(); out.empty = words(byClass("tk-list")[0]);
+  openTalk("prod"); out.went = went;
+""")
+    assert got["search"] == 2 and got["after"] == [2, "птах", False, 2]
+    assert got["dev"] is True and got["kept"] == 0 and got["inst"] == "dev" and got["revoked"] is True and got["toasts"] == []
+    assert "dev’s server didn’t answer: unreachable" in got["down"] and got["empty"].startswith("No messages yet Nothing has been said on dev.")
+    assert got["went"] == [["history", "prod"]]
 

@@ -492,6 +492,13 @@ refused — preview again.
   and its confirmation names them (dev asks too). The newest 200 entries are kept.
 - **Schedule & models** — the instance's `schedule:` / `models:` sections of `settings.yaml`, edited as YAML, with the
   merged result (the authored rows / profiles of the panel's image plus the instance's changes) beside them.
+- **State** (v5.7) — her day on one instance, what the window's State shows at the same moment: the mood of the day with
+  the time it was made, its theme and the full reading; her last reply; the biorhythms and the hormonal cycle; the
+  closeness. Reading it never makes the mood. The Overview's agent card has the mood and the last reply of both.
+- **History** (v5.7) — the conversation of one instance, the newest at the bottom: "Load earlier" back to the beginning,
+  the channels (window, Telegram, TUI, other), "Jump to" a date, her emotion and move, the pictures, and the tools a
+  reply used (the ledger keeps ten days). The search looks for a part of a word in the last 30 days, or in all time on
+  request; "Open its day" shows a found message in its place. Read-only, and an instance older than v5.7 says so.
 - **Texts** (v5.6) — twelve of her authored texts (the canon, the inner voice, the closeness levels, the seeds …), an
   instance's own copy of each: edited with a live check, saved as a plan with its diff and restart, reset to the
   release, copied to prod, downloaded as a patch for the repository. The copies are in
