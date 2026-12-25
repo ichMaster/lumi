@@ -91,7 +91,8 @@ class FakeServers:
         if name in self.apps:  # v5.7: the real server app answers
             r = self.apps[name].get(url.split("/", 3)[3], headers=headers)
             return r.status_code, r.json(), 10.0
-        if any(r in url for r in ("/v1/history", "/v1/today", "/v1/summaries", "/v1/facts")):  # an older server
+        if any(r in url for r in ("/v1/history", "/v1/today", "/v1/summaries", "/v1/facts", "/v1/thoughts", "/v1/images",
+                                  "/v1/journal", "/v1/files")):  # an older server
             return 404, {"detail": "Not Found"}, 10.0
         if url.endswith("/v1/state"):
             if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
@@ -113,14 +114,16 @@ class FakeServers:
             return (200, {"prompt": self.prompts[name]}, 10.0) if name in self.prompts else (404, None, 10.0)
         return 200, {"ok": True, "env": name, "version": "2.10.0"}, 15.0
 
-    def raw(self, url: str, headers: dict):
+    def raw(self, url: str, headers: dict, *, timeout: float = 5.0, limit: int = hl.THUMB_MAX_BYTES):
         """v5.7 (LUMI-373): a picture's bytes (``admin.health.urllib_raw``) from the instance's real server."""
         self.urls.append(url)
         name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
         if name in self.down or name not in self.apps:
             return 0 if name in self.down else 404, b"", ""
         r = self.apps[name].get(url.split("/", 3)[3], headers=headers)
-        return (200, r.content, r.headers["content-type"]) if r.status_code == 200 else (r.status_code, b"", "")
+        if r.status_code != 200 or len(r.content) > limit:
+            return 0 if r.status_code == 200 else r.status_code, b"", ""
+        return 200, r.content, r.headers["content-type"]
 
     def post(self, url: str, headers: dict, body: dict | None = None, timeout: float = 90.0):
         """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure); v5.5: ``POST
@@ -231,6 +234,61 @@ def her_room(home: Path):
     return space
 
 
+HER_THOUGHTS = (("2026-11-08T09:10", "think", "Ранок пахне кавою.", "calm", ("mood", "context"), False),
+                ("2026-11-09T22:40", "wonder", "Чому птахи не губляться?", "thoughtful", ("last_thoughts",), False),
+                ("2026-11-10T08:00", "brief", "Уранці новини тихі.", "serious", ("context",), True),
+                ("2026-11-10T12:15", "think", "<b>Дощ</b> знову тут.", "tender", ("mood", "closeness"), True),
+                ("2026-11-10T14:30", "think", "Хочу намалювати вікно.", "playful", (), False))
+HER_JOURNAL = {
+    "2026-11-10": "# 2026-11-10\n\n> **Настрій:** Тиха зосередженість.\n> **Біоритми:** фізичний +0.52 (rising) · емоційний +1.00 "
+                  "(high) · інтелектуальний -0.31 (falling)\n> **Прогноз:** Повільний день.\n\n## 08:30\n\nДощ. [файл](../x.md)\n\n"
+                  "## 14:05\n\nБачила **птахів** — https://birds.org/x.\n",
+    "2026-11-08": "# 8 листопада\n\nДень без штампа.\n", "2026-10-31": "# 2026-10-31\n\n## 21:00\n\nВечір.\n"}
+HER_NOTE = ("# Дощ\n\nПро [птахів](birds.md#далі), [вікно](../art/window.png), [чуже](../../secret.md).\n\n![Вікно](../art/window.png)\n\n"
+            "## Думки\n\nhttps://rain.org/a <b>x</b>\n\n## Ще\n\nтекст\n\n## Кінець\n\n- раз\n- два\n")
+
+
+def her_things(root: Path, name: str, home: Path, repo) -> None:
+    """v5.9 (LUMI-383): her thoughts, three journal days, a sandbox with notes, pictures and a trash — and, in the panel's
+    copy of the instance's data, the ledger lines that say how two of the pictures were made and that she sent one."""
+    import os
+
+    from PIL import Image
+
+    from core.repository import Thought
+
+    files, journal, data = home / "files" / "owner", home / "journal" / "owner", root / name / "data"
+    for when, kind, text, emotion, seeds, spoken in HER_THOUGHTS:
+        repo.add_thought(Thought(when=when, kind=kind, text=text, emotion=emotion, seeds=seeds, user_id="owner", spoken=spoken))
+    journal.mkdir(parents=True)
+    for day, text in HER_JOURNAL.items():
+        (journal / f"{day}.md").write_text(text, encoding="utf-8")
+    (files / "notes").mkdir()
+    for path, text in (("notes/дощ.md", HER_NOTE), ("notes/birds.md", "# Птахи\n\n## Далі\n\nвони летять\n"),
+                       ("plan.json", '{"a": 1}\n'), ("readme.txt", "рядок один\nрядок два\n")):
+        (files / path).write_text(text, encoding="utf-8")
+    made = {"art/window.png": NOW - timedelta(minutes=21), "art/night.png": NOW - timedelta(days=2),
+            "art/june.png": NOW - timedelta(days=150), ".trash/2026-11-09/lost.png": NOW - timedelta(days=3)}
+    for n, (path, when) in enumerate(made.items()):
+        (files / path).parent.mkdir(parents=True, exist_ok=True)
+        if path != "art/window.png":
+            Image.new("RGB", (40 + n, 30), (90, 90, 60 * n)).save(files / path)
+        os.utime(files / path, (when.timestamp(), when.timestamp()))
+    (home / "actions.jsonl").write_text(json.dumps({"ts": "2026-11-09T10:00:00+02:00", "action": "trash", "path": "art/lost.png",
+                                                    "to": ".trash/2026-11-09/lost.png", "size": 1, "client": "w"}) + "\n")
+
+    def row(when, **rest) -> str:
+        return json.dumps({"ts": when.isoformat(), **rest}, ensure_ascii=False) + "\n"
+
+    first = NOW - timedelta(days=4)
+    (data / "media-ledger.jsonl").write_text(
+        row(first, service="tts", provider="elevenlabs", model="eleven_v3", outcome="ok")
+        + row(made["art/window.png"] - timedelta(seconds=1), service="image", provider="google", model="gemini-2.5-flash-image",
+              outcome="ok", origin="turn", channel="telegram", units={"images": 1}))
+    (data / "tools.jsonl").write_text(
+        row(NOW - timedelta(minutes=19), tool="send_image", outcome="ok", ms=9, input="path=art/window.png caption=Ось, дивись"))
+
+
 def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood: bool = True):
     """v5.7 (LUMI-373): a real server app over a fixture conversation — the ``TestClient`` to put into
     ``FakeServers.apps[name]``. ``turns``: ``{ago (minutes before NOW), asked, reply, …}``, oldest first; the defaults are
@@ -254,7 +312,7 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
     core = Core(llm=MockLLMClient(reading), repository=repo, canon="C", model="m", clock=lambda: NOW, mood_enabled=mood,
                 natal="Народження: 14.03.2001\nЦикл: день 1 — 25.05.2026, довжина 28 днів.", biorhythms_enabled=True,
                 cycle_enabled=True, theme_descriptions={"quiet-collapse": "вигорання"},
-                files_dir=home / "files", tools_ledger_path=home / "tools.jsonl", facts_enabled=True, facts_core_max=2)
+                files_dir=home / "files", journal_dir=home / "journal", tools_ledger_path=home / "tools.jsonl", facts_enabled=True, facts_core_max=2)
     calls = [("news_search", "ok", 412), ("web_lookup", "error:TimeoutError", 15000), ("web_lookup", "ok", 3940),
              ("wiki_search", "not_found", 220), ("journal_write", "ok", 31)]
     turns = turns if turns is not None else [
@@ -280,8 +338,9 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
     (home / "tools.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     core.ensure_mood()
     remember(repo, session.id)
+    her_things(root, name, home, repo)
     core.attach_space(her_room(home))
-    return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.8.0",
+    return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.9.0",
                                  thumbs_dir=home / "thumbs", actions_log=home / "actions.jsonl"))
 
 

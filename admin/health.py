@@ -333,8 +333,8 @@ def evaluate(f: Facts) -> list[CheckResult]:
 
 HTTP_MAX_BYTES = 8_000_000  # v5.6: her prompt is up to 1 MB of text, more as JSON; v5.7: a page of 100 long messages
 REFUSAL_MAX_BYTES = 10_000  # v5.7: a refusal's body (its "detail" line)
-PICTURE_MAX_BYTES = 1_000_000  # v5.7: a thumbnail
-PICTURE_TYPES = ("image/jpeg", "image/png")
+THUMB_MAX_BYTES = 1_000_000  # v5.7: a thumbnail
+PICTURE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")  # what a server gives as a picture
 
 
 def _json_or_none(body: bytes) -> Any:
@@ -361,19 +361,19 @@ def urllib_http(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, 
     return status, _json_or_none(body), (time.monotonic() - start) * 1000
 
 
-def urllib_raw(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, bytes, str]:
-    """v5.7: a GET of a picture → ``(status, bytes, media type)``; any failure, another type or one over 1 MB → no
-    bytes (status 0 when nothing usable came)."""
+def urllib_raw(url: str, headers: dict, *, timeout: float = 5.0, limit: int = THUMB_MAX_BYTES) -> tuple[int, bytes, str]:
+    """v5.7: a GET of a picture → ``(status, bytes, media type)``; any failure, another type or one over ``limit`` bytes
+    (v5.9: a whole picture is larger than a thumbnail) → no bytes (status 0 when nothing usable came)."""
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
             media = resp.headers.get_content_type()
-            data = resp.read(PICTURE_MAX_BYTES + 1)
+            data = resp.read(limit + 1)
     except urllib.error.HTTPError as exc:
         exc.close()
         return exc.code, b"", ""
     except (OSError, ValueError):
         return 0, b"", ""
-    return (200, data, media) if media in PICTURE_TYPES and len(data) <= PICTURE_MAX_BYTES else (0, b"", "")
+    return (200, data, media) if media in PICTURE_TYPES and len(data) <= limit else (0, b"", "")
 
 
 def urllib_post(url: str, headers: dict, *, timeout: float = 90.0, body: Any = None) -> tuple[int, Any, float]:

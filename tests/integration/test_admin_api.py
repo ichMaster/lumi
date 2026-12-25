@@ -1479,7 +1479,7 @@ def test_v5_8_a_correction_is_one_audit_entry_with_both_texts(her_world, tmp_pat
         ("fact obsolete", {"text": "живе з котом", "confidence": 0.7}),
         ("fact restored", {"text": "живе з котом", "confidence": 0.7}))]
     lines = (tmp_path / "server-prod" / "actions.jsonl").read_text(encoding="utf-8")
-    assert len(lines.splitlines()) == 6 and "гітарі" not in lines and '"client": "admin"' in lines
+    assert lines.count('"action": "fact-') == 6 and "гітарі" not in lines and '"client": "admin"' in lines
     kept = client.get("/api/agents/lili/prod/facts?obsolete=true", headers=AUTH).json()["page"]["items"]
     assert {"працює вночі", "працює вранці"} <= {f["text"] for f in kept if f["obsolete"]}
 
@@ -1582,3 +1582,90 @@ def test_v5_8_a_posts_refusal_keeps_its_line():
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- v5.9 LUMI-383: her thoughts, pictures, journal and files through the panel — over a real server -----------------
+
+
+def _her(client, view, name="prod", **params):
+    return client.get(f"/api/agents/lili/{name}/{view}", params=params, headers=AUTH)
+
+
+def test_v5_9_the_four_views_read_the_servers_own_answers(her_world):
+    from tests._admin_world import HER_JOURNAL, HER_NOTE, all_secret_values
+
+    client, servers = her_world
+    page = _her(client, "thoughts", kind=["think", "brief"], spoken="true", limit=1).json()["page"]
+    assert [(i["when"], i["kind"], i["seeds"]) for i in page["items"]] == [("2026-11-10T12:15", "think", ["mood", "closeness"])]
+    assert page["stats"]["total"] == 2 and page["kind_counts"] == {"think": 3, "wonder": 1, "brief": 1} and page["next"]
+    older = _her(client, "thoughts", kind=["think", "brief"], spoken="true", limit=1, before=page["next"]).json()["page"]
+    assert [i["kind"] for i in older["items"]] == ["brief"] and older["next"] is None
+    assert [i["when"][:10] for i in _her(client, "thoughts", date="2026-11-09").json()["page"]["items"]] == ["2026-11-09", "2026-11-08"]
+    days = _her(client, "journal").json()["page"]["days"]
+    assert [(d["date"], d["mood"]) for d in days] == [("2026-11-10", "Тиха зосередженість."), ("2026-11-08", None), ("2026-10-31", None)]
+    day = _her(client, "journal/2026-11-10").json()["page"]
+    assert day["stamp"]["forecast"] == "Повільний день." and day["markdown"] == HER_JOURNAL["2026-11-10"]
+    assert [(e["name"], e["kind"]) for e in _her(client, "files").json()["page"]["entries"] if not e["name"].startswith(".")] == [
+        ("art", "dir"), ("notes", "dir"), ("plan.json", "file"), ("readme.txt", "file")]
+    assert _her(client, "files/text", path="notes/дощ.md").json()["page"]["text"] == HER_NOTE
+    raw = _her(client, "files/raw", path="art/window.png")
+    assert raw.status_code == 200 and raw.headers["content-type"] == "image/png" and raw.content.startswith(b"\x89PNG")
+    assert raw.headers["x-content-type-options"] == "nosniff" and raw.headers["cache-control"] == "no-store"
+    assert servers.posts == [] and not any(s in raw.text for s in all_secret_values())
+
+
+def test_v5_9_a_picture_says_how_it_was_made_as_far_as_it_is_recorded(her_world):
+    client, _servers = her_world
+    page = _her(client, "images").json()["page"]
+    assert page["recorded_from"] == "2026-11-06T15:00:00+02:00" and page["total"] == 3
+    got = {i["path"]: (i["made"], i["sent"], i["recorded"]) for i in page["items"]}
+    assert got["art/window.png"] == ({"model": "gemini-2.5-flash-image", "origin": "turn", "channel": "telegram"}, ["2026-11-10T14:41:00+02:00"], True)
+    assert got["art/night.png"] == (None, [], True) and got["art/june.png"] == (None, [], False)
+    trash = _her(client, "images", trash="true").json()["page"]
+    assert [(i["path"], i["from"], i["trashed"]) for i in trash["items"]] == [(".trash/2026-11-09/lost.png", "art/lost.png", "2026-11-09T10:00:00+02:00")]
+    assert _her(client, "images", folder="notes").json()["page"]["items"] == []
+
+
+def test_v5_9_a_thing_that_isnt_there_an_older_server_and_no_answer_are_three_answers(her_world):
+    client, servers = her_world
+    for view, params, status, line in (
+            ("journal/2026-01-01", {}, 404, "2026-01-01"), ("journal/soon", {}, 422, "YYYY-MM-DD"), ("files", {"path": "nope"}, 404, "nope"),
+            ("files", {"path": "../.."}, 422, ""), ("files/text", {"path": "art/window.png"}, 415, "art/window.png"),
+            ("thoughts", {"limit": 0}, 422, ""), ("images", {"before": "%%"}, 422, ""), ("thoughts", {"spoken": "maybe"}, 422, "")):
+        r = _her(client, view, **params)
+        assert r.status_code == status and line in r.json()["detail"], (view, params, r.text)
+    for path, status in (("readme.txt", 415), ("art/none.png", 404), ("../x.png", 400)):
+        r = _her(client, "files/raw", path=path)
+        assert r.status_code == status and r.json()["detail"] == "prod gave no picture"
+    for view in ("thoughts", "images", "journal", "journal/2026-11-10", "files", "files/text"):
+        assert _her(client, view, "dev", path="a.md").json() == {"instance": "dev", "old": True, "error": None, "page": None}, view
+    servers.down.add("dev")
+    assert _her(client, "journal", "dev").json()["error"] == "unreachable" and _her(client, "files/raw", "dev", path="a.png").status_code == 502
+    for view in ("thoughts", "images", "journal", "files"):
+        assert _her(client, view, "nope").status_code == 404
+        assert client.get(f"/api/agents/lili/prod/{view}").status_code == 401
+
+
+def test_v5_9_a_view_that_is_off_or_not_the_owners_says_so_in_the_servers_words(her_world, monkeypatch):
+    import server.app as sa
+
+    client, _servers = her_world
+    monkeypatch.setattr(sa, "thoughts_served", lambda core: False)
+    assert (_her(client, "thoughts").status_code, _her(client, "thoughts").json()["detail"]) == (404, "thoughts are not served")
+    monkeypatch.setattr(sa, "may_read_journal", lambda user: False)
+    assert (_her(client, "journal").status_code, _her(client, "journal").json()["detail"]) == (403, "the journal is the owner's")
+
+
+def test_v5_9_nothing_is_written_by_the_four_views(her_world, tmp_path):
+    client, _servers = her_world
+
+    def snapshot():
+        kept = [p for top in ("server-prod", "prod", "dev") for p in (tmp_path / top).rglob("*") if p.is_file() and "thumbs" not in p.parts]
+        return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in kept}
+
+    before = snapshot()
+    for view, params in (("thoughts", {}), ("images", {}), ("images", {"trash": "true"}), ("journal", {}), ("journal/2026-11-10", {}),
+                         ("files", {"path": "notes"}), ("files/text", {"path": "notes/дощ.md"}), ("files/raw", {"path": "art/june.png"}),
+                         ("thumb", {"path": ".trash/2026-11-09/lost.png"})):
+        assert _her(client, view, **params).status_code == 200, view
+    assert snapshot() == before

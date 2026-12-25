@@ -16,10 +16,11 @@ from urllib.parse import urlencode
 from admin import readers as rd
 
 Http = Callable[[str, dict], tuple[int, Any, float]]  # admin.health.urllib_http: (status, json or None, ms)
-Raw = Callable[[str, dict], tuple[int, bytes, str]]  # admin.health.urllib_raw: (status, bytes, media type)
+Raw = Callable[..., tuple[int, bytes, str]]  # admin.health.urllib_raw: (url, headers, timeout=, limit=)
 Post = Callable[..., tuple[int, Any, float]]  # admin.health.urllib_post: (url, headers, timeout=, body=)
 Params = Sequence[tuple[str, str]]
 CLIENT_ID = "admin"  # what the instance's logs name the panel's writes by
+PICTURE_TIMEOUT_S = 20.0  # v5.9: a whole picture, up to 10 MB
 WRITE_TIMEOUT_S = 20.0  # the server waits up to 2 s for a turn to end, then writes one file
 
 
@@ -37,6 +38,11 @@ class Answer:
     def missing(self) -> bool:
         """The server answered that it has no such route or thing: an older version, or a feature that is off."""
         return self.status == 404
+
+    @property
+    def old(self) -> bool:
+        """v5.9: the server has no such route — its own 404 for a thing or a feature that is off carries a line."""
+        return self.missing and self.detail in (None, "Not Found")
 
 
 class InstanceClient:
@@ -72,10 +78,11 @@ class InstanceClient:
         return Answer(status, why=f"HTTP {status}" if status else "unreachable",
                       detail=detail if isinstance(detail, str) else None)
 
-    def picture(self, inst: rd.Instance, path: str, params: Params = ()) -> tuple[int, bytes, str]:
-        """``(200, bytes, media type)``; any other status with no bytes (0: no token or no answer)."""
+    def picture(self, inst: rd.Instance, path: str, params: Params = (), **bounds: Any) -> tuple[int, bytes, str]:
+        """``(200, bytes, media type)``; any other status with no bytes (0: no token or no answer). ``bounds``: ``timeout``
+        and ``limit`` of :func:`admin.health.urllib_raw` — a thumbnail's without them."""
         token = rd.server_token(inst)
         if not token:
             return 0, b"", ""
-        status, data, media = self._raw(self._url(inst, path, params), {"Authorization": f"Bearer {token}"})
+        status, data, media = self._raw(self._url(inst, path, params), {"Authorization": f"Bearer {token}"}, **bounds)
         return (status, data, media) if status == 200 and data else (0 if status == 200 else status, b"", "")

@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from http.client import HTTPException as DockerProtocolError
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
@@ -41,6 +41,7 @@ from admin import history as hs
 from admin import incidents as ic
 from admin import logs as lg
 from admin import models as md
+from admin import pictures as pc
 from admin import readers as rd
 from admin import rules as rl
 from admin import samples as sm
@@ -56,6 +57,7 @@ from core.authored import BY_PATH as TEXTS
 from core.authored import FOLDER as AUTHORED_FOLDER
 from core.authored import normalize
 from core.authored import tokens as text_tokens
+from core.browse import BROWSE_MAX_PICTURE
 from core.config import DEFAULT_SCHEDULE_PATH
 from core.schedule import in_zone, load_state, merged_rows, row_problems
 from core.scheduler import catch_up_occurrence
@@ -1195,12 +1197,15 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
 
     def owner_page(agent: str, instance: str, path: str, params: list[tuple[str, str]]) -> dict:
         """One page an instance's own route answers: ``{instance, old, error, page}``; a refused question → 422 with the
-        server's line."""
+        server's line; v5.9: so does what it doesn't give — 403, 404 (no such day or file, a feature that is off), 413,
+        415 —, and ``old`` is only a server without the route."""
         inst = agent_instance_or_404(agent, instance)[0]
         answer = owner_api.get(inst, path, params)
         if answer.status in (400, 422):
-            raise HTTPException(status_code=422, detail=answer.detail or "the server refused the question")
-        return scrub({"instance": inst.name, "old": answer.missing, "error": None if answer.missing else answer.why,
+            raise HTTPException(status_code=422, detail=redact_logs(answer.detail or "the server refused the question"))
+        if answer.status in (403, 404, 413, 415) and not answer.old:
+            raise HTTPException(status_code=answer.status, detail=redact_logs(answer.detail or answer.why))
+        return scrub({"instance": inst.name, "old": answer.old, "error": None if answer.old else answer.why,
                       "page": answer.body})
 
     @app.get("/api/agents/{agent}/{instance}/history", dependencies=guarded)
@@ -1216,13 +1221,64 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     @app.get("/api/agents/{agent}/{instance}/thumb", dependencies=guarded)
     def agent_thumb(agent: str, instance: str, path: str) -> Response:
         """A picture's 320 px thumbnail from the instance's sandbox (``GET /v1/images/thumb``)."""
+        return owner_picture(agent, instance, "/v1/images/thumb", path)
+
+    def owner_picture(agent: str, instance: str, route: str, path: str, **bounds: Any) -> Response:
         inst = agent_instance_or_404(agent, instance)[0]
-        status, data, media = owner_api.picture(inst, "/v1/images/thumb", [("path", path)])
+        status, data, media = owner_api.picture(inst, route, [("path", path)], **bounds)
         if status != 200:
             raise HTTPException(status_code=status if status in (400, 404, 413, 415) else 502,
                                 detail=f"{inst.name} gave no picture")
         return Response(content=data, media_type=media, headers={"Cache-Control": "no-store",
                                                                  "X-Content-Type-Options": "nosniff"})
+
+    # --- v5.9: her thoughts, pictures, journal and files (LUMI-383) — read, never written ----------------------------
+
+    @app.get("/api/agents/{agent}/{instance}/thoughts", dependencies=guarded)
+    def agent_thoughts(agent: str, instance: str, before: str = "", limit: int = 50, spoken: str = "", date: str = "",
+                       kind: list[str] = Query(default=[])) -> dict:  # noqa: B008
+        """One page of her thought stream (``GET /v1/thoughts``)."""
+        params = [("limit", str(limit)), *(("kind", k) for k in kind)]
+        return owner_page(agent, instance, "/v1/thoughts", params + [
+            (k, v) for k, v in (("before", before), ("spoken", spoken), ("date", date)) if v])
+
+    @app.get("/api/agents/{agent}/{instance}/images", dependencies=guarded)
+    def agent_images(agent: str, instance: str, before: str = "", limit: int = 60, folder: str | None = None,
+                     trash: bool = False) -> dict:
+        """One page of her pictures or of the trash's (``GET /v1/images``), each with ``made`` (the model, the origin, the
+        channel), ``sent`` (when she sent it to Telegram) and ``recorded`` (``admin/pictures.py``); ``recorded_from`` —
+        since when the instance's ledger says anything."""
+        out = owner_page(agent, instance, "/v1/images", [("limit", str(limit)), *([("before", before)] if before else []), *(
+            [("folder", folder)] if folder is not None else []), *([("trash", "true")] if trash else [])])
+        if out["page"] is None:
+            return out
+        items, since = pc.described(agent_instance_or_404(agent, instance)[0].data, out["page"].get("items") or [])
+        return out | {"page": out["page"] | {"items": items, "recorded_from": since}}
+
+    @app.get("/api/agents/{agent}/{instance}/journal", dependencies=guarded)
+    def agent_journal(agent: str, instance: str) -> dict:
+        """Her journal's days (``GET /v1/journal``)."""
+        return owner_page(agent, instance, "/v1/journal", [])
+
+    @app.get("/api/agents/{agent}/{instance}/journal/{date}", dependencies=guarded)
+    def agent_journal_day(agent: str, instance: str, date: str) -> dict:
+        """One day of it: the stamp and the entries (``GET /v1/journal/<date>``)."""
+        return owner_page(agent, instance, f"/v1/journal/{quote(date, safe='')}", [])
+
+    @app.get("/api/agents/{agent}/{instance}/files", dependencies=guarded)
+    def agent_files(agent: str, instance: str, path: str = "") -> dict:
+        """A folder of her sandbox (``GET /v1/files``)."""
+        return owner_page(agent, instance, "/v1/files", [("path", path)])
+
+    @app.get("/api/agents/{agent}/{instance}/files/text", dependencies=guarded)
+    def agent_file_text(agent: str, instance: str, path: str) -> dict:
+        """A text file for the reader, at most 256 KB of it (``GET /v1/files/text``)."""
+        return owner_page(agent, instance, "/v1/files/text", [("path", path)])
+
+    @app.get("/api/agents/{agent}/{instance}/files/raw", dependencies=guarded)
+    def agent_file_raw(agent: str, instance: str, path: str) -> Response:
+        """A whole picture, as the server types it by its bytes (``GET /v1/files/raw``): never another kind of file."""
+        return owner_picture(agent, instance, "/v1/files/raw", path, timeout=cl.PICTURE_TIMEOUT_S, limit=BROWSE_MAX_PICTURE)
 
     # --- v5.8: her memory (LUMI-378) — the summaries read, the facts read and corrected ------------------------------
 
