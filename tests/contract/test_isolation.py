@@ -109,3 +109,34 @@ def test_the_history_holds_one_users_messages_only(tmp_path):
             other = "ada" if user == "owner" else "owner"
             assert {i["text"] for i in core.history_page()["items"]} == {f"таємниця {user}", f"для {user}"}
             assert core.history_page(query=other, all_time=True)["items"] == []
+
+
+def test_the_summaries_hold_one_users_memory_only(tmp_path):
+    """v5.8: ``Core.summaries_page`` — every layer of A's memory stays A's, whatever B asks for."""
+    from core.agent import Core
+    from core.llm import MockLLMClient
+    from core.repository import (
+        DaySummary,
+        FactsDigest,
+        SessionDigest,
+        ShortSummary,
+        WeekSummary,
+        make_message,
+    )
+
+    ts = "2026-11-19T08:30:00+02:00"
+    for store in (JsonRepository, SqliteRepository):
+        repo = store(tmp_path / store.__name__ / "s.json")
+        for user in ("owner", "ada"):
+            sid = repo.create_session(user).id
+            repo.append_message(make_message(sid, user, "user", "?", ts=ts))
+            repo.add_summary(ShortSummary(user, sid, f"сесія {user}", "", ts))
+            repo.set_digest(SessionDigest(sid, f"початок {user}", 1, ts))
+            repo.set_day_summary(DaySummary(user, "2026-11-19", f"день {user}", 1, ts))
+            repo.set_week_summary(WeekSummary(user, "2026-11-16", f"тиждень {user}", 1, ts))
+            repo.set_facts_digest(FactsDigest(user, f"факти {user}", 1, ts))
+        for user, other in (("owner", "ada"), ("ada", "owner")):
+            core = Core(llm=MockLLMClient(), repository=repo, canon="C", model="m", user_id=user)
+            texts = {i["text"] for i in core.summaries_page()["items"]}
+            assert texts == {f"{what} {user}" for what in ("сесія", "початок", "день", "тиждень", "факти")}
+            assert core.summaries_page(query=other)["items"] == []

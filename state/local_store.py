@@ -284,6 +284,10 @@ class JsonRepository:
     def messages_for(self, user_id: str) -> list[Message]:
         return [m for msgs in self._messages.values() for m in msgs if m.user_id == user_id]
 
+    def session_spans(self, user_id: str) -> dict[str, tuple[str, str, int]]:
+        own = {sid: [m.ts for m in msgs if m.user_id == user_id] for sid, msgs in self._messages.items()}
+        return {sid: (stamps[0], stamps[-1], len(stamps)) for sid, stamps in own.items() if stamps}
+
     def add_summary(self, summary: ShortSummary) -> None:
         self._summaries.setdefault(summary.user_id, []).append(summary)
         self._persist()

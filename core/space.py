@@ -1039,6 +1039,23 @@ class AgoraSpace:
         texts = [g.text.strip() for g in self.store.gists(self.channel) if week_start <= g.day < end and g.text.strip()]
         return f"в Агорі: {cut_words(' '.join(texts), self.gist_words)}" if texts else None
 
+    def digest_entries(self) -> list[dict]:
+        """v5.8: what she kept of the room, for the owner's timeline (:func:`core.summaries_view.summaries_page`): each room
+        session's running digest with the lines it covers and their voices, and each past day's gist. Read-only."""
+        out: list[dict] = []
+        for sid in self.store.session_ids(self.channel):
+            digest = self.store.get_digest(self.channel, sid)
+            if digest is None or not digest.text.strip() or not self._day_of(sid):
+                continue
+            lines = self.store.session_lines(self.channel, sid)
+            covered = lines[:digest.upto]
+            out.append({"about": "session", "day": self._day_of(sid), "text": digest.text.strip(),
+                        "first": covered[0].ts if covered else None, "last": covered[-1].ts if covered else None,
+                        "n": digest.upto, "of": len(lines), "unit": "lines",
+                        "voices": len({"" if m.role == "lili" else m.speaker for m in covered}) or None})
+        out += [{"about": "day", "day": g.day, "text": g.text.strip()} for g in self.store.gists(self.channel) if g.text.strip()]
+        return out
+
     def close(self, wait_s: float | None = None) -> None:
         """Close the room's store at the stop — after a room turn still in flight ends (bounded by its budget plus
         a grace), so a redeploy never pulls the database out from under it (code review #4)."""

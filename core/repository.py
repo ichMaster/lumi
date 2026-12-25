@@ -359,6 +359,11 @@ class Repository(Protocol):
         """v5.7: every stored message of one user, across the sessions, in insertion order — never another user's."""
         ...
 
+    def session_spans(self, user_id: str) -> dict[str, tuple[str, str, int]]:
+        """v5.8: ``{session id: (the first message's ts, the last one's, their count)}`` of one user's sessions that have
+        messages — never the texts, never another user's."""
+        ...
+
     def add_summary(self, summary: ShortSummary) -> None:
         """Persist a session's short summary (per-user)."""
         ...

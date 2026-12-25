@@ -47,6 +47,7 @@ def test_the_route_set_is_pinned(tmp_path):
         ("GET", "/v1/models"),  # v5.5: the model each role runs now — owner only, read-only
         ("GET", "/v1/prompt"),  # v5.6: the last turn's prompt — owner only, read-only
         ("GET", "/v1/history"),  # v5.7: the conversation by pages — owner only, read-only
+        ("GET", "/v1/summaries"),  # v5.8: every layer of her memory on one timeline — owner only, read-only
     }
 
 
@@ -1732,3 +1733,69 @@ def test_v57_a_turns_pictures_and_channel_come_back_in_the_history(tmp_path):
     hers, asked = client.get("/v1/history", headers=AUTH).json()["items"]
     assert [p.rsplit("/", 1)[-1] for p in hers["pictures"]] == ["tea.png"] and asked["pictures"] == []
     assert hers["channel"] == asked["channel"] == "window"
+
+
+# --- v5.8 LUMI-376: her memory's layers on one timeline — owner only, read-only, never the turn lock, no model call ----
+
+
+def _memory_core(tmp_path):
+    """The v5.7 conversation with a summary, a running digest, a day and a week of it."""
+    from datetime import timedelta
+
+    from core.repository import DaySummary, SessionDigest, ShortSummary, WeekSummary
+
+    core = _history_core(tmp_path)
+    repo, now = core._repo, core.clock()
+    (sid,) = repo.session_spans("owner")
+    monday = (now.date() - timedelta(days=now.weekday())).isoformat()
+    repo.add_summary(ShortSummary("owner", sid, "Говорили про птахів.", "Птахи.", now.isoformat()))
+    repo.set_digest(SessionDigest(sid, "Початок розмови.", 2, now.isoformat()))
+    repo.set_day_summary(DaySummary("owner", now.date().isoformat(), "Тихий день.", 1, now.isoformat()))
+    repo.set_week_summary(WeekSummary("owner", monday, "Тихий тиждень.", 1, now.isoformat()))
+    return core
+
+
+def _memory_client(tmp_path):
+    return TestClient(create_app(_memory_core(tmp_path), token=TOKEN, env="dev", version="5.8.0"))
+
+
+def test_v58_summaries_shape_and_paging(tmp_path):
+    client = _memory_client(tmp_path)
+    answer = client.get("/v1/summaries", headers=AUTH)
+    assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store"
+    page = answer.json()
+    assert set(page) == {"items", "next", "counts"} and page["next"] is None
+    assert {i["tier"] for i in page["items"]} == {"week", "day", "session", "digest"}
+    assert page["counts"] == {"session": 1, "digest": 1, "day": 1, "week": 1, "facts": 0, "room": 0}
+    for item in page["items"]:
+        assert set(item) == {"tier", "about", "day", "from", "to", "covers", "written", "gist", "text", "cut", "stale"}
+        assert set(item["covers"]) == {"n", "of", "unit", "voices"}
+    first = client.get("/v1/summaries?limit=3", headers=AUTH).json()
+    rest = client.get("/v1/summaries", params={"before": first["next"]}, headers=AUTH).json()
+    assert first["items"] + rest["items"] == page["items"]
+    assert [i["tier"] for i in client.get("/v1/summaries?tier=session&tier=day&q=ПТАХ", headers=AUTH).json()["items"]] == ["session"]
+
+
+def test_v58_summaries_refuse_a_bad_question(tmp_path):
+    client = _memory_client(tmp_path)
+    for bad in ("limit=101", "limit=0", "since=25.12.2026", "since=2026-12-02&until=2026-12-01", "before=x", "tier=month",
+                "q=" + "a" * 201):
+        answer = client.get(f"/v1/summaries?{bad}", headers=AUTH)
+        assert answer.status_code == 400 and answer.json()["detail"], bad
+
+
+def test_v58_summaries_are_the_owners_only_never_wait_for_a_turn_and_call_no_model(tmp_path):
+    from tests._agora_world import OWNER_AUTH, ROOM_AUTH, agora_client
+
+    client = _memory_client(tmp_path)
+    assert client.get("/v1/summaries").status_code == 401
+    room = agora_client(tmp_path / "room")
+    assert room.get("/v1/summaries", headers=ROOM_AUTH).status_code == 403
+    assert room.get("/v1/summaries", headers=OWNER_AUTH).status_code == 200
+    service = client.app.state.service
+    assert service.lock.acquire(timeout=1)
+    try:
+        assert client.get("/v1/summaries", headers=AUTH).status_code == 200
+    finally:
+        service.lock.release()
+    assert service.core.last_stats is None

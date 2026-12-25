@@ -39,7 +39,7 @@ def _unpack_vector(blob: bytes) -> tuple[float, ...]:
 class SqliteRepository(JsonRepository):
     """A :class:`~core.repository.Repository` with the hot path (messages + closeness) in SQLite."""
 
-    _LOCKS_ITSELF = frozenset({"messages_for"})
+    _LOCKS_ITSELF = frozenset({"messages_for", "session_spans"})
 
     def __init__(self, path: str | Path) -> None:
         p = Path(path)
@@ -142,6 +142,15 @@ class SqliteRepository(JsonRepository):
         with self._lock:
             rows = self._db.execute("SELECT data FROM messages WHERE user_id = ? ORDER BY seq", (user_id,)).fetchall()
         return self._messages_of(rows)
+
+    def session_spans(self, user_id: str) -> dict[str, tuple[str, str, int]]:
+        # v5.8: one pass over the rows' keys, then the two messages at a session's ends — never the texts between
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT s.session_id, s.n, a.data, b.data FROM (SELECT session_id, COUNT(*) AS n, MIN(seq) AS lo,"
+                " MAX(seq) AS hi FROM messages WHERE user_id = ? GROUP BY session_id) s"
+                " JOIN messages a ON a.seq = s.lo JOIN messages b ON b.seq = s.hi", (user_id,)).fetchall()
+        return {sid: (json.loads(first)["ts"], json.loads(last)["ts"], n) for sid, n, first, last in rows}
 
     @staticmethod
     def _messages_of(rows: list[tuple[str]]) -> list[Message]:

@@ -141,6 +141,7 @@ from core.repository import (
 )
 from core.streaming import StreamTagFilter
 from core.styles import load_meta_descriptions, load_meta_styles, load_styles
+from core.summaries_view import SUMMARIES_PAGE, summaries_page
 from core.thoughts import (
     REGISTRY,
     THOUGHT_FULL_HEADER,
@@ -1574,6 +1575,21 @@ class Core:
         tools = _ledgers.read_records(self._tools_ledger_path) if self._tools_ledger_path else []
         return history_page(self._repo.messages_for(self._user_id), tools, now=self._clock(), before=before,
                             limit=limit, date=date, channels=channels, query=query, all_time=all_time)
+
+    def summaries_page(self, *, before: str | None = None, limit: int = SUMMARIES_PAGE, tiers: Sequence[str] = (),
+                       since: str | None = None, until: str | None = None, query: str = "") -> dict:
+        """v5.8 LUMI-376: one page of what this user's conversations left in her memory, every layer on one timeline
+        (:func:`core.summaries_view.summaries_page`), with the room's own digests while the space is on. Read-only: no turn
+        lock, no model call — a digest that is due is not written here."""
+        repo, uid = self._repo, self._user_id
+        spans = repo.session_spans(uid)
+        room = getattr(self._space, "digest_entries", None)
+        return summaries_page(
+            summaries=repo.summaries_since(uid, ""), digests=[d for sid in spans if (d := repo.get_digest(sid)) is not None],
+            spans=spans, days=repo.day_summaries_since(uid, ""), weeks=repo.week_summaries_since(uid, ""),
+            facts_digest=repo.get_facts_digest(uid), facts_count=sum(not f.obsolete for f in repo.facts(uid)),
+            room=room() if callable(room) else (), now=self._clock(), tiers=tiers, since=since, until=until, query=query,
+            before=before, limit=limit)
 
     def run_directive(
         self,

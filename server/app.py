@@ -69,6 +69,7 @@ from core.history import HISTORY_PAGE_MAX
 from core.images import image_block
 from core.journal import list_days, read_day
 from core.llm import LLMError
+from core.summaries_view import SUMMARIES_PAGE
 from core.thoughts import THOUGHT_PAGE_MAX, parse_directive
 from core.user import may_read_journal
 from server.dictation import DictationSetup, relay
@@ -960,6 +961,20 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
         try:
             page = core.history_page(before=before or None, limit=limit, date=date or None, channels=channel or (),
                                      query=q, all_time=all_time)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return JSONResponse(page, headers=FILES_JSON_HEADERS)
+
+    # --- v5.8 LUMI-376: what she remembers, layer by layer — owner only, read-only, never the lock, no model call ---
+    @app.get("/v1/summaries", dependencies=guarded)
+    def summaries(before: str | None = None, limit: int = SUMMARIES_PAGE,
+                  tier: Annotated[list[str] | None, Query()] = None, since: str | None = None, until: str | None = None,
+                  q: str = "") -> JSONResponse:
+        """One page of her memory's layers on one timeline, newest first: ``{items, next, counts}``
+        (``Core.summaries_page`` — this user's records, and the room's digests labelled as the room's)."""
+        try:
+            page = core.summaries_page(before=before or None, limit=limit, tiers=tier or (), since=since or None,
+                                       until=until or None, query=q)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         return JSONResponse(page, headers=FILES_JSON_HEADERS)
