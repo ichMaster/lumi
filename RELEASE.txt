@@ -1,6 +1,15 @@
 Lumi — Release notes
 ====================
 
+Version 5.8.0 (2026-12-25)
+---------------------------
+- v5.8 — her memory in the panel: the summaries by time and the facts about the owner, read and corrected; the eighth phase of v5, the admin panel II (the owner, 2026-11-20).
+- GET /v1/summaries (owner only, read-only, no turn lock, no model call): every layer she wrote on one timeline — the week, the day, the session with its gist and detailed summary, the running digest, the facts digest, the room's own digests labelled — with what each covers, a date range, a search and pages (LUMI-376).
+- GET /v1/facts and POST /v1/facts/<add|correct|obsolete|restore|pin|unpin> (owner only): the first routes that change her memory. Nothing is ever deleted: a corrected fact stays as obsolete with what replaced it, the new one takes its place in the identity core. The turn lock is held for the change alone; a running turn refuses it. The next prompt has the corrected text (LUMI-377).
+- The panel's routes over them; each correction is in the panel's audit with the old and the new text, a refused one with the reason (LUMI-378).
+- The Summaries view from the v5 design (LUMI-379) and the Facts view: the identity core in her prompt's order with a line after the last fact that is in it, the obsolete ones, the correction dialog that keeps the text on a refusal and says when the new text's index is a paid call (LUMI-380).
+- Code review: twenty findings fixed — a text with a soft line break no longer breaks the audit's chain, a change of the confidence alone keeps the fact's text, obsolete versions no longer push a current fact out of her recall, a correction always goes to the instance its dialog was opened on, the marks of what is in her prompt follow a change, a lost answer reads the list again, the keyboard keeps its place (MEDIUM); thirteen LOW ones.
+
 Version 5.7.0 (2026-12-25)
 ---------------------------
 - v5.7 — Лілі in the panel I: her state as the window shows it, and the conversation history of either instance; the seventh phase of v5, the admin panel II (the owner, 2026-11-20).

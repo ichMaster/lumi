@@ -12,7 +12,15 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.7.0 — Her state and the conversation history** (version 5; version 4 complete, last 4.8.1).
+**5.8.0 — Her memory: the summaries and the facts about you** (version 5; version 4 complete, last 4.8.1).
+- **Summaries:** the panel shows every layer of what she wrote down on one timeline — the weeks, the days, the sessions with
+  their gists and detailed summaries, the running digests, the facts digest, the room's own digests apart — by date and by
+  search.
+- **Facts:** what she believes about you, newest first, or the identity core in her prompt's order with a line after the last
+  fact that reaches it; a fact is added, corrected, marked obsolete, restored or pinned. Nothing is deleted, and each correction
+  is in the audit with both texts.
+
+**5.7.0 — Her state and the conversation history** (version 5).
 - **State:** the panel shows her as the window does, for either instance — the mood of the day with the time it was made,
   the theme, the biorhythms, the hormonal cycle, the closeness, her last reply; the Overview's card has her mood and last
   reply.
