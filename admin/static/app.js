@@ -3990,7 +3990,9 @@ function promptMessages(p) {
     }));
 }
 
-function drawPrompt() {
+const promptPanes = () => [".pr-layout", ".pr-outline", ".pr-body"].flatMap((c) => [...$("#prompt").querySelectorAll(c)]);
+
+function drawPrompt() {  // the strip with the copy buttons stays in place: the outline and the text scroll under it
   const d = pv.data, name = pv.instance;
   if (!d || name !== state.instance) return;
   const view = t("nav.views.prompt");
@@ -4002,13 +4004,14 @@ function drawPrompt() {
                    t(d.started_at ? "prompt.noTurnSince" : "prompt.noTurnSub", { instance: name, time: localStamp(d.started_at) })));
     return;
   }
-  const p = d.prompt, at = splitAt(p), k = p.tokens || {};
+  const p = d.prompt, at = splitAt(p), k = p.tokens || {}, tops = promptPanes().map((n) => n.scrollTop);
   put(promptStrip(p, d.cost),
     el("div", { class: "pr-layout" }, promptOutline(p),
       el("div", { class: "pr-body" },
         p.sections.map((s, i) => [i === at ? el("div", { class: "pr-split" }, icon("git-diff", 13),
           t("prompt.cacheSplit", { read: count(k.cache_read), write: count(k.cache_write) })) : "", promptSection(s, i)]),
         promptMessages(p))));
+  promptPanes().forEach((n, i) => { if (tops[i]) n.scrollTop = tops[i]; });  // a refresh or a copy keeps the place
 }
 
 async function renderPrompt() {

@@ -3648,6 +3648,32 @@ def test_v5_6_both_copies_are_the_exact_text_folded_parts_included_and_a_refusal
     assert got["after"] == [] and got["refused"] == [] and [t[1] for t in got["toasts"]] == ["bad"]
 
 
+def test_v5_9_1_the_prompts_head_stays_while_its_text_scrolls(tmp_path):
+    """Live 2026-12-25: choosing a part of the prompt scrolled the whole page, the figures and the copy buttons with it.
+    The head stands outside of what scrolls; a refresh, a copy and an opened part keep the place, another instance starts
+    at the top."""
+    _served, got = _prompt_eval(tmp_path, """
+  await renderPrompt();
+  const top = (c) => byClass(c)[0].scrollTop || 0, tops = () => ["pr-layout", "pr-outline", "pr-body"].map(top);
+  out.parts = nodes("pr-layout").map((n) => n.className); out.page = SECTION.children.map((n) => n.className);
+  byClass("pr-outline")[0].scrollTop = 40; byClass("pr-body")[0].scrollTop = 900;
+  await renderPrompt(); out.refreshed = tops();
+  await button("Copy the whole prompt").on.click(); out.copied = tops();
+  button("Show the remaining").on.click(); out.opened = tops();
+  byClass("pr-layout")[0].scrollTop = 300; await renderPrompt(); out.narrow = tops();
+  SECTION.replaceChildren(el("div", { class: "state-loading" }));  // renderView, when the instance is switched
+  state.instance = "prod"; await renderPrompt(); out.other = tops();
+""")
+    assert got["page"] == ["pr-top", "pr-layout"] and got["parts"] == ["pr-outline", "pr-body"]
+    assert got["refreshed"] == got["copied"] == got["opened"] == [0, 40, 900]
+    assert got["narrow"] == [300, 40, 900] and got["other"] == [0, 0, 0]
+    css = (STATIC / "panel.css").read_text(encoding="utf-8")
+    rule = lambda sel: css[css.index(f"\n{sel} {{"):].split("}")[0]  # noqa: E731
+    assert "position: absolute; inset: 0" in rule("#prompt.view") and "flex: none" in rule(".pr-top")
+    assert "flex: 1; min-height: 0" in rule(".pr-layout") and "minmax(0, 1fr); gap" in rule(".pr-layout")
+    assert all("max-height: 100%" in rule(s) and "auto" in rule(s) for s in (".pr-outline", ".pr-body"))
+
+
 def test_v5_6_review_a_cut_prompt_says_so_when_copied_and_folding_never_splits_a_character(tmp_path):
     """Code review #17, #18: the copy of a prompt the server cut looked whole; folding at a fixed length cut an emoji in
     two; and two sections of one name both led to the first."""
