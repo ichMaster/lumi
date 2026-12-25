@@ -15,7 +15,8 @@ CYRILLIC = re.compile(r"[Ѐ-ӿ]")
 
 
 def _js() -> str:
-    return (UI / "app.js").read_text(encoding="utf-8")
+    """The page's scripts in the order it loads them: her markdown's reader (v5.9: a file the panel shares), the page."""
+    return "\n".join((UI / name).read_text(encoding="utf-8") for name in ("reader.js", "app.js"))
 
 
 def _strings() -> dict:
@@ -45,7 +46,7 @@ def test_nothing_is_rendered_as_html():
 
 
 def test_the_interface_is_english_and_every_string_key_exists():
-    for name in ("app.js", "index.html", "style.css", "tokens.css"):
+    for name in ("reader.js", "app.js", "index.html", "style.css", "tokens.css"):
         assert not CYRILLIC.search((UI / name).read_text(encoding="utf-8")), name
     strings = _strings()
     tops = {k.split(".")[0] for k in strings}
@@ -287,7 +288,10 @@ def test_v41_the_reader_never_builds_a_link_out_of_the_window():
     # no <a href> anywhere in Files: no anchor element, no href attribute, nothing navigates the window
     assert 'el("a"' not in files and "href:" not in files and 'setAttribute("href"' not in files
     assert "location" not in files and "window.open" not in files
-    link = files[files.index("function readerLink("):files.index("function readerInline(")]
+    reader = (UI / "reader.js").read_text(encoding="utf-8")
+    assert 'Node("a"' not in reader and "href:" not in reader and '"href"' not in reader and "location" not in reader
+    assert "window.open" not in reader and "fetch(" not in reader and "innerHTML" not in reader
+    link = _fn("readerLink")
     assert "/^https?:\\/\\//i.test(href)" in link and 'class: "xlink"' in link  # external: shown as text + address
     assert "resolveIn(base, pathPart)" in link and "document.createTextNode(label)" in link  # out of the sandbox: text
 
@@ -295,7 +299,7 @@ def test_v41_the_reader_never_builds_a_link_out_of_the_window():
 def test_v41_pictures_reach_the_page_only_by_fetch_into_blob_urls():
     """v4.2: one fetcher (``blobURL``) serves the full picture and the thumbnail, each kept once per place."""
     js, files = _js(), _files_section()
-    getter = files[files.index("function blobURL("):files.index("function resolveIn(")]
+    getter = files[files.index("function blobURL("):files.index("function filesGo(")]
     assert "fetch(route, { headers: headers() })" in getter  # with the window's key
     assert "URL.createObjectURL" in getter
     upload = files[files.index("async function uploadFiles("):files.index("function rowMenuButton(")]
@@ -504,12 +508,10 @@ def test_v43_the_journal_reads_its_two_routes_and_keeps_her_prose_as_text():
     section = js[js.index("/* ---------- Journal (v4.3"):js.index("function typing(")]
     assert 'api("/v1/journal")' in section and 'api("/v1/journal/" + encodeURIComponent(date))' in section
     assert "if (ticket !== s.ticket) return;" in section  # a late answer for an old mount is dropped
-    assert "{ host: ctx.host, state: {}, plain: true }" in section and "readerBlocks(prose, sec.text" in section
+    assert "const prose = readerHost(ctx, true);" in section and "readerBlocks(prose, sec.text" in section
     assert 'lang: "uk"' in section and "innerHTML" not in section
-    link = js[js.index("function readerLink("):js.index("function readerInline(")]
-    assert "if (ctx.plain && !/^https?:" in link  # a relative link in her journal stays text
-    picture = js[js.index("function readerPicture("):js.index("const MD_STARTS")]
-    assert "if (ctx.plain) return el(\"p\", { text: alt || src });" in picture  # no picture is loaded for it
+    assert "if (host.plain && !/^https?:" in _fn("readerLink")  # a relative link in her journal stays text
+    assert 'if (host.plain) return readerNode("p", {}, [alt || src]);' in _fn("readerPicture")  # no picture is loaded for it
 
 
 def test_v43_arrows_step_days_only_when_the_focus_is_not_in_a_field():
@@ -795,7 +797,7 @@ def test_v44_the_schedule_shows_each_rows_topic_and_its_seeds_behind_a_toggle():
 
 def test_v45_the_actions_ask_first_and_show_only_while_served():
     js, strings = _js(), _strings()
-    section = js[js.index("/* ---------- the owner's actions (v4.5"):js.index("/* her markdown for the reader")]
+    section = js[js.index("/* ---------- the owner's actions (v4.5"):js.index("/* what this page gives desktop/ui/reader.js")]
     assert "function actionsOn() { return !!(st.server && st.server.features && st.server.features.actions === true); }" in section
     for act in ("renameItem", "trashItem", "restoreItem"):
         body = section[section.index(f"async function {act}("):]
@@ -815,8 +817,9 @@ def test_v45_the_actions_ask_first_and_show_only_while_served():
 
 def test_v45_the_reader_can_open_a_link_in_the_browser_and_download():
     js = _js()
-    link = js[js.index("function readerLink("):js.index("function readerInline(")]
-    assert 'onclick: () => openExternal(href)' in link and 't("actions.open")' in link
+    link, host = _fn("readerLink"), _fn("readerHost")
+    assert "onclick: () => host.external(href)" in link and "[host.words.open]" in link
+    assert "external: openExternal," in host and 'open: t("actions.open")' in host
     reader = js[js.index("async function renderReader("):js.index("/* ---------- the full picture view")]
     assert "downloadFile(ctx, cur.path)" in reader and "actionsOn() ?" in reader
 
@@ -878,9 +881,8 @@ def test_v45_a_bare_address_in_the_reader_gets_open_in_browser():
     reader_re = js[js.index("const READER_INLINE"):js.index("\n", js.index("const READER_INLINE"))]
     assert reader_re.endswith('|(https?:\\/\\/[^\\s<>"\'«»`]+)/;')
     body = _fn("readerInline")
-    assert "if (url) out.push(readerLink(ctx, null, url, base));" in body
-    link = _fn("readerLink")
-    assert 'if (label === null) return el("span", { class: "xlink" }, el("span", { class: "xaddr", text: href }), " ", open);' in link
+    assert "if (url) out.push(readerLink(host, null, url, base));" in body
+    assert 'if (label === null) return readerNode("span", { class: "xlink" }, [readerNode("span", { class: "xaddr" }, [href]), " ", open]);' in _fn("readerLink")
 
 
 def test_review_v45_2_restore_is_offered_only_where_the_log_knows_the_origin():

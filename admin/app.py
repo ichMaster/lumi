@@ -61,6 +61,7 @@ from core.schedule import in_zone, load_state, merged_rows, row_problems
 from core.scheduler import catch_up_occurrence
 
 STATIC = Path(__file__).resolve().parent / "static"
+READER = STATIC.parent.parent / "desktop" / "ui" / "reader.js"
 INCIDENT_RANGES = {"30d": 30, "90d": 90}
 FACT_ASKED_MAX = 600  # v5.8: characters of a refused fact's text the audit keeps (the server takes up to 500)
 EVENT_HOURS_MAX = 168  # v5.2: /api/events looks back at most a week
@@ -183,6 +184,11 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     @app.get("/healthz")
     def healthz() -> dict:
         return {"ok": True}
+
+    @app.get("/static/reader.js")
+    def reader_js() -> FileResponse:
+        """v5.9: her markdown's renderer — the window's own file, not a copy of it."""
+        return FileResponse(READER, media_type="text/javascript")
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 

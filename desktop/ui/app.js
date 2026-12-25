@@ -192,21 +192,6 @@ async function* sse(res, onByte) {
 /* ---------- her markdown → DOM (a small safe subset; links http/https only) ---------- */
 const INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*|_[^_\n]+_)|(\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\))|(https?:\/\/[^\s<>"'«»`]+)/i;
 
-/* v4.5 LUMI-326: a bare http / https address ends at a space, a quote, «» or <>; trailing punctuation and a bracket it
-   didn't open stay outside it. → [the address or "" when nothing is left of it, the text after it] */
-function bareUrl(raw) {
-  let url = raw;
-  for (;;) {
-    const last = url.slice(-1);
-    const count = (ch) => url.split(ch).length - 1;
-    if (/[.,;:!?…*_]/.test(last)) url = url.slice(0, -1);
-    else if (last === ")" && count("(") < count(")")) url = url.slice(0, -1);
-    else if (last === "]" && count("[") < count("]")) url = url.slice(0, -1);
-    else break;
-  }
-  return /^https?:\/\/[^/?#\s]+/i.test(url) ? [url, raw.slice(url.length)] : ["", raw];
-}
-
 function chatLink(href, label) {  // v4.5 LUMI-326: the proxy opens it in the default browser; this window never navigates
   return el("a", { href, title: href, target: "_blank", rel: "noopener noreferrer",
     onclick: (ev) => { ev.preventDefault(); openExternal(href); } }, label);
@@ -2005,10 +1990,8 @@ function viewError(title, err, retry) {
    a relative link opens her other file here, an external link is shown and never followed, a link out of her sandbox
    stays text. A picture is fetched with the window's key into a blob: URL (an <img> can't send the key), released when
    the place shows something else. */
-const PICTURE_EXT = /\.(png|jpe?g|gif|webp)$/i;
 const MONTHS3 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const READER_MODE = { plain: "reader.plain", code: "reader.code", data: "reader.data" };
-const READER_INLINE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\n]+\*)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(https?:\/\/[^\s<>"'«»`]+)/;
 const blobsByHost = new WeakMap();
 
 function qpath(path) { return "?path=" + encodeURIComponent(path || ""); }
@@ -2062,22 +2045,6 @@ function blobURL(host, key, route) {  // the only way a picture reaches the page
 function pictureURL(host, path) { return blobURL(host, "raw:" + path, "/v1/files/raw" + qpath(path)); }
 
 function thumbURL(host, path) { return blobURL(host, "thumb:" + path, "/v1/images/thumb" + qpath(path)); }  // v4.2
-
-function resolveIn(base, href) {  // a relative href against her file's folder → a sandbox path, or null if it leaves it
-  if (!href || /^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("/")) return null;
-  let rel = href;
-  try { rel = decodeURIComponent(href); } catch (e) { /* keep it as written */ }
-  const parts = base ? base.split("/") : [];
-  for (const seg of rel.split("/")) {
-    if (seg === "..") { if (!parts.length) return null; parts.pop(); }
-    else if (seg && seg !== ".") parts.push(seg);
-  }
-  return parts.join("/");
-}
-
-function slugOf(text) {
-  return String(text).toLowerCase().replace(/[`*_[\]()]/g, "").trim().replace(/[^\p{L}\p{N}\s-]/gu, "").replace(/\s+/g, "-");
-}
 
 function filesGo(ctx, entry) {
   const s = ctx.state;
@@ -2444,125 +2411,14 @@ function openExternal(href) {  // the proxy opens http / https in the default br
   api("/local/open", { url: href }).catch(() => {});
 }
 
-/* her markdown for the reader: headings h1–h4, fences, rules, a picture on its own line, quotes, pipe tables, lists,
-   paragraphs; inline code, bold, italic and links — everything else is literal text */
-function readerLink(ctx, label, href, base) {
-  if (ctx.plain && !/^https?:\/\//i.test(href)) return document.createTextNode(label);  // v4.3: the journal's prose
-  if (/^https?:\/\//i.test(href)) {  // external: shown with its address, never followed in this window
-    const open = el("button", { type: "button", class: "xopen", onclick: () => openExternal(href) }, t("actions.open"));  // v4.5
-    if (label === null) return el("span", { class: "xlink" }, el("span", { class: "xaddr", text: href }), " ", open);  // LUMI-326: a bare address
-    const addr = href.replace(/^https?:\/\//i, "").replace(/\/$/, "");
-    return el("span", { class: "xlink", title: t("reader.external") }, el("span", { class: "xtext", text: label }), " ",
-      el("span", { class: "xaddr", text: `↗ ${addr}` }), " ", open);
-  }
-  if (href.startsWith("#")) {
-    return el("button", { type: "button", class: "ilink", onclick: () => scrollToSlug(ctx, href.slice(1)) }, label);
-  }
-  const hash = href.indexOf("#");
-  const pathPart = hash < 0 ? href : href.slice(0, hash);
-  const anchor = hash < 0 ? null : href.slice(hash + 1);
-  const target = resolveIn(base, pathPart);
-  if (target === null || (!target && !pathPart.endsWith("/"))) return document.createTextNode(label);  // out of her sandbox
-  return el("button", { type: "button", class: "ilink", title: t("reader.open_file", { path: target }),
-    onclick: () => openTarget(ctx, target, pathPart.endsWith("/"), anchor) }, label);
-}
-
-function readerInline(ctx, text, base) {
-  const out = [];
-  let rest = text;
-  while (rest) {
-    const m = READER_INLINE.exec(rest);
-    if (!m) { out.push(rest); break; }
-    if (m.index) out.push(rest.slice(0, m.index));
-    const tok = m[0];
-    if (m[1]) out.push(el("code", { class: "icode", text: tok.slice(1, -1) }));
-    else if (m[2]) out.push(el("strong", {}, readerInline(ctx, tok.slice(2, -2), base)));
-    else if (m[3]) out.push(el("em", {}, readerInline(ctx, tok.slice(1, -1), base)));
-    else if (m[4]) out.push(readerLink(ctx, m[5], m[6], base));
-    else {  // v4.5 LUMI-326: a bare address
-      const [url, after] = bareUrl(tok);
-      if (url) out.push(readerLink(ctx, null, url, base));
-      if (after) out.push(after);
-    }
-    rest = rest.slice(m.index + tok.length);
-  }
-  return out;
-}
-
-function readerPicture(ctx, alt, src, base) {
-  if (/^https?:\/\//i.test(src)) return el("p", {}, readerLink(ctx, alt || src, src, base));
-  if (ctx.plain) return el("p", { text: alt || src });  // v4.3: the journal's prose loads no picture
-  const path = resolveIn(base, src);
-  if (!path || !PICTURE_EXT.test(path)) return el("p", { text: alt || src });
-  const img = el("img", { class: "rimg", alt: alt || path });
-  const cap = el("figcaption", { class: "rcap", text: [alt, path].filter(Boolean).join(" · ") });
-  const fig = el("figure", { class: "rfig" }, el("button", { type: "button", class: "rthumb",
-    "aria-label": t("reader.open_file", { path }), onclick: () => openTarget(ctx, path, false) }, img), cap);
-  img.addEventListener("load", () => {
-    cap.textContent = [alt, path, `${img.naturalWidth} × ${img.naturalHeight}`].filter(Boolean).join(" · ");
-  }, { once: true });
-  pictureURL(ctx.host, path).then((url) => { img.src = url; }).catch(() => fig.classList.add("broken"));
-  return fig;
-}
-
-const MD_STARTS = /^(#{1,4}\s|```|>|\||!\[|\s*[-*]\s|\s*\d+\.\s|---\s*$)/;
-
-function readerBlocks(ctx, src, base) {
-  const lines = String(src || "").replace(/\r\n?/g, "\n").split("\n");
-  const blocks = [];
-  const heads = [];
-  const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-  let i = 0;
-  let m;
-  while (i < lines.length) {
-    const line = lines[i];
-    if (!line.trim()) { i++; continue; }
-    if ((m = /^(#{1,4})\s+(.*)$/.exec(line))) {
-      const node = el(`h${m[1].length}`, { class: "rh" }, readerInline(ctx, m[2], base));
-      heads.push({ n: m[1].length, text: m[2].replace(/[`*]/g, ""), slug: slugOf(m[2]), node });
-      blocks.push(node);
-      i++;
-      continue;
-    }
-    if (/^```/.test(line)) {
-      const buf = [];
-      i++;
-      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
-      i++;
-      blocks.push(el("pre", { class: "rcode", text: buf.join("\n") }));
-      continue;
-    }
-    if (/^---\s*$/.test(line)) { blocks.push(el("hr", { class: "rrule" })); i++; continue; }
-    if ((m = /^!\[([^\]]*)\]\(([^)\s]+)\)\s*$/.exec(line))) { blocks.push(readerPicture(ctx, m[1], m[2], base)); i++; continue; }
-    if (/^>/.test(line)) {
-      const buf = [];
-      while (i < lines.length && /^>/.test(lines[i])) buf.push(lines[i++].replace(/^>\s?/, ""));
-      blocks.push(el("blockquote", { class: "rquote" }, readerInline(ctx, buf.join(" "), base)));
-      continue;
-    }
-    if (/^\|/.test(line)) {
-      const rows = [];
-      while (i < lines.length && /^\|/.test(lines[i])) rows.push(lines[i++]);
-      const sep = rows.length > 1 && /^\|?\s*:?-{2,}/.test(rows[1].trim());
-      const head = sep ? cells(rows[0]) : null;
-      const body = (sep ? rows.slice(2) : rows).map(cells);
-      blocks.push(el("div", { class: "rtable" }, el("table", {},
-        head ? el("thead", {}, el("tr", {}, head.map((c) => el("th", { class: "kicker" }, readerInline(ctx, c, base))))) : null,
-        el("tbody", {}, body.map((r) => el("tr", {}, r.map((c) => el("td", {}, readerInline(ctx, c, base)))))))));
-      continue;
-    }
-    if (/^\s*([-*]|\d+\.)\s+/.test(line)) {
-      const ordered = /^\s*\d+\./.test(line);
-      const items = [];
-      while (i < lines.length && /^\s*([-*]|\d+\.)\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*([-*]|\d+\.)\s+/, ""));
-      blocks.push(el(ordered ? "ol" : "ul", { class: "rlist" }, items.map((it) => el("li", {}, readerInline(ctx, it, base)))));
-      continue;
-    }
-    const buf = [];
-    do { buf.push(lines[i++]); } while (i < lines.length && lines[i].trim() && !MD_STARTS.test(lines[i]));
-    blocks.push(el("p", { class: "rp" }, readerInline(ctx, buf.join(" "), base)));
-  }
-  return { blocks, heads };
+/* what this page gives desktop/ui/reader.js, the renderer of her markdown it shares with the admin panel (v5.9 LUMI-382) */
+function readerHost(ctx, plain) {
+  return { plain: !!plain,
+    open: (path, isDir, anchor) => openTarget(ctx, path, isDir, anchor),
+    jump: (slug) => scrollToSlug(ctx, slug),
+    picture: (path) => pictureURL(ctx.host, path),
+    external: openExternal,
+    words: { external: t("reader.external"), open: t("actions.open"), openFile: (path) => t("reader.open_file", { path }) } };
 }
 
 function scrollToSlug(ctx, slug) {
@@ -2612,7 +2468,7 @@ async function renderReader(ctx, cur) {
   if (raw) {
     scroller.append(el("div", { class: "rraw" }, rawLines(doc.text), cutNote));
   } else {
-    const built = readerBlocks(ctx, doc.text, dir);
+    const built = readerBlocks(readerHost(ctx), doc.text, dir);
     heads = built.heads;
     scroller.append(el("article", { class: "rpage", lang: "uk" }, built.blocks, cutNote));
   }
@@ -3166,7 +3022,7 @@ function journalDay(ctx, narrow) {
   }
   const older = s.days[i + 1];
   const newer = s.days[i - 1];
-  const prose = { host: ctx.host, state: {}, plain: true };  // the reader's renderer, links and pictures as text
+  const prose = readerHost(ctx, true);  // links into her files and pictures as text
   const sections = (entry.sections || []).map((sec) => el("div", { class: "jentry" + (narrow ? " narrow" : "") },
     el("span", { class: "jtime", text: sec.time || "" }),
     el("div", { class: "jprose rpage", lang: "uk" }, readerBlocks(prose, sec.text, "").blocks)));
@@ -3615,7 +3471,7 @@ function renderStateView(ctx) {
   }
   const d = s.data || {};
   const mood = d.mood;
-  const prose = { host: ctx.host, state: {}, plain: true };  // her reading through the reader's renderer, as text
+  const prose = readerHost(ctx, true);  // her reading, as text
   const th = mood ? themeInfo(mood.theme) : null;
   const moodSection = el("section", { class: "smood", "aria-label": t("state.mood") },
     el("span", { class: "kicker", text: t("state.mood") }),
