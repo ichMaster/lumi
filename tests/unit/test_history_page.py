@@ -9,6 +9,7 @@ seed, her reasoning, a stamp, the machine's markup."""
 from __future__ import annotations
 
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -194,7 +195,8 @@ def test_her_own_angle_and_square_brackets_stay_and_are_found():
 
 @pytest.mark.parametrize("stamp", ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00", "", "учора"])
 def test_one_unreadable_stamp_never_breaks_a_page(stamp):
-    lost = [make_message("s1", "owner", "lili", "загублена", ts=stamp)]
+    # make_message stamps an empty time with the machine's own clock: the record itself must hold the stamp
+    lost = [replace(make_message("s1", "owner", "lili", "загублена"), ts=stamp)]
     assert _texts(_page(lost + _turn(NOW, "питання", "відповідь"))) == ["відповідь", "питання", "загублена"]
 
 
