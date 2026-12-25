@@ -41,6 +41,7 @@ class MoodState:
     resolution: str  # the short paragraph injected into the prompt / shown by /mood
     reading: str     # the full reading — logged, never injected or shown
     theme: str | None = None  # v0.11 face theme the mood chose for the day (None → default)
+    made_at: str | None = None  # v5.7: when the reading was made, "2026-12-25T07:12+02:00" (None → not known)
 
 
 # The face-theme line the mood call appends ("ТЕМА: <name>") — parsed out, never injected. The model

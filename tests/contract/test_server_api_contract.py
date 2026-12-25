@@ -860,8 +860,8 @@ def test_v44_today_answers_with_its_shape_and_never_computes_the_mood(tmp_path):
     assert set(body["closeness"]) == {"level", "name"} and body["plan"] is None
     core.ensure_mood()
     mood = client.get("/v1/today", headers=AUTH).json()["mood"]
-    assert mood == {"resolution": "Зосереджена, без поспіху.", "reading": "Тиха ніч.", "theme": "quiet-collapse",
-                    "made_at": None}
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d([+-]\d\d:\d\d)?", mood.pop("made_at"))  # v5.7: when it was made
+    assert mood == {"resolution": "Зосереджена, без поспіху.", "reading": "Тиха ніч.", "theme": "quiet-collapse"}
 
 
 def test_v44_the_schedule_answers_with_every_entry(tmp_path):

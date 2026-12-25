@@ -34,10 +34,10 @@ class _Clock:
         return self.now
 
 
-def _core(tmp_path, clock, *, natal=NATAL, bio=True, llm=None):
+def _core(tmp_path, clock, *, natal=NATAL, bio=True, llm=None, **kw):
     return Core(llm=llm or MockLLMClient(READING), repository=JsonRepository(tmp_path / "s.json"), canon="C",
                 model="m", clock=clock, natal=natal, mood_enabled=True, biorhythms_enabled=bio,
-                theme_descriptions={"quiet-collapse": "вигорання"})
+                theme_descriptions={"quiet-collapse": "вигорання"}, **kw)
 
 
 # --- mood_body ---------------------------------------------------------------------------------------------------
@@ -89,10 +89,33 @@ def test_today_is_the_structured_mood_biorhythm_and_closeness(tmp_path):
     assert len(core._llm.calls) == calls  # the view itself never calls the model
     assert view["date"] == "2026-11-18" and view["plan"] is None
     assert view["mood"] == {"resolution": core.mood, "reading": mood_body(READING), "theme": "quiet-collapse",
-                            "made_at": None}
+                            "made_at": "2026-11-18T09:00+00:00"}
     assert view["biorhythms"] == biorhythm_detail(BIRTH, date(2026, 11, 18))
     level, name = core.closeness_status()
     assert view["closeness"] == {"level": level, "name": name}
+
+
+def test_v57_the_moods_time_survives_a_restart(tmp_path):
+    """v5.7 LUMI-372: a fresh mood has the clock's time; restored from the mood log, the time of its call in the ledger
+    (today's newest); without a ledger the time isn't known and the mood is still there."""
+    from core.cache_log import CacheEvent, append_event
+
+    clock = _Clock(datetime(2026, 11, 18, 7, 12, tzinfo=UTC))
+    log, ledger = tmp_path / "mood.log", tmp_path / "cache-log.jsonl"
+    first = _core(tmp_path / "a", clock, mood_log_path=log)
+    first.ensure_mood()
+    assert first.today_view()["mood"]["made_at"] == "2026-11-18T07:12+00:00"
+    clock.now = datetime(2026, 11, 18, 15, 0, tzinfo=UTC)  # a restart in the afternoon
+    unknown = _core(tmp_path / "b", clock, mood_log_path=log, cache_log_path=ledger)
+    unknown.ensure_mood()
+    assert unknown.today_view()["mood"]["made_at"] is None and unknown._llm.calls == []
+    for ts, kind in (("2026-11-17T07:00:05+00:00", "mood"), ("2026-11-18T07:12:31+00:00", "mood"),
+                     ("2026-11-18T09:00:00+00:00", "reply")):
+        append_event(ledger, CacheEvent(ts=ts, kind=kind, cache_read=0, cache_write=0, input=1, output=1, gap_s=None,
+                                        cause="none"))
+    known = _core(tmp_path / "c", clock, mood_log_path=log, cache_log_path=ledger)
+    known.ensure_mood()
+    assert known.today_view()["mood"]["made_at"] == "2026-11-18T07:12+00:00" and known._llm.calls == []
 
 
 def test_the_view_never_computes_the_mood(tmp_path):

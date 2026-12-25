@@ -3597,6 +3597,11 @@ async function stateLoad(ctx) {
   renderStateView(ctx);
 }
 
+function stateMeta(d) {  // "Friday, 25 December · made at 07:12"; the day alone while the mood's time isn't known (v5.7)
+  const made = /T(\d{2}:\d{2})/.exec((d.mood && d.mood.made_at) || "");
+  return made ? t("state.made_at", { day: longDay(d.date), time: made[1] }) : longDay(d.date);
+}
+
 function stateReload(ctx) { ctx.state.ctx = null; VIEW_KINDS.state(ctx); }
 
 function renderStateView(ctx) {
@@ -3637,7 +3642,7 @@ function renderStateView(ctx) {
       el("span", { class: "kicker", text: t("state.plan") }),
       el("div", { class: "splanbox" }, el("span", { class: "splan1", text: t("state.plan_placeholder") }),
         el("span", { class: "splan2", text: t("state.plan_later") }))));
-  const meta = d.date ? el("span", { class: "vmeta", text: longDay(d.date) }) : null;
+  const meta = d.date ? el("span", { class: "vmeta", text: stateMeta(d) }) : null;
   paint(ctx, viewFrame([title, meta], el("div", { class: "sgrid" + (narrow ? " narrow" : "") }, moodSection, side)));
 }
 

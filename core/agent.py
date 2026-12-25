@@ -1073,7 +1073,7 @@ class Core:
         ``/closeness``: ``{date, mood, biorhythms, closeness, plan}``.
 
         ``mood`` is ``{resolution, reading, theme, made_at}`` only when today's mood is already computed (``reading``
-        is its body, :func:`core.mood.mood_body`; ``made_at`` is ``None`` — the mood keeps no time), else ``None``.
+        is its body, :func:`core.mood.mood_body`; ``made_at`` — when it was made, ``None`` if not known), else ``None``.
         ``biorhythms`` (:func:`core.biorhythm.biorhythm_detail`) are computed from the birth date and the clock when
         they are on, else ``[]``. ``cycle`` (v4.4 LUMI-319) is :meth:`cycle_view`. ``plan`` waits for v5.7. Read-only:
         never a model call, never computes the mood."""
@@ -1089,7 +1089,7 @@ class Core:
             "date": today.isoformat(),
             "cycle": self.cycle_view(),
             "mood": ({"resolution": mood.resolution, "reading": mood_body(mood.reading), "theme": mood.theme,
-                      "made_at": None} if mood is not None and mood.date == today.isoformat() else None),
+                      "made_at": mood.made_at} if mood is not None and mood.date == today.isoformat() else None),
             "biorhythms": bio,
             "closeness": {"level": level, "name": name},
             "plan": None,
@@ -2092,6 +2092,19 @@ class Core:
             return None
         return reading_from_log(text, today)
 
+    def _mood_call_time(self, today: str) -> str | None:
+        """v5.7: when today's reading was made — the time of today's newest ``mood`` call in ``cache-log.jsonl`` (the
+        mood log keeps the date only); ``None`` without one."""
+        if self._cache_log_path is None:
+            return None
+        from core import cache_log
+
+        try:
+            made = [e.ts for e in cache_log.load_events(self._cache_log_path) if e.kind == "mood" and e.ts[:10] == today]
+            return datetime.fromisoformat(made[-1]).isoformat(timespec="minutes") if made else None
+        except Exception:  # noqa: BLE001 — an unreadable ledger: the time isn't known, the mood is
+            return None
+
     def _ensure_mood(self) -> None:
         """Compute today's mood once per local day (cached); **log the full reading**.
 
@@ -2143,6 +2156,7 @@ class Core:
         self._mood = MoodState(
             date=today, resolution=split_resolution(strip_theme(reading)), reading=reading,
             theme=theme,
+            made_at=self._clock().isoformat(timespec="minutes") if fresh else self._mood_call_time(today),
         )
         if not fresh:
             return  # restored from today's log — already logged, nothing to append

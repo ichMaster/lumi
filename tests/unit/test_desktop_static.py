@@ -726,6 +726,19 @@ console.log(JSON.stringify([
                    "22 Nov 20:00", "\u2014", "high", "mid", "low", 71, "140,28.0"]
 
 
+def test_v57_the_state_head_says_when_the_mood_was_made():
+    js = _js()
+    consts = "".join("const " + name + " = " + js.split("const " + name + " = ", 1)[1].split(";", 1)[0] + ";"
+                     for name in ("MONTHS", "WEEKDAYS"))
+    start = js.index("function longDay(")
+    got = _node_eval(consts + "function t(k, v) { return `${v.day} \u00b7 made at ${v.time}`; }" + _fn("dayOf")
+                     + js[start:js.index("\n", start) + 1] + _fn("stateMeta") + """
+const day = "2026-12-25";
+console.log(JSON.stringify([stateMeta({ date: day, mood: { made_at: "2026-12-25T07:12+02:00" } }),
+  stateMeta({ date: day, mood: { made_at: null } }), stateMeta({ date: day, mood: null })]));""")
+    assert got == ["Friday, 25 December \u00b7 made at 07:12", "Friday, 25 December", "Friday, 25 December"]
+
+
 # --- v4.4 LUMI-318: a turn's tools in the details panel ------------------------------------------------------------
 
 def test_v44_the_details_panel_lists_the_last_replys_tools_only_when_the_server_sent_them():
