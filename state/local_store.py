@@ -105,6 +105,8 @@ class JsonRepository:
         self._load()
         self._guard_with_lock()
 
+    _LOCKS_ITSELF: frozenset[str] = frozenset()  # public methods that take ``_lock`` for a part of their work only
+
     def _guard_with_lock(self) -> None:
         """Wrap every public method so it runs under ``_lock`` (read or write).
 
@@ -113,7 +115,7 @@ class JsonRepository:
         another thread is iterating. ``_persist``/``_load`` (private) run inside these, reentrant.
         """
         for name in dir(type(self)):
-            if name.startswith("_") or not callable(getattr(type(self), name)):
+            if name.startswith("_") or name in self._LOCKS_ITSELF or not callable(getattr(type(self), name)):
                 continue
             bound = getattr(self, name)
 

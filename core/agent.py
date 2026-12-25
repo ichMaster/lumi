@@ -1573,8 +1573,7 @@ class Core:
         tool calls from ``tools.jsonl``. Read-only: no turn lock, no model call."""
         tools = _ledgers.read_records(self._tools_ledger_path) if self._tools_ledger_path else []
         return history_page(self._repo.messages_for(self._user_id), tools, now=self._clock(), before=before,
-                            limit=limit, date=date, channels=channels, query=query, all_time=all_time,
-                            voice_tags=bool(self._voice_tags))
+                            limit=limit, date=date, channels=channels, query=query, all_time=all_time)
 
     def run_directive(
         self,

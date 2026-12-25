@@ -39,6 +39,8 @@ def _unpack_vector(blob: bytes) -> tuple[float, ...]:
 class SqliteRepository(JsonRepository):
     """A :class:`~core.repository.Repository` with the hot path (messages + closeness) in SQLite."""
 
+    _LOCKS_ITSELF = frozenset({"messages_for"})
+
     def __init__(self, path: str | Path) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -135,8 +137,10 @@ class SqliteRepository(JsonRepository):
         return self._messages_of(rows)
 
     def messages_for(self, user_id: str) -> list[Message]:
-        # v5.7: one pass over the user's rows (never a query a session)
-        rows = self._db.execute("SELECT data FROM messages WHERE user_id = ? ORDER BY seq", (user_id,)).fetchall()
+        # v5.7: one pass over the user's rows (never a query a session); decoded outside the lock — a running turn's
+        # writes wait for the SELECT alone (code review #9)
+        with self._lock:
+            rows = self._db.execute("SELECT data FROM messages WHERE user_id = ? ORDER BY seq", (user_id,)).fetchall()
         return self._messages_of(rows)
 
     @staticmethod

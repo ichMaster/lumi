@@ -8,13 +8,15 @@ What a page never holds:
 
 * **a hidden seed** — a turn she starts herself is stored as a pair whose ``user`` text is the directive she was given
   («(ти щойно подумала: …»), not the owner's words. It is left out and never searched; her line says ``own: true``;
-* **her reasoning** — it isn't stored; an old reply that still holds a ``<think>`` block, a leading time stamp or a
-  voice tag is read without them (the stored record is never changed);
+* **her reasoning and the machine's markup** — neither belongs to a reply; an old one that still holds a ``<think>``
+  block, a leading time stamp, a reply tag or a tool call spelled out as text is read without them (the stored record is
+  never changed). Every other ``<…>`` and ``[…]`` is her own words — HTML, ``List<String>``, a song's ``[Chorus]``;
 * **the room's lines** — they are in the space's own store, which nothing here opens.
 """
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta, tzinfo
@@ -23,10 +25,10 @@ from functools import cache
 from typing import Any
 
 from core.clock import strip_leading_stamp
-from core.prompt import split_reasoning
+from core.prompt import split_emotion, split_intent, split_reasoning, split_style
 from core.repository import Message
 from core.scheduler import spoken_seed
-from core.thoughts import clean_thought, decode_thought_cursor, encode_thought_cursor
+from core.thoughts import decode_thought_cursor, encode_thought_cursor
 
 HISTORY_PAGE_MAX = 100  # messages a page holds
 HISTORY_TEXT_MAX = 16_000  # characters of one message (the rest → "cut")
@@ -35,20 +37,25 @@ HISTORY_SEARCH_DAYS = 30  # a search's window unless all time is asked for
 CHANNEL_NONE = "none"  # a message without a channel: older than v5.1, or a turn of her own
 HISTORY_CHANNELS = ("window", "tui", "cli", "api", "telegram", CHANNEL_NONE)
 
+# What models wrote into old replies beside the reply's own tags: a call spelled out as text, reasoning in a tag of the
+# model's own — gone with what it holds — and the state's markup, whose marker alone goes.
+_BLOCK = r"tools?[._]\w+|tool_code|api_(?:call|response)|function_calls?|invoke|parameter|t_think|think\w*|thoughts?"
+_BLOCK_RE = re.compile(rf"<({_BLOCK})\b[^<>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_MARKER_RE = re.compile(rf"</?(?:{_BLOCK}|state|relation|intensity|emation)\b[^<>\n]*(?:>|\Z)", re.IGNORECASE)
+
 
 @cache
-def _seed_start() -> str:
-    """The words every seed stored before v5.7 begins with."""
-    return spoken_seed("\0").split("\0")[0]
+def _seed_starts() -> tuple[str, ...]:
+    """How the seeds stored before v5.7 begin: a thought she went on to say, the v0.4 idle nudge (June 2026)."""
+    return spoken_seed("\0").split("\0")[0], "це меседж щоб ти написала перша"
 
 
 def _instant(ts: str) -> datetime:
     """A stored stamp as an aware instant (a naive one is the server's local time; an unreadable one sorts first)."""
     try:
-        when = datetime.fromisoformat(ts)
-    except (TypeError, ValueError):
+        return datetime.fromisoformat(ts).astimezone(UTC)
+    except (TypeError, ValueError, OverflowError):  # OverflowError: a stamp at the very edge of the calendar
         return datetime(1970, 1, 1, tzinfo=UTC)
-    return when.astimezone(UTC)
 
 
 def _key(when: datetime) -> str:
@@ -57,14 +64,21 @@ def _key(when: datetime) -> str:
 
 def _is_seed(m: Message) -> bool:
     """Whether a ``user`` message is the hidden seed of her own turn: marked since v5.7, known by its words before."""
-    return m.role == "user" and (m.own is True or (m.channel is None and m.text.startswith(_seed_start())))
+    return m.role == "user" and (m.own is True or (m.channel is None and m.text.startswith(_seed_starts())))
 
 
-def shown_text(m: Message, *, voice_tags: bool = False) -> str:
-    """A message's text as it is read: the owner's unchanged, hers without a stamp, reasoning or tags."""
-    if m.role == "user":
+def shown_text(m: Message) -> str:
+    """A message's text as it is read: the owner's unchanged, hers without a stamp, reasoning, the reply's tags and the
+    machine's markup. One that was nothing else reads ``…``."""
+    if m.role == "user" or not m.text:
         return m.text
-    return clean_thought(split_reasoning(strip_leading_stamp(m.text))[1], voice_tags=voice_tags)
+    text = split_reasoning(strip_leading_stamp(m.text))[1]
+    for split in (split_emotion, split_intent, split_style):
+        text = split(text)[1]
+    clean = _MARKER_RE.sub("", _BLOCK_RE.sub("", text))
+    if clean != text:
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(line.rstrip() for line in clean.split("\n")))
+    return text.strip() or "…"
 
 
 def _day_end(day: str, zone: tzinfo | None) -> str:
@@ -99,7 +113,7 @@ def _tools_by_turn(records: Iterable[dict[str, Any]], turns: set[str]) -> dict[s
 
 def history_page(messages: Sequence[Message], tools: Sequence[dict[str, Any]] = (), *, now: datetime,
                  before: str | None = None, limit: int = HISTORY_PAGE_MAX, date: str | None = None,
-                 channels: Sequence[str] = (), query: str = "", all_time: bool = False, voice_tags: bool = False,
+                 channels: Sequence[str] = (), query: str = "", all_time: bool = False,
                  zone: tzinfo | None = None) -> dict[str, Any]:
     """One page of the conversation, newest first: ``{items, next, next_day, search, tools_from}``.
 
@@ -139,7 +153,7 @@ def history_page(messages: Sequence[Message], tools: Sequence[dict[str, Any]] = 
     def matches(m: Message) -> bool:
         if not shown(m):
             return False
-        return not needle or (needle in m.text.casefold() and needle in shown_text(m, voice_tags=voice_tags).casefold())
+        return not needle or needle in (shown_text(m) if "<" in m.text or m.text.lstrip()[:1] == "[" else m.text).casefold()
 
     first = 0
     if needle and not all_time:
@@ -169,7 +183,7 @@ def history_page(messages: Sequence[Message], tools: Sequence[dict[str, Any]] = 
     items = []
     for i in picked:
         m = stream[i][1]
-        text = shown_text(m, voice_tags=voice_tags)
+        text = shown_text(m)
         hers = m.role == "lili"
         items.append({
             "when": local(m).isoformat(timespec="seconds"), "role": m.role, "text": text[:HISTORY_TEXT_MAX],

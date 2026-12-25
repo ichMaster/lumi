@@ -4,10 +4,11 @@ core give it (``Repository.messages_for``, ``Message.pictures`` / ``own``, ``Cor
 Pinned: newest first, back to the first message, each exactly once — also with equal stamps, a message written between
 two pages, and UTC stamps beside local ones; the jump to a day; the channel filter with a message without a channel; the
 search (any case, 30 days or all time, its counts); the tools joined by the turn's stamp; and what never shows: a hidden
-seed, her reasoning, a stamp, a voice tag."""
+seed, her reasoning, a stamp, the machine's markup."""
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -162,11 +163,39 @@ def test_a_hidden_seed_never_shows_and_her_line_says_she_spoke_first():
     assert _texts(found) == ["Я тут подумала…"] and found["search"]["messages"] == 2
 
 
-def test_her_reasoning_a_stamp_and_a_voice_tag_never_show():
-    messages = _turn(NOW, "[2026-12-25 12:00] як є", "[2026-12-25 12:00] <think>таємне</think>[sighs] Добре.<emotion>calm</emotion>")
-    hers, asked = _page(messages, voice_tags=True)["items"]
-    assert hers["text"] == "Добре." and asked["text"] == "[2026-12-25 12:00] як є"  # the owner's words as written
+def test_the_june_idle_nudge_is_a_seed_too():
+    nudge = _turn(NOW - timedelta(days=2), "це меседж щоб ти написала перша, давай про погоду", "Дощ іде.", channel=None)
+    page = _page(nudge + _turn(NOW, "це меседж щоб ти написала перша — я такого не писав", "Ага."))  # through a channel: his words
+    assert [(i["role"], i["own"]) for i in page["items"]] == [("lili", False), ("user", False), ("lili", True)]
+
+
+@pytest.mark.parametrize("stored,shown", [
+    ("[2026-12-25 12:00] <think>таємне</think>Добре.<emotion>calm 0.4</emotion><intent>deepen</intent><style>тиха</style>", "Добре."),
+    ("<t_think>таємне\nдовге</t_think>\n\nДобре.", "Добре."),
+    ("Добре.\n\n<tools.set_state>\n<state emotion=\"calm\" intensity=\"0.6\" />\n<relation warmth=\"0.5\" />\n</tools.set_state>", "Добре."),
+    ("Добре.\n<relation warmth=0.8 vulnerability=0.5 playful=0.1>", "Добре."),
+    ("<tool_code>таємне()</tool_code><api_response>{}</api_response>", "…"),  # nothing else in it
+])
+def test_the_machines_markup_and_her_reasoning_never_show(stored, shown):
+    messages = _turn(NOW, "[2026-12-25 12:00] <think>як є</think>", stored)
+    hers, asked = _page(messages)["items"]
+    assert hers["text"] == shown and asked["text"] == "[2026-12-25 12:00] <think>як є</think>"  # the owner's words as written
     assert _page(messages, query="таємне")["items"] == []
+
+
+def test_her_own_angle_and_square_brackets_stay_and_are_found():
+    # code review #2: the history cleaned a reply as a thought, where every <…> goes
+    text = "Ось: `<b>жирний</b>`, `List<String>`, `ssh <host>`, `dict[str, int]`.\n\n[Chorus]\nДощ, a < b\n```html\n<p>Привіт</p>\n```"
+    messages = _turn(NOW, "?", text)
+    assert _page(messages)["items"][0]["text"] == text
+    for query in ("жирний", "list<string>", "dict[str", "[chorus]", "<p>привіт"):
+        assert _page(messages, query=query)["search"]["matches"] == 1, query
+
+
+@pytest.mark.parametrize("stamp", ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59-05:00", "", "учора"])
+def test_one_unreadable_stamp_never_breaks_a_page(stamp):
+    lost = [make_message("s1", "owner", "lili", "загублена", ts=stamp)]
+    assert _texts(_page(lost + _turn(NOW, "питання", "відповідь"))) == ["відповідь", "питання", "загублена"]
 
 
 def test_a_long_message_is_cut_and_says_so():
@@ -185,6 +214,27 @@ def test_messages_for_is_one_users_across_the_sessions_and_survives_a_reopen(tmp
         got = opened.messages_for("owner")
         assert [(m.text, m.pictures, m.own) for m in got] == [("1", ("art/a.png",), None), ("2", None, None)]
         assert [m.text for m in opened.messages_for("ada")] == ["чуже"] and opened.messages_for("nobody") == []
+
+
+def test_the_conversation_is_decoded_outside_the_stores_lock(tmp_path, monkeypatch):
+    # code review #9: a running turn's writes wait for the SELECT alone
+    repo = SqliteRepository(tmp_path / "s.json")
+    repo.append_message(make_message(repo.create_session("owner").id, "owner", "lili", "1"))
+    free, decode = [], SqliteRepository._messages_of
+
+    def probe():
+        free.append(repo._lock.acquire(blocking=False))
+        if free[-1]:
+            repo._lock.release()
+
+    def decoding(rows):
+        other = threading.Thread(target=probe)  # the lock is re-entrant: only another thread can tell
+        other.start()
+        other.join()
+        return decode(rows)
+
+    monkeypatch.setattr(SqliteRepository, "_messages_of", staticmethod(decoding))
+    assert [m.text for m in repo.messages_for("owner")] == ["1"] and free == [True]
 
 
 @pytest.mark.parametrize("origin,own", [(usage_origin.ORIGIN_TURN, None), ("", None), (usage_origin.ORIGIN_IDLE, True),
