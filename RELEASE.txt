@@ -1,6 +1,16 @@
 Lumi — Release notes
 ====================
 
+Version 5.7.0 (2026-12-25)
+---------------------------
+- v5.7 — Лілі in the panel I: her state as the window shows it, and the conversation history of either instance; the seventh phase of v5, the admin panel II (the owner, 2026-11-20).
+- GET /v1/history (owner only, read-only, no turn lock, no model call): the conversation by pages of at most 100 messages — a cursor, a day, a channel filter, a search over the last 30 days or all time — with each reply's emotion, move, pictures and tools (their outcome, input line and duration); never her hidden reasoning, never the seeds of her own thoughts, never the room's lines (LUMI-371).
+- The mood of the day says when it was made, in /v1/today and in the window's State (LUMI-372).
+- The panel reads an instance's owner routes with the instance's own token, on its side; the token never reaches the page (LUMI-373).
+- The State view from the v5 design — the mood, the theme, the biorhythms, the hormonal cycle, the closeness, the last reply — and her mood and last reply on the Overview's card (LUMI-374).
+- The History view from the v5 design: the days, "Load earlier", the channels, the search with its matches, "Jump to" a date, her pictures, a reply's folded tools (LUMI-375).
+- Code review: sixteen findings fixed — her replies keep their <…> and [...] in the history, the owner's Telegram and dictated lines are never taken for hidden ones by the in-process TUI, the June nudges are not shown as the owner's words, a search still loading no longer mixes two lists, a part of her state that didn't answer says so (MEDIUM); eight LOW ones. A store written by a newer version now loads, so the next version can be rolled back (MEDIUM).
+
 Version 5.6.0 (2026-12-25)
 ---------------------------
 - v5.6 — her texts and the prompt: her authored texts edited from the panel, and the last turn's prompt with a copy button; the sixth phase of v5, the admin panel II (the owner, 2026-11-20).

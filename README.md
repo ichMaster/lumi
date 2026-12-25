@@ -12,7 +12,14 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.6.0 — Her texts and the prompt** (version 5; version 4 complete, last 4.8.1).
+**5.7.0 — Her state and the conversation history** (version 5; version 4 complete, last 4.8.1).
+- **State:** the panel shows her as the window does, for either instance — the mood of the day with the time it was made,
+  the theme, the biorhythms, the hormonal cycle, the closeness, her last reply; the Overview's card has her mood and last
+  reply.
+- **History:** the conversation by pages and days — a filter by channel, a search over the last 30 days or all time, a
+  jump to a date, her pictures, and each reply's tools with their outcome and duration.
+
+**5.6.0 — Her texts and the prompt** (version 5).
 - **Texts:** twelve of her authored texts — the canon, the inner voice, the closeness levels, the seeds and others —
   edited in the panel for one instance, as its own copy beside its settings: checked while you type, saved as a plan
   with its diff and restart, rolled back from the history, copied from dev to prod, downloaded as a patch. When a
