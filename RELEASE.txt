@@ -1,6 +1,11 @@
 Lumi — Release notes
 ====================
 
+Version 5.9.1 (2026-12-25)
+---------------------------
+- The panel's Prompt view: the figures and the copy buttons stay in place when a part of the prompt is chosen; the outline and the text scroll under them. A refresh or a copy keeps the place in the text.
+- One test of the history page no longer depends on the time of day it runs at.
+
 Version 5.9.0 (2026-12-25)
 ---------------------------
 - v5.9 — the window's views in the panel, for both instances: her thoughts, gallery, journal and files, read-only; the ninth phase of v5, the admin panel II (the owner, 2026-11-20).

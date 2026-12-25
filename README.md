@@ -12,7 +12,7 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.9.0 — Her thoughts, gallery, journal and files in the panel** (version 5; version 4 complete, last 4.8.1).
+**5.9.1 — Her thoughts, gallery, journal and files in the panel** (version 5; version 4 complete, last 4.8.1).
 - **Thoughts:** her thought stream by day, with the kinds and their counts, spoken or silent, and what each thought started from.
 - **Gallery:** her pictures and the trash's, each whole in a lightbox with its size, pixels, time, and — for the ones made since
   v5.1 — the model and when it went to Telegram.
