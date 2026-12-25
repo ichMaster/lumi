@@ -66,14 +66,14 @@ def _memory_eval(tmp_path, view, body):
                   + f"\nconst STRINGS = {json.dumps(_strings())};\nconst BASE = {json.dumps(base)};\n"
                   + f"const state = {{ view: {json.dumps(view)}, instance: 'prod', agent: 'lili', token: {json.dumps(ADMIN_TOKEN)},"
                   + " instances: ['prod', 'dev'] };\n" + """
-const SECTION = new N("section"), DIALOGS = new N("dialogs"), calls = [], toasts = [], scrolls = [], asked = [];
-const $ = (sel) => (sel === `#${state.view}` ? SECTION : sel === "#dialog-root" ? DIALOGS : null);
+const SECTION = new N("section"), DIALOGS = new N("dialogs"), APP = new N("app"), calls = [], toasts = [], scrolls = [], asked = [];
+const $ = (sel) => (sel === `#${state.view}` ? SECTION : sel === "#dialog-root" ? DIALOGS : sel === "#app" ? APP : null);
 document.addEventListener = (k, f) => { document.on = { ...document.on, [k]: f }; };
 document.removeEventListener = (k) => { delete document.on[k]; };
 const pad2 = (n) => String(n).padStart(2, "0"), clock = (d) => d.toTimeString().slice(0, 8);
-const count = (n) => n == null ? "—" : String(n), agentName = () => "Lili", logout = () => {}, retryNow = () => {};
+const count = (n) => n == null ? "—" : String(n), agentName = () => "Lili", logout = () => { if (dialogClose) dialogClose(); }, retryNow = () => {};
 const showToast = (m, tone) => toasts.push(tone ? [m, tone] : [m]), loadingState = () => el("div", { class: "state-loading" });
-let LIMIT = 0, GATE = null, BUSY = 0, LOST = false, dialogOpen = false;
+let LIMIT = 0, GATE = null, BUSY = 0, LOST = false, dialogOpen = false, dialogClose = null;
 const refused = (status, detail) => ({ ok: false, status, json: async () => ({ detail }) });
 const over = globalThis.fetch;
 const fetch = async (path, o = {}) => {
@@ -84,7 +84,7 @@ const fetch = async (path, o = {}) => {
   return over(BASE + path + (LIMIT && !o.method ? `${path.includes("?") ? "&" : "?"}limit=${LIMIT}` : ""), o);
 };
 const words = (n) => n.textContent.replace(/\\s+/g, " ").trim();
-""" + TALK_DOM + _view_helpers("t", "el", "plural", "emptyState", "errorState", "markParts", "isoLocal", "talkDay") + "async " + _whole("api") + _her_shared() + section + """
+""" + TALK_DOM + _view_helpers("t", "el", "plural", "emptyState", "errorState", "markParts", "isoLocal", "talkDay", "holdPage") + "async " + _whole("api") + _her_shared() + section + """
 const all = (n = SECTION) => n.all();
 const byClass = (c, n) => all(n).filter((x) => (x.className || x.attrs.class || "").split(" ").includes(c));
 const texts = (c, n) => byClass(c, n).map(words);
@@ -139,12 +139,14 @@ def test_a_chosen_day_has_its_week_its_digest_and_its_sessions(tmp_path):
   const { since, until: last } = sumv.ui, pick = async (field, value, bad) => { field.value = value; field.validity = { badInput: bad }; const n = calls.length; field.on.change(); await wait(30); return calls.length - n; };
   since.focus(); out.typing = [await pick(since, "0202-11-09"), await pick(since, "", true)];
   await pick(since, "2026-11-10"); await until(() => sumv.phase === "ok" && sumv.since); out.from = [calls.at(-1)[1], texts("tk-day")];
-  await pick(last, "2026-11-09"); await until(() => sumv.phase === "ok" && sumv.until);  // ends before it begins: that one day
+  await pick(last, "2026-11-09"); await until(() => sumv.phase === "ok" && sumv.until);  // given backwards: the same two days
+  out.back = [calls.at(-1)[1], since.value, last.value]; await pick(since, "2026-11-09"); await until(() => sumv.phase === "ok" && sumv.since === "2026-11-09");
   Object.assign(out, { day: calls.at(-1)[1], shown: [since.value, last.value], tiers: byClass("sm-row").map((r) => r.className.split(" ")[1]), clear: sumv.ui.dates.hidden });
   sumv.ui.dates.on.click(); await until(() => sumv.phase === "ok"); out.all = [calls.at(-1)[1], since.value, byClass("sm-row").length];
 """)
     assert got["typing"] == [0, 0]  # a year half typed and a part cleared ask nothing
     assert got["from"] == ["prod/summaries?since=2026-11-10", ["Tuesday · 2026-11-10"]]
+    assert got["back"] == ["prod/summaries?since=2026-11-09&until=2026-11-10", "2026-11-10", "2026-11-09"]  # and no field is rewritten
     assert got["day"] == "prod/summaries?since=2026-11-09&until=2026-11-09" and got["shown"] == ["2026-11-09", "2026-11-09"]
     assert got["tiers"] == ["week", "day", "session", "digest", "room", "room"] and got["clear"] is False
     assert got["all"] == ["prod/summaries?", "", 7]
@@ -201,6 +203,22 @@ def test_earlier_entries_join_below_and_a_late_answer_changes_nothing(tmp_path):
     assert "dev’s server is older than v5.8" in got["dev"] and got["kept"] == [True, "dev", []]
 
 
+def test_a_search_is_kept_by_a_chip_and_not_stopped_by_a_date_half_typed(tmp_path):  # code review #13-#15
+    got, _ = _memory_eval(tmp_path, "summaries", """
+  await renderSummaries(); const { search, since, until: last } = sumv.ui, chip = (tier) => sumv.ui.chips.find((b) => b.dataset.tier === tier);
+  const type = (field, value, on) => { field.focus(); field.value = value; field.on[on](); };
+  type(search, "дощ", "input"); chip("room").on.click(); await until(() => sumv.phase === "ok"); await wait(30);
+  out.chip = calls.slice(1).map((c) => c[1].replace(/tier=\\w+&/g, "")); let n = calls.length;
+  type(last, "0202-11-09", "change"); type(search, "птахи", "input"); await until(() => sumv.q === "птахи" && sumv.phase === "ok");
+  out.half = [calls.slice(n).map((c) => c[1].replace(/tier=\\w+&/g, "")), sumv.until]; n = calls.length;
+  type(since, "2026-10-01", "change"); await until(() => sumv.since && sumv.phase === "ok"); type(last, "2026-01-10", "change"); await until(() => sumv.until && sumv.phase === "ok");
+  type(last, "2026-11-10", "change"); await until(() => sumv.until === "2026-11-10" && sumv.phase === "ok");  // the month typed digit by digit
+  out.month = [calls.at(-1)[1].split("&").filter((x) => !x.includes("tier")), since.value, last.value];
+""")
+    assert got["chip"] == ["prod/summaries?q=дощ"] and got["half"] == [["prod/summaries?q=птахи"], ""]
+    assert got["month"] == [["since=2026-10-01", "until=2026-11-10", "q=птахи"], "2026-10-01", "2026-11-10"]
+
+
 def test_a_long_digest_is_folded_a_stale_one_says_so_and_a_failure_is_named(tmp_path):
     got, servers = _memory_eval(tmp_path, "summaries", """
   await renderSummaries();
@@ -227,6 +245,8 @@ FACTS = """
   const row = (text) => byClass("fc-row", byClass("fc-list")[0]).find((r) => words(byClass("t", r)[0]) === text);
   const press = async (text, what) => { await button(what, row(text)).on.click(); return toasts.at(-1); };  // the click's own promise
   const dialog = () => DIALOGS.children[0], field = (tag) => all(dialog()).find((x) => x.tag === tag);
+  const esc = (more) => document.on.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {}, ...more });
+  const outside = (more) => { const on = dialog(); on.on.mousedown({ target: on }); on.on.click({ target: on, detail: 1, ...more }); };
   const type = (text) => { field("textarea").typed = text; field("textarea").on.input({ target: field("textarea") }); };
   N.prototype.remove = function () { this.parent.children = this.parent.children.filter((c) => c !== this); };
   N.prototype.setSelectionRange = function (from, to) { this.caret = [from, to]; };
@@ -292,7 +312,7 @@ def test_a_correction_stands_in_the_old_ones_place_and_the_old_one_is_kept(tmp_p
   Object.assign(out, { said: toasts.at(-1), rows: rows(), closed: [DIALOGS.children.length, dialogOpen], focus: document.activeElement.dataset.key, post: calls.at(-1).slice(1) });
   await setFacts({ obsolete: true }); open("любить дощ"); type("любить зливу"); button("Save", dialog()).on.click(); await until(() => toasts.length === 2); out.under = rows().slice(-4).map((r) => r.slice(0, 2));
   open("любить зливу"); const tick = all(dialog()).filter((n) => n.attrs.type === "checkbox")[0]; tick.checked = false; tick.on.change({ target: tick });
-  button("Save", dialog()).on.click(); await until(() => toasts.length === 3); out.same = [toasts.at(-1), calls.at(-1)[2], rows().find((r) => r[0] === "любить зливу")];
+  button("Save", dialog()).on.click(); await until(() => toasts.length === 3); out.same = [toasts.at(-1), calls.findLast((c) => c[0] === "POST")[2], rows().find((r) => r[0] === "любить зливу")];
   button("Add a fact").on.click(); out.add = [texts("dialog-title", dialog()), texts("note", dialog()), button("Save", dialog()).attrs.disabled];
   type("грає на гітарі"); button("Save", dialog()).on.click(); await until(() => toasts.length === 4); out.added = [rows()[0], calls.at(-1)[2], words(fcv.ui.counted), document.activeElement.dataset.key];
   await loadFacts(); out.now = rows().map((r) => r[0]);
@@ -325,7 +345,7 @@ def test_a_refusal_keeps_the_dialog_and_the_text_and_try_again_sends_the_same(tm
     got, _ = _memory_eval(tmp_path, "facts", FACTS + """
   await renderFacts(); button("Correct the fact", row("любить дощ")).on.click(); type("любить зливу");
   button("Save", dialog()).on.click(); out.during = [button("Saving…", dialog()).attrs.disabled, button("Cancel", dialog()).attrs.disabled];
-  document.on.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} }); out.stays = DIALOGS.children.length;
+  out.stays = [esc(), DIALOGS.children.length][1];
   await until(() => texts("fc-refused", dialog()).length); out.failed = [texts("fc-refused", dialog()), !!button("Save", dialog()), field("textarea").typed];
   BUSY = 1; button("Save", dialog()).on.click(); await until(() => button("Try again", dialog())); out.busy = [texts("fc-refused", dialog()), field("textarea").typed];
   button("Try again", dialog()).on.click(); await until(() => toasts.length);
@@ -344,16 +364,21 @@ def test_a_refusal_keeps_the_dialog_and_the_text_and_try_again_sends_the_same(tm
 
 def test_what_was_typed_is_not_lost_by_a_stray_key_or_click(tmp_path):
     got, _ = _memory_eval(tmp_path, "facts", FACTS + """
-  await renderFacts(); const esc = () => document.on.keydown({ key: "Escape", preventDefault() {}, stopPropagation() {} }), add = () => button("Add a fact").on.click();
-  add(); esc(); out.clean = DIALOGS.children.length; add(); dialog().on.click(); out.outside = DIALOGS.children.length;
+  await renderFacts(); const add = () => button("Add a fact").on.click();
+  add(); esc(); out.clean = DIALOGS.children.length; add(); outside(); out.outside = DIALOGS.children.length;
   add(); type("грає"); esc(); out.asked = [texts("fc-refused", dialog()), texts("btn", dialog())];
   button("Keep editing", dialog()).on.click(); out.kept = [field("textarea").typed, texts("btn", dialog()), document.activeElement === field("textarea")];
-  dialog().on.click(); button("Discard it", dialog()).on.click(); out.gone = [DIALOGS.children.length, dialogOpen, "keydown" in document.on, calls.length];
+  esc(); esc({ repeat: true }); out.held = texts("btn", dialog()); esc(); out.again = [field("textarea").typed, texts("btn", dialog())];  // a second Escape: the text
+  outside(); outside({ detail: 2 }); out.twice = texts("btn", dialog()); type("грає на"); out.written = texts("btn", dialog());
+  dialog().on.mousedown({ target: field("textarea") }); dialog().on.click({ target: dialog(), detail: 1 }); out.drag = texts("btn", dialog());
+  outside(); button("Discard it", dialog()).on.click(); out.gone = [DIALOGS.children.length, dialogOpen, "keydown" in document.on, calls.length];
   fcv.embedder = "openai"; add(); type("грає"); out.paid = texts("note", dialog())[0]; button("Cancel", dialog()).on.click(); button("Discard it", dialog()).on.click();
   fcv.embedder = "local"; add(); type("грає"); out.local = texts("note", dialog())[0];
 """)
     assert got["clean"] == 0 and got["outside"] == 0
     assert got["asked"] == [["What you typed isn’t saved."], ["Discard it", "Keep editing"]]
+    assert got["held"] == got["twice"] == ["Discard it", "Keep editing"]  # a key held down, a double click: one question
+    assert got["again"] == ["грає", ["Cancel", "Save"]] and got["written"] == got["drag"] == ["Cancel", "Save"]
     assert got["kept"] == ["грає", ["Cancel", "Save"], True] and got["gone"] == [0, False, False, 1]
     assert got["paid"].endswith("The new text is indexed for her recall by one paid call to openai.")
     assert got["local"].endswith("on the box: nothing is paid.")
@@ -373,3 +398,76 @@ def test_more_facts_join_below_a_late_answer_changes_nothing_and_a_lost_one_is_r
     assert got["more"] == [4, 90, 2] and got["core"] == 3
     assert got["lost"] == [[["prod didn't answer — look at the list before trying again", "bad"]], 4]  # it was written: the list says so
     assert "dev’s server is older than v5.8 She keeps her facts, but it doesn’t serve them yet." in got["old"][0] and got["old"][1] is True
+
+
+def test_the_dialog_belongs_to_its_instance_and_holds_the_page(tmp_path):  # code review #4
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts(); button("Correct the fact", row("любить дощ")).on.click(); out.open = [APP.inert, dialogOpen];
+  type("любить зливу"); state.instance = "dev"; const n = calls.length; button("Save", dialog()).on.click(); await until(() => toasts.length); await wait();
+  out.sent = [calls.slice(n).map((c) => c.slice(0, 2)), texts("inst-tag", SECTION), DIALOGS.children.length, APP.inert]; state.instance = "prod";
+  await renderFacts(); button("Add a fact").on.click(); type("грає"); logout(); out.out = [DIALOGS.children.length, APP.inert, dialogOpen, dialogClose, "keydown" in document.on];
+""")
+    assert got["open"] == [True, True] and got["sent"] == [[["POST", "prod/facts/correct"]], [], 0, False]
+    assert got["out"] == [0, False, False, None, False]
+
+
+def test_the_marks_of_her_prompt_follow_a_change_of_the_core(tmp_path):  # code review #5: two places, three core facts
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  const held = () => byClass("fc-row", byClass("fc-list")[0]).filter((r) => byClass("fc-pin", r)[0].className.includes(" in")).map((r) => words(byClass("t", r)[0]));
+  await renderFacts(); out.start = held();
+  await press("ходить пішки", "Pin in the identity core"); out.pin = [held(), rows().map((r) => r[0]), calls.at(-1)[1]];
+  await press("ходить пішки", "In the identity core and in her prompt — unpin"); out.unpin = held();
+  await press("любить дощ", "Obsolete"); out.gone = [held(), words(fcv.ui.counted)];  // three were kept, two are left: both are in it now
+  await press("ходить пішки", "Obsolete"); out.plain = calls.at(-1)[0];
+""")
+    assert got["start"] == ["любить дощ", "п'є чай, не каву"]
+    assert got["pin"] == [["ходить пішки", "п'є чай, не каву"], ["ходить пішки", "працює вночі", "живе з котом", "любить дощ", "п'є чай, не каву"], "prod/facts?show=core&limit=2"]
+    assert got["unpin"] == ["любить дощ", "п'є чай, не каву"]
+    assert got["gone"] == [["живе з котом", "п'є чай, не каву"], "4 facts · 2 in the core · 2 obsolete"]
+    assert got["plain"] == "POST"  # a fact outside the core moves no other
+
+
+def test_a_lost_answer_in_the_dialog_reads_the_list_behind_it(tmp_path):  # code review #6, #7
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts(); button("Correct the fact", row("працює вночі")).on.click(); type("працює вдень"); LOST = true;
+  button("Save", dialog()).focus(); button("Save", dialog()).on.click(); await until(() => row("працює вдень"));
+  out.lost = [texts("fc-refused", dialog()), rows().map((r) => r[0]), DIALOGS.children.length, words(document.activeElement)];
+  LOST = false; button("Save", dialog()).on.click(); await until(() => !button("Saving…", dialog())); await wait(); out.again = texts("fc-refused", dialog()); esc(); button("Discard it", dialog()).on.click();
+  BUSY = 1; button("Correct the fact", row("ходить пішки")).on.click(); type("бігає"); const n = calls.length; button("Save", dialog()).focus(); button("Save", dialog()).on.click(); await until(() => button("Try again", dialog())); await wait();
+  out.busy = [calls.length - n, words(document.activeElement)];
+""")
+    assert got["lost"] == [["prod didn't answer — look at the list before trying again"], ["працює вдень", "ходить пішки", "живе з котом", "любить дощ", "п'є чай, не каву"], 1, "Save"]
+    assert got["again"] == ["the fact is obsolete — restore it first"] and got["busy"] == [1, "Try again"]
+
+
+def test_a_change_keeps_the_keyboards_place_and_a_double_click_is_one(tmp_path):  # code review #7, #12
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  await renderFacts(); const n = calls.length, on = button("Obsolete", row("живе з котом")); on.focus(); const going = on.on.click({ detail: 1 });
+  const again = button("Obsolete", row("живе з котом")); out.during = [document.activeElement === again, again.attrs["aria-disabled"], again.attrs.disabled ?? null];
+  await again.on.click({ detail: 1 }); button("Correct the fact", row("живе з котом")).on.click(); out.opened = DIALOGS.children.length; await going;
+  out.after = [words(document.activeElement), document.activeElement.attrs["aria-disabled"] ?? null];
+  await button("Obsolete", row("любить дощ")).on.click({ detail: 2 }); out.posts = calls.slice(n).filter((c) => c[0] === "POST").map((c) => c[2].fact);
+""")
+    assert got["during"] == [True, "true", None] and got["opened"] == 0
+    assert got["after"] == ["Restore", None] and got["posts"] == ["живе з котом"]
+
+
+def test_the_list_is_read_again_when_a_change_moves_what_belongs_in_it(tmp_path):  # code review #9, #10, #11, #15, #16
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  const names = () => rows().map((r) => r[0]), add = async (text) => { button("Add a fact").on.click(); type(text); const n = toasts.length; button("Save", dialog()).on.click(); await until(() => toasts.length > n); await wait(30); };
+  LIMIT = 2; await renderFacts(); LIMIT = 0; await press("працює вночі", "Obsolete"); out.last = [names(), !!button("Load more")];  // the last of the two listed
+  await setFacts({ show: "obsolete" }); out.gone = names(); await press("працює вночі", "Restore"); out.stands = rows().find((r) => r[0] === "працює вночі")[1];
+  button("Correct the fact", row("працює вночі")).on.click(); type("працює ночами"); button("Save", dialog()).on.click(); await until(() => row("працює вночі") && !DIALOGS.children.length && row("працює вночі").className.includes("gone"));
+  out.corrected = names().sort(); await add("грає на гітарі"); out.added = names().sort();
+  fcv.ui.search.value = "дощ"; await setFacts({ show: "all" }); out.typed = [calls.at(-1)[1], names(), words(fcv.ui.counted).split(" · ")[0]];
+  await press("любить дощ", "Obsolete"); out.left = [names(), words(fcv.ui.counted).split(" · ")[0]]; await press("любить дощ", "Restore"); out.back = words(fcv.ui.counted).split(" · ")[0];
+  await add("не любить сніг"); out.other = names(); await add("гуляє під дощем"); out.match = [names(), words(fcv.ui.counted).split(" · ")[0]];
+  fcv.ui.search.value = "п'є"; await setFacts({ show: "core" }); out.line = [names(), texts("fc-line")];
+""")
+    assert got["last"] == [["ходить пішки", "живе з котом", "любить дощ", "п'є чай, не каву"], False]  # none is skipped
+    assert got["gone"] == ["працює вночі", "працює вранці"] and got["stands"] == ""
+    assert got["corrected"] == got["added"] == ["працює вночі", "працює вранці"]
+    assert got["typed"] == ["prod/facts?show=all&q=дощ", ["любить дощ"], "1 match"]
+    assert got["left"] == [["любить дощ"], "0 matches"] and got["back"] == "1 match"
+    assert got["other"] == ["любить дощ"] and got["match"] == [["гуляє під дощ ем", "любить дощ"], "2 matches"]
+    assert got["line"] == [["п'є чай, не каву"], []]

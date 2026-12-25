@@ -949,7 +949,7 @@ N.prototype.querySelectorAll = function (sel) {
   return this.all().slice(1).filter((n) => sel[0] === "[" ? sel.slice(1, -1) in n.attrs : (n.className || "").split(" ").includes(sel.slice(1)));
 };
 N.prototype.contains = function (n) { return this.all().includes(n); };
-N.prototype.focus = function () { document.activeElement = this; };
+N.prototype.focus = function () { if (!("disabled" in this.attrs) && !this.disabled) document.activeElement = this; };
 Object.defineProperty(N.prototype, "dataset", { get() { return Object.fromEntries(Object.entries(this.attrs)
   .filter(([k]) => k.startsWith("data-")).map(([k, v]) => [k.slice(5), v])); } });
 Object.defineProperty(N.prototype, "isConnected", { get() {

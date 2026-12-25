@@ -25,6 +25,7 @@ const state = {
 };
 let STRINGS = {};
 let dialogOpen = false;
+let dialogClose = null;  // shuts the open dialog: signing out does
 let toastTimer = null;
 let ticker = null;
 let countdown = null;  // v5.2: the Health view's "next refresh in N s", once a second
@@ -289,6 +290,12 @@ function emptyState(iconName, title, sub, action, onAction) {
     action ? el("button", { class: "btn btn-secondary", type: "button", onclick: onAction }, action) : "");
 }
 
+function holdPage(close) {  // an open dialog (its close given): the page behind it takes no key, no click and no focus
+  dialogOpen = !!close;
+  dialogClose = close || null;
+  $("#app").inert = dialogOpen;
+}
+
 // The confirmation (design: the Nocturne dialog with an instance tag, an optional diff, the typed "prod"). Resolves
 // to "prod" when a prod change is confirmed (the confirm button stays disabled until "prod" is typed), undefined
 // when a dev change is confirmed, null when cancelled (Cancel, Esc or a click outside).
@@ -310,7 +317,7 @@ function confirmDialog({ instance, title, body = "", diff = [], action, typed = 
     const close = (value) => {
       if (settled) return;
       settled = true;
-      dialogOpen = false;
+      holdPage(null);
       document.removeEventListener("keydown", onKey, true);
       backdrop.remove();
       resolve(value);
@@ -336,7 +343,7 @@ function confirmDialog({ instance, title, body = "", diff = [], action, typed = 
       needsType ? el("div", { class: "field typed-field" }, label, input) : "",
       el("div", { class: "dialog-actions" }, cancel, ok));
     backdrop = el("div", { class: "dialog-backdrop", onclick: () => close(null) }, box);
-    dialogOpen = true;
+    holdPage(() => close(null));
     document.addEventListener("keydown", onKey, true);
     $("#dialog-root").append(backdrop);
     sync();
@@ -4528,7 +4535,8 @@ function sumParams(before) {
   const p = new URLSearchParams();
   if (before) p.set("before", before);
   if (sumv.off.size) for (const tier of Object.keys(SUM_TIERS)) if (!sumv.off.has(tier)) p.append("tier", tier);
-  for (const k of ["since", "until", "q"]) if (sumv[k]) p.set(k, sumv[k]);
+  const { since, until, q } = sumv, back = since && until && until < since;  // the two dates given backwards: the same days
+  for (const [k, v] of [["since", back ? until : since], ["until", back ? since : until], ["q", q]]) if (v) p.set(k, v);
   return p;
 }
 
@@ -4671,7 +4679,17 @@ async function loadSummariesEarlier() {
   drawSummaries({ keep: true });
 }
 
-function setSummaries(patch) { clearTimeout(sumv.timer); Object.assign(sumv, patch); return loadSummaries(); }
+function sumTyped() {  // the toolbar's fields; a date half typed (a year of two digits, a part cleared) is still the last one asked
+  const { search, since, until } = sumv.ui;
+  const day = (f, was) => ((f.value ? f.value < "2000" : f.validity && f.validity.badInput) ? was : f.value);
+  return { q: search.value.trim(), since: day(since, sumv.since), until: day(until, sumv.until) };
+}
+
+function setSummaries(patch) {  // with what is typed and not asked yet
+  clearTimeout(sumv.timer);
+  Object.assign(sumv, sumTyped(), patch);
+  return loadSummaries();
+}
 
 function toggleTier(tier) {  // one stays on
   const off = new Set(sumv.off);
@@ -4679,27 +4697,20 @@ function toggleTier(tier) {  // one stays on
   if (off.size < Object.keys(SUM_TIERS).length) setSummaries({ off });
 }
 
-function askSoon(changed) {  // the fields as they are once the typing paused; a half-typed year is no question
+function askSoon() {  // once the typing paused
   clearTimeout(sumv.timer);
-  const { search, since, until } = sumv.ui;
-  if ([since, until].some((f) => (f.value ? f.value < "2000" : f.validity && f.validity.badInput))) return;
-  const next = { q: search.value.trim(), since: since.value, until: until.value };
-  if (next.since && next.until && next.until < next.since) next[changed === "since" ? "until" : "since"] = next[changed];  // one day
-  if (["q", "since", "until"].every((k) => next[k] === sumv[k])) return;
-  sumv.timer = setTimeout(() => {
-    [since.value, until.value] = [next.since, next.until];
-    setSummaries(next);
-  }, SUM_PAUSE_MS);
+  const next = sumTyped();
+  if (Object.keys(next).some((k) => next[k] !== sumv[k])) sumv.timer = setTimeout(() => setSummaries({}), SUM_PAUSE_MS);
 }
 
 function summariesFrame() {
   const chips = Object.entries(SUM_TIERS).map(([tier, name]) => el("button", { class: `log-chip tk-ch ${tier === "room" ? "sm-dashed" : ""}`.trim(),
     type: "button", "data-tier": tier, onclick: () => toggleTier(tier) }, icon(name, 13), t(`summaries.tiers.${tier}`), el("span", { class: "n" })));
   const day = (key) => el("input", { class: "input mono", type: "date", "aria-label": t(`summaries.${key}`), title: t(`summaries.${key}`),
-                                     onchange: () => askSoon(key) });
+                                     onchange: askSoon });
   const since = day("since"), until = day("until");
   const search = el("input", { class: "input", lang: "uk", maxlength: "200", value: sumv.q, placeholder: t("summaries.search"),
-                               "aria-label": t("summaries.searchLabel"), oninput: () => askSoon("q") });
+                               "aria-label": t("summaries.searchLabel"), oninput: askSoon });
   const dates = el("button", { class: "btn btn-ghost", type: "button",
                                onclick: () => { since.value = ""; until.value = ""; setSummaries({ since: "", until: "" }); } }, t("summaries.allDates"));
   const again = el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"),
@@ -4729,7 +4740,7 @@ async function renderSummaries() {
 const FACT_PAUSE_MS = 350;  // the search waits for the typing to pause
 const FACT_READ_MAX = 200;  // the most facts one answer holds
 const fcv = { instance: null, show: "all", obsolete: false, q: "", items: [], next: null, counts: null, matches: 0, embedder: null,
-              phase: "loading", error: "", seq: 0, busy: false, acting: new Set(), timer: null, ui: null };
+              phase: "loading", error: "", seq: 0, busy: false, acting: new Set(), marking: null, timer: null, ui: null };
 
 function factParams(before, limit) {
   const p = new URLSearchParams({ show: fcv.show });
@@ -4748,12 +4759,12 @@ function factNote(f) {  // "corrected 2026-11-18 → «…»", "marked obsolete 
 }
 
 function factRow(f, i) {
-  const off = fcv.acting.has(f.text) ? "" : null, marks = (text) => (fcv.q ? markParts(text, fcv.q, false).map((x) => (x.hit ? el("mark", {}, x.t) : x.t)) : text);
+  const off = fcv.acting.has(f.text) ? "true" : null, marks = (text) => (fcv.q ? markParts(text, fcv.q, false).map((x) => (x.hit ? el("mark", {}, x.t) : x.t)) : text);
   const pin = t(f.obsolete ? "facts.pinObsolete" : !f.core ? "facts.pin" : f.in_prompt ? "facts.pinned" : "facts.pinnedBelow", { n: fcv.counts.in_prompt });
-  const act = (action) => () => changeFact(action, f);
+  const act = (action) => (ev) => (ev && ev.detail > 1 ? null : changeFact(action, f));  // a double click is one change
   return el("div", { class: `fc-row ${f.obsolete ? "gone" : ""} ${f.core && !f.obsolete ? "core" : ""}`.replace(/\s+/g, " ").trim(), "data-i": i },
     el("button", { class: `fc-pin ${f.in_prompt ? "in" : ""}`.trim(), type: "button", "aria-pressed": String(f.core), title: pin, "aria-label": pin,
-                   "data-key": `pin-${i}`, disabled: f.obsolete ? "" : off, onclick: act(f.core ? "unpin" : "pin") }, icon(f.core ? "push-pin-fill" : "push-pin", 15)),
+                   "data-key": `pin-${i}`, disabled: f.obsolete ? "" : null, "aria-disabled": off, onclick: act(f.core ? "unpin" : "pin") }, icon(f.core ? "push-pin-fill" : "push-pin", 15)),
     el("div", { class: "fc-text" }, el("span", { class: "t", lang: "uk" }, marks(f.text)),
       f.source ? el("span", { class: "src", lang: "uk", title: f.source }, marks(f.source)) : "",
       f.obsolete ? el("span", { class: "note", lang: "uk" }, factNote(f)) : ""),
@@ -4762,14 +4773,14 @@ function factRow(f, i) {
     el("span", { class: "fc-when", title: f.when }, (f.when || "").slice(0, 10)),
     el("div", { class: "fc-acts" },
       f.obsolete ? "" : el("button", { class: "btn btn-ghost", type: "button", title: t("facts.correct"), "aria-label": t("facts.correct"), "data-key": `edit-${i}`,
-                                       disabled: off, onclick: () => openFact(f, i) }, icon("pencil-simple", 14)),
-      el("button", { class: "btn btn-ghost", type: "button", "data-key": `obsolete-${i}`, disabled: off, onclick: act(f.obsolete ? "restore" : "obsolete") },
+                                       "aria-disabled": off, onclick: () => (fcv.acting.has(f.text) ? null : openFact(f, i)) }, icon("pencil-simple", 14)),
+      el("button", { class: "btn btn-ghost", type: "button", "data-key": `obsolete-${i}`, "aria-disabled": off, onclick: act(f.obsolete ? "restore" : "obsolete") },
          t(f.obsolete ? "facts.restore" : "facts.obsolete"))));
 }
 
-function factRows(items) {  // the rows; in the core, a line after the last fact that her prompt holds
+function factRows(items) {  // the rows; in the whole core, a line after the last fact that her prompt holds
   const last = fcv.show === "core" ? items.reduce((at, f, i) => (f.in_prompt ? i : at), -1) : -1, c = fcv.counts;
-  const line = last >= 0 && c.core > c.in_prompt && (items.length > last + 1 || !fcv.next);
+  const line = !fcv.q && last >= 0 && c.core > c.in_prompt && (items.length > last + 1 || !fcv.next);
   return items.flatMap((f, i) => [factRow(f, i), line && i === last
     ? el("div", { class: "fc-line" }, el("span", {}, t("facts.promptLine", { n: count(c.in_prompt), rest: count(c.core - c.in_prompt) })), el("span", { class: "rule" })) : ""]).filter(Boolean);
 }
@@ -4808,11 +4819,11 @@ function drawFacts({ keep = false } = {}) {
   pane.scrollTop = keep ? top : 0;
 }
 
-async function askFacts(before, limit) {  // one page, or { stop } when nobody waits for it any more
+async function askFacts(params) {  // one page, or { stop } when nobody waits for it any more
   const seq = fcv.seq, name = fcv.instance;
   const late = () => seq !== fcv.seq || name !== state.instance;
   try {
-    const data = await api(`/api/agents/${state.agent}/${name}/facts?${factParams(before, limit)}`);
+    const data = await api(`/api/agents/${state.agent}/${name}/facts?${params}`);
     if (late()) return { stop: true };
     if (data.old || data.page) return data;
     return { error: t("history.unreachable", { instance: name, error: data.error || "—" }) };
@@ -4829,7 +4840,7 @@ async function loadFacts() {  // the first page of the question the toolbar asks
   fcv.seq += 1;
   Object.assign(fcv, { phase: "loading", busy: false });
   fcv.ui.list.setAttribute("aria-busy", "true");
-  const got = await askFacts();
+  const got = await askFacts(factParams());
   if (got.stop) return;
   if (got.page) takeFacts(got.page, got.page.items); else Object.assign(fcv, { items: [], next: null, counts: null });
   Object.assign(fcv, { phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
@@ -4840,7 +4851,7 @@ async function loadMoreFacts() {
   if (fcv.busy || !fcv.next || fcv.phase !== "ok") return;
   const seq = fcv.seq;
   fcv.busy = true;
-  const got = await askFacts(fcv.next);
+  const got = await askFacts(factParams(fcv.next));
   if (seq !== fcv.seq) return;
   fcv.busy = false;
   if (got.stop) return;
@@ -4856,7 +4867,7 @@ async function rereadFacts() {  // the list again, as long as it was, the place 
   fcv.busy = false;
   let items = [], page = null;
   do {
-    const got = await askFacts(page && page.next, Math.min(FACT_READ_MAX, Math.max(wanted - items.length, 50)));
+    const got = await askFacts(factParams(page && page.next, Math.min(FACT_READ_MAX, Math.max(wanted - items.length, 50))));
     if (got.stop) return;
     if (!got.page) { showToast(got.error || t("summaries.old", { instance: fcv.instance }), "bad"); return; }
     page = got.page;
@@ -4867,24 +4878,47 @@ async function rereadFacts() {  // the list again, as long as it was, the place 
   drawFacts({ keep: true });
 }
 
+async function remarkPrompt() {  // a core fact over the cap changed: another one came into her prompt or left it — the marks, by text
+  const mine = fcv.marking = {}, held = new Set();
+  let next = null;
+  do {
+    const limit = Math.min(FACT_READ_MAX, Math.max(fcv.counts.in_prompt, 1));
+    const got = await askFacts(new URLSearchParams({ show: "core", limit, ...(next ? { before: next } : {}) }));
+    if (got.stop || mine !== fcv.marking) return;
+    if (!got.page) { showToast(got.error || t("summaries.old", { instance: fcv.instance }), "bad"); return; }
+    got.page.items.forEach((f) => { if (f.in_prompt) held.add(f.text); });
+    next = held.size < got.page.counts.in_prompt ? got.page.next : null;
+  } while (next);
+  fcv.items = fcv.items.map((f) => ({ ...f, in_prompt: held.has(f.text) }));
+  drawFacts({ keep: true });
+}
+
 // What a correction leaves on the screen: the row changes where it stands; a corrected text stands in the old one's place,
-// the old one under it when the obsolete ones are shown; a new fact is on top. The core is read again.
+// the old one under it when the obsolete ones are shown; a new fact is on top. The list is read again when its order is the
+// point (the core), when only the server knows what belongs in it (a new text in a search or among the obsolete ones), or when
+// the last listed row changed and "Load more" goes on from it.
 async function showChange(done) {
-  const { before, after, counts } = done, kept = fcv.items.filter((f) => f.text === (before || after).text || f.text !== after.text);
+  const { before, after, counts } = done, was = fcv.counts, rewritten = !before || before.text !== after.text;
+  if (fcv.phase !== "ok") { await loadFacts(); return; }  // another question meanwhile: its answer may be older than the change
   fcv.counts = counts;
-  if (fcv.show === "core") { await rereadFacts(); return; }
-  const at = before ? kept.findIndex((f) => f.text === before.text) : -1;
-  if (at < 0) fcv.items = fcv.show === "obsolete" ? fcv.items : [after, ...kept.filter((f) => f.text !== after.text)];
-  else if (before.text === after.text) fcv.items = kept.map((f, i) => (i === at ? after : f));
-  else {
+  const found = before ? fcv.items.findIndex((f) => f.text === before.text) : -1;
+  if (fcv.show === "core" || (rewritten && (fcv.q || fcv.show === "obsolete")) || (fcv.next && found === fcv.items.length - 1)) { await rereadFacts(); return; }
+  const kept = fcv.items.filter((f, i) => i === found || f.text !== after.text), at = before ? kept.indexOf(fcv.items[found]) : -1;
+  const asked = (f) => (fcv.show === "obsolete" ? f.obsolete : fcv.obsolete || !f.obsolete);
+  if (!before) fcv.items = [after, ...kept];
+  else if (!rewritten) {
+    fcv.matches += asked(after) - asked(before);  // a row that left the question stands until the next reading
+    if (at >= 0) fcv.items = kept.map((f, i) => (i === at ? after : f));
+  } else if (at >= 0) {
     const old = { ...before, core: before.core, in_prompt: false, obsolete: true, replaced_by: after.text, obsolete_when: isoLocal(Date.now()) };
     fcv.items = [...kept.slice(0, at), after, ...(fcv.obsolete ? [old] : []), ...kept.slice(at + 1)];
   }
   drawFacts({ keep: true });
+  if (((before && before.core) || after.core) && [was, counts].some((c) => c && c.core > c.in_prompt)) await remarkPrompt();
 }
 
-function sendFact(action, body) {
-  return api(`/api/agents/${state.agent}/${fcv.instance}/facts/${action}`, { method: "POST", body: JSON.stringify(body) });
+function sendFact(name, action, body) {  // to the instance it was asked on, whatever the switcher says by now
+  return api(`/api/agents/${state.agent}/${name}/facts/${action}`, { method: "POST", body: JSON.stringify(body) });
 }
 
 async function changeFact(action, f) {  // one click: obsolete / restore / pin / unpin
@@ -4893,10 +4927,10 @@ async function changeFact(action, f) {  // one click: obsolete / restore / pin /
   fcv.acting.add(f.text);
   drawFacts({ keep: true });
   try {
-    const done = await sendFact(action, { fact: f.text });
+    const done = await sendFact(name, action, { fact: f.text });
     fcv.acting.delete(f.text);
     showToast(t(`facts.done.${action}`));
-    if (name === state.instance) await showChange(done);
+    if (name === state.instance && state.view === "facts") await showChange(done);
   } catch (e) {
     fcv.acting.delete(f.text);
     if (e.message === "401") return;
@@ -4910,26 +4944,27 @@ function openFact(f, i) {  // the dialog: a new fact (none given), or a correcti
   const start = f ? { text: f.text, confidence: f.confidence, core: f.core } : { text: "", confidence: 0.8, core: false };
   const now = { ...start }, name = fcv.instance;
   let saving = false, asking = false, refused = "", busy = false;
-  const line = (text) => text.replace(/\s+/g, " ").trim();
+  const line = (text) => text.replace(/\s+/g, " ").trim(), edit = (patch) => { Object.assign(now, patch); asking = false; sync(); };
   const dirty = () => line(now.text) !== line(start.text) || now.confidence !== start.confidence || now.core !== start.core;
   const shown = el("span", { class: "mono" }, start.confidence.toFixed(2));
-  const text = el("textarea", { class: "input", lang: "uk", rows: "3", maxlength: "500", id: "fact-text", oninput: (ev) => { now.text = ev.target.value; sync(); } }, start.text);
+  const text = el("textarea", { class: "input", lang: "uk", rows: "3", maxlength: "500", id: "fact-text", oninput: (ev) => edit({ text: ev.target.value }) }, start.text);
   const range = el("input", { type: "range", min: "0", max: "1", step: "0.05", value: String(start.confidence), id: "fact-confidence",
-                              oninput: (ev) => { now.confidence = Number(ev.target.value); shown.replaceChildren(now.confidence.toFixed(2)); sync(); } });
-  const core = el("input", { type: "checkbox", checked: start.core ? "" : null, onchange: (ev) => { now.core = ev.target.checked; sync(); } });
+                              oninput: (ev) => { edit({ confidence: Number(ev.target.value) }); shown.replaceChildren(now.confidence.toFixed(2)); } });
+  const core = el("input", { type: "checkbox", checked: start.core ? "" : null, onchange: (ev) => edit({ core: ev.target.checked }) });
   const told = el("div", { class: "fc-told" }), acts = el("div", { class: "dialog-actions" });
   const close = () => {
-    dialogOpen = false;
+    holdPage(null);
     document.removeEventListener("keydown", onKey, true);
     backdrop.remove();
     const back = [...$("#facts").querySelectorAll("[data-key]")].find((n) => n.dataset.key === (f ? `edit-${i}` : "add"));
     if (back) back.focus({ preventScroll: true });
   };
-  const leave = () => {  // what was typed is never lost by a stray key or click
+  const leave = () => {  // what was typed is lost by "Discard it" alone: a second Escape goes back to the text
     if (saving) return;
-    if (!dirty() || asking) { close(); return; }
-    asking = true;
+    if (!dirty()) { close(); return; }
+    asking = !asking;
     sync();
+    if (!asking) text.focus();
   };
   const save = async () => {
     if (saving || !dirty() || !line(now.text)) return;
@@ -4938,7 +4973,7 @@ function openFact(f, i) {  // the dialog: a new fact (none given), or a correcti
     const body = f ? { fact: f.text, ...(line(now.text) !== line(start.text) ? { text: now.text } : {}), ...(now.confidence !== start.confidence ? { confidence: now.confidence } : {}),
                        ...(now.core !== start.core ? { core: now.core } : {}) } : { ...now };
     try {
-      const done = await sendFact(f ? "correct" : "add", body);
+      const done = await sendFact(name, f ? "correct" : "add", body);
       saving = false;
       close();
       showToast(t(!f ? "facts.done.add" : done.before.text === done.after.text ? "facts.done.same" : "facts.done.correct"));
@@ -4947,6 +4982,7 @@ function openFact(f, i) {  // the dialog: a new fact (none given), or a correcti
       [saving, busy, refused] = [false, e.status === 409, e.message];
       if (e.message === "401") { close(); return; }
       sync();
+      if (!busy && name === state.instance && state.view === "facts") await rereadFacts();  // it may be written: the list behind says
     }
   };
   const sync = () => {
@@ -4955,13 +4991,15 @@ function openFact(f, i) {  // the dialog: a new fact (none given), or a correcti
       el("p", { class: "note" }, t(f ? "facts.keepsOld" : "facts.addNote"), makes ? ` ${t(fcv.embedder === "local" ? "facts.embedLocal" : "facts.embedPaid", { provider: fcv.embedder })}` : ""),
       refused ? el("div", { class: "fc-refused", role: "alert" }, icon(busy ? "hourglass-medium" : "warning-circle", 16), el("span", {}, busy ? t("facts.refused") : refused)) : "",
       asking ? el("div", { class: "fc-refused", role: "alert" }, icon("warning-circle", 16), el("span", {}, t("facts.leave"))) : ""].filter(Boolean));
+    const lost = document.activeElement, held = lost !== box && box.contains(lost) && !acts.contains(lost);  // the buttons are made anew
     const plain = (label, onclick) => el("button", { class: "btn btn-secondary", type: "button", disabled: saving ? "" : null, onclick }, label);
-    acts.replaceChildren(...(asking ? [plain(t("facts.discard"), close), plain(t("facts.keepEditing"), () => { asking = false; sync(); text.focus(); })]
+    acts.replaceChildren(...(asking ? [plain(t("facts.discard"), close), plain(t("facts.keepEditing"), leave)]
       : [plain(t("common.confirm.cancel"), leave), el("button", { class: "btn btn-primary", type: "button", disabled: saving || !dirty() || !line(now.text) ? "" : null, onclick: save },
                                                       t(saving ? "facts.saving" : busy ? "facts.tryAgain" : "common.save"))]));
+    if (!held) acts.children[acts.children.length - 1].focus();
   };
   const onKey = (ev) => {
-    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); leave(); }
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); if (!ev.repeat) leave(); }
     else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); save(); }
   };
   const box = el("div", { class: `dialog confirm fact ${name === "prod" ? "prod" : "dev"}`, role: "dialog", "aria-modal": "true", "aria-label": t(f ? "facts.correct" : "facts.add"),
@@ -4970,8 +5008,10 @@ function openFact(f, i) {  // the dialog: a new fact (none given), or a correcti
     el("div", { class: "field" }, el("label", { for: "fact-text" }, t("facts.text")), text),
     el("div", { class: "field" }, el("label", { for: "fact-confidence" }, `${t("facts.confidence")} · `, shown), range),
     el("label", { class: "fc-check" }, core, t("facts.pin")), told, acts);
-  const backdrop = el("div", { class: "dialog-backdrop", onclick: leave }, box);
-  dialogOpen = true;
+  let pressed = false;  // a drag from the text that ends outside is no click outside
+  const backdrop = el("div", { class: "dialog-backdrop", onmousedown: (ev) => { pressed = ev.target === backdrop; },
+                               onclick: (ev) => { if (pressed && ev.detail < 2) leave(); } }, box);
+  holdPage(close);
   document.addEventListener("keydown", onKey, true);
   $("#dialog-root").append(backdrop);
   sync();
@@ -4979,7 +5019,11 @@ function openFact(f, i) {  // the dialog: a new fact (none given), or a correcti
   text.setSelectionRange(start.text.length, start.text.length);  // written on at its end
 }
 
-function setFacts(patch) { clearTimeout(fcv.timer); Object.assign(fcv, patch); return loadFacts(); }
+function setFacts(patch) {  // with the search as it is typed, asked or not
+  clearTimeout(fcv.timer);
+  Object.assign(fcv, { q: fcv.ui.search.value.trim() }, patch);
+  return loadFacts();
+}
 
 function typeFacts(value) {
   clearTimeout(fcv.timer);
@@ -6174,6 +6218,7 @@ function logout(reason) {
   clearTimeout(tv.timer);  // v5.6: a check of the last key would ask without the token
   stopFollow();  // v5.3: the live tail closes with the timers
   if (alv.ed) closeRule();  // v5.3: and the rule editor with its back-test
+  if (dialogClose) dialogClose();  // v5.8: and an open dialog
   $("#app").hidden = true; $("#login").hidden = false;
   loginMessage(reason || "");
 }

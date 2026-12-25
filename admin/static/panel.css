@@ -1489,6 +1489,7 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .fc-pin { padding: 3px 0 0; border: 0; background: none; color: var(--color-neutral-600); cursor: pointer; }
 .fc-row.core .fc-pin { color: var(--color-neutral-400); } .fc-row.core .fc-pin.in { color: var(--agent); }
 .fc-pin:disabled { cursor: default; opacity: .5; } .fc-pin:not(:disabled):hover { color: var(--color-text); }
+.fc-row [aria-disabled="true"] { cursor: default; opacity: .5; }
 .fc-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .fc-text .t { font-size: 14.5px; line-height: 1.5; text-wrap: pretty; overflow-wrap: anywhere; }
 .fc-row.gone .t { color: var(--color-neutral-400); text-decoration: line-through; }
