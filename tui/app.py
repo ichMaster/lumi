@@ -973,8 +973,10 @@ class LumiApp(App[None]):
             assert self._session is not None
             # v5.1 (LUMI-340): an in-process turn's records say what started it — your turn from the terminal, or
             # her own spoken line (a hidden turn: the scheduled row that graduated it, else the idle nudge or
-            # think). A remote turn's are set by the server.
-            with (usage_origin.usage_origin(usage_origin.current().origin or usage_origin.ORIGIN_IDLE) if hidden
+            # think) — or your line from the inbox, already shown (_drain_inbox names it). A remote turn's are set by
+            # the server.
+            now = usage_origin.current()
+            with (usage_origin.usage_origin(now.origin or usage_origin.ORIGIN_IDLE, now.channel) if hidden
                   else usage_origin.usage_origin(usage_origin.ORIGIN_TURN, usage_origin.CHANNEL_TUI)):
                 if streamed:
                     # v1.4: grows in place in the chat flow (+ v1.6.2: voice turns feed the speech pipeline)
@@ -1257,7 +1259,9 @@ class LumiApp(App[None]):
                 else:
                     self._say(TELEGRAM_LABEL, text, TELEGRAM_COLOR)  # an incoming Telegram line
                 self._last_activity = self._core.clock()  # a dictated / Telegram line is real activity
-                await self._run_turn(text, hidden=True)  # reply (the line was already shown)
+                channel = usage_origin.CHANNEL_TUI if rec.get("source") == "voice" else usage_origin.CHANNEL_TELEGRAM
+                with usage_origin.usage_origin(usage_origin.ORIGIN_TURN, channel):  # your words, never her own seed
+                    await self._run_turn(text, hidden=True)  # reply (the line was already shown)
         finally:
             self._inbox_busy = False
 
