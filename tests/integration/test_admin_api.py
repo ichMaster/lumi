@@ -1626,6 +1626,26 @@ def test_v5_9_a_picture_says_how_it_was_made_as_far_as_it_is_recorded(her_world)
     assert _her(client, "images", folder="notes").json()["page"]["items"] == []
 
 
+def test_v5_9_review_a_server_before_v5_9_has_no_trash_to_show(her_world, monkeypatch):
+    """v5.8 doesn't know ``trash=true`` and answers with her pictures: never shown as thrown away."""
+    from admin.client import InstanceClient
+
+    client, _servers = her_world
+    get = InstanceClient.get
+
+    def v58(self, inst, path, params=(), **kw):
+        answer = get(self, inst, path, [p for p in params if p[0] != "trash"], **kw)
+        answer.body.pop("bytes")
+        for item in answer.body["items"]:
+            item.pop("ts")
+        return answer
+
+    monkeypatch.setattr(InstanceClient, "get", v58)
+    page = _her(client, "images").json()["page"]
+    assert page["total"] == 3 and not any({"made", "sent", "recorded"} & set(i) for i in page["items"])
+    assert _her(client, "images", trash="true").json() == {"instance": "prod", "old": True, "error": None, "page": None}
+
+
 def test_v5_9_a_thing_that_isnt_there_an_older_server_and_no_answer_are_three_answers(her_world):
     client, servers = her_world
     for view, params, status, line in (

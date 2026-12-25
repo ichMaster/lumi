@@ -235,14 +235,14 @@ class ActionLog:
         """Every move into the trash: ``{to: (path, ts)}`` — where the item came from and when; the latest one of a name.
         A line that isn't one is skipped; without a log it is empty."""
         try:
-            lines = self._path.read_text(encoding="utf-8").split("\n")  # a name may hold U+2028
+            lines = self._path.read_text(encoding="utf-8", errors="replace").split("\n")  # a name may hold U+2028
         except OSError:
             return {}
         moved: dict[str, tuple[str, str]] = {}
         for raw in lines:
             try:
                 rec = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(rec, dict) and rec.get("action") == "trash":
                 to, path = rec.get("to"), rec.get("path")

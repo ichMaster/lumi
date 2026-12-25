@@ -185,6 +185,8 @@ def tool_outcome(result: Any) -> str:
             if guard in ("cap", "size") and pat.search(text):
                 return f"refused:{guard}"
         return "ok"
+    if text.startswith("Telegram not connected"):  # send_image without the bridge: nothing was sent
+        return "refused:off"
     if not text.lower().startswith("error"):
         return "ok"
     if _NOT_FOUND.search(text):

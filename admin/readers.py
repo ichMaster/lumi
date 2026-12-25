@@ -85,9 +85,9 @@ def jsonl_tail(path: Path, limit: int = TAIL_BYTES) -> list[dict]:
 def _when(ts: Any) -> datetime | None:
     try:
         when = datetime.fromisoformat(str(ts))
-    except (TypeError, ValueError):
+        return when if when.tzinfo else when.astimezone()
+    except (TypeError, ValueError, OverflowError, OSError):  # a time at the calendar's edge has no zone's words
         return None
-    return when if when.tzinfo else when.astimezone()
 
 
 # --- secrets: the server token + the values to redact ----------------------------------------------------------

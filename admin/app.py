@@ -1247,11 +1247,13 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                      trash: bool = False) -> dict:
         """One page of her pictures or of the trash's (``GET /v1/images``), each with ``made`` (the model, the origin, the
         channel), ``sent`` (when she sent it to Telegram) and ``recorded`` (``admin/pictures.py``); ``recorded_from`` —
-        since when the instance's ledger says anything."""
+        since when the instance's ledger says anything. From a server before v5.9 the pictures come without these."""
         out = owner_page(agent, instance, "/v1/images", [("limit", str(limit)), *([("before", before)] if before else []), *(
             [("folder", folder)] if folder is not None else []), *([("trash", "true")] if trash else [])])
         if out["page"] is None:
             return out
+        if "bytes" not in out["page"]:  # before v5.9: no trash (it answered with her pictures), no full time to match by
+            return out | ({"old": True, "page": None} if trash else {})
         items, since = pc.described(agent_instance_or_404(agent, instance)[0].data, out["page"].get("items") or [])
         return out | {"page": out["page"] | {"items": items, "recorded_from": since}}
 

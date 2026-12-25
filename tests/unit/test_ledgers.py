@@ -81,6 +81,7 @@ def test_read_records_skips_a_malformed_line(tmp_path):
     ("error: ImageGenError something", "error:ImageGenError"),
     ("error: Gemini unreachable: connection refused", "error:ConnectionError"),
     ("error: something odd", "error:Error"),
+    ("Telegram not connected (the bridge is off).", "refused:off"),
 ])
 def test_a_tool_s_outcome(result, outcome):
     assert ledgers.tool_outcome(result) == outcome

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from admin.pictures import SENT_MAX, described
+from core.actions import ActionLog
 
 
 def _ledgers(tmp_path, images=(), tools=()):
@@ -50,17 +51,32 @@ def test_what_she_sent_is_read_from_the_lines_that_name_it(tmp_path):
     data = _ledgers(tmp_path, tools=[
         (day % 0, "path=art/a.png caption=Дивись, path=art/z.png", "ok"), (day % 1, "caption=Кіт path=art/a b.png", "ok"),
         (day % 2, "path=art/no.png", "refused:sandbox"), (day % 3, "path=art/a.png caption=довгий підпис, обріз…", "ok"),
-        (day % 4, "path=art/дуже-довга-наз…", "ok"), (day % 5, "path=art/old.png caption=\u2028рядок", "ok")])
+        (day % 4, "path=./art//дуже-довга-наз…", "ok"), (day % 5, "path=art/old.png caption=\u2028рядок", "ok")])
     ts = "2026-12-05T09:00:00+02:00"
     got, _ = described(data, [_pic(ts), _pic(ts, "art/a b.png"), _pic(ts, "art/no.png"), _pic(ts, "art/z.png"),
-                              _pic(ts, "art/дуже-довга-назва.png"), {**_pic(ts, ".trash/2026-12-06/old.png"), "from": "art/old.png"}])
-    assert [i["sent"] for i in got] == [[day % 3, day % 0], [day % 1], [], [], [], [day % 5]]
+                              _pic(ts, "art/дуже-довга-назва.png"), _pic(ts, "art/old.png")])
+    assert [i["sent"] for i in got] == [[day % 3, day % 0], [day % 1], [], [], [day % 4], [day % 5]]
     many = _ledgers(tmp_path, tools=[(f"2026-12-05T10:00:0{n}+02:00", "path=art/a.png", "ok") for n in range(8)])
     assert len(described(many, [_pic(ts)])[0][0]["sent"]) == SENT_MAX
+
+
+def test_v5_9_review_a_picture_keeps_its_sendings_under_every_name_it_had(tmp_path):
+    day = "2026-12-05T%02d:00:00+02:00"
+    data = _ledgers(tmp_path, tools=[(day % h, "path=art/a.png", "ok") for h in (10, 14)] + [
+        (day % 12, "path=./art//b.png", "ok"), (day % 16, "path=pics/b.png", "ok"), (day % 18, "path=art/two  spaces.png", "ok")])
+    log = ActionLog(data / "actions.jsonl")
+    for hour, action, path, to in ((11, "rename", "art/a.png", "art/b.png"), (15, "rename", "art", "pics"), (17, "trash", "pics/b.png", ".trash/2026-12-05/b.png")):
+        log.append({"ts": day % hour, "action": action, "path": path, "to": to})
+    first, second = _pic(day % 9, ".trash/2026-12-05/b.png", **{"from": "pics/b.png"}), _pic(day % 13, "pics/a.png")  # a new one under the freed name
+    got, _ = described(data, [first, second, _pic(day % 13, "art/two  spaces.png"), _pic(day % 18, "pics/b.png")])
+    assert [[t[11:13] for t in i["sent"]] for i in got] == [["16", "12", "10"], ["14"], ["18"], []]
+    log.append({"ts": day % 19, "action": "restore", "path": ".trash/2026-12-05/b.png", "to": "pics/b.png"})
+    assert [t[11:13] for t in described(data, [_pic(day % 9, "pics/b.png")])[0][0]["sent"]] == ["16", "12", "10"]
 
 
 def test_broken_lines_are_passed_over(tmp_path):
     data = _ledgers(tmp_path, [("2026-12-05T10:00:03+02:00", "one", "ok")])
     with (data / "media-ledger.jsonl").open("a", encoding="utf-8") as fh:
         fh.write('{"service": "image", broken\n["image"]\n{"service": "image", "outcome": "ok", "model": "x", "ts": "soon"}\n')
+        fh.write('{"service": "image", "ts": "0001-01-01T00:00:00"}\n{"image": ' + "9" * 5000 + '}\n{"image": ' + "[" * 200_000 + "\n")
     assert _models(data, _pic("2026-12-05T10:00:04+02:00")) == ["one"]

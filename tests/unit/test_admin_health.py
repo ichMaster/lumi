@@ -206,6 +206,7 @@ def local_server():
         "/thumb": (200, "image/jpeg", b"\xff\xd8\xff" + b"0" * 10),
         "/svg": (200, "image/svg+xml", b"<svg/>"),
         "/huge": (200, "image/png", b"0" * (h.THUMB_MAX_BYTES + 1)),
+        "/cut": (200, "image/png", b"0" * 54),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -213,7 +214,7 @@ def local_server():
             status, media, body = answers.get(self.path, (404, "application/json", b'{"detail": "Not Found"}'))
             self.send_response(status)
             self.send_header("Content-Type", media)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(body) + (100_000 if self.path == "/cut" else 0)))
             self.end_headers()
             self.wfile.write(body)
 
@@ -236,6 +237,6 @@ def test_a_refusals_own_line_comes_with_its_status(local_server):
 def test_a_picture_is_one_of_the_picture_types_within_the_cap(local_server):
     assert h.urllib_raw(local_server + "/huge", {}, limit=h.THUMB_MAX_BYTES + 1)[0] == 200  # v5.9: a whole picture's cap
     assert h.urllib_raw(local_server + "/thumb", {}) == (200, b"\xff\xd8\xff" + b"0" * 10, "image/jpeg")
-    for path, status in (("/svg", 0), ("/huge", 0), ("/none", 404), ("/broken", 500)):
+    for path, status in (("/svg", 0), ("/huge", 0), ("/cut", 0), ("/none", 404), ("/broken", 500)):
         assert h.urllib_raw(local_server + path, {}) == (status, b"", "")
     assert h.urllib_raw("http://127.0.0.1:9/thumb", {}, timeout=0.5) == (0, b"", "")

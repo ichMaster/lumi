@@ -202,4 +202,7 @@ def test_the_log_has_one_line_per_action_and_no_content(tmp_path):
     assert log.trashed()[".trash/2026-11-19/ideas.md"][0] == "notes/ideas.md"  # v5.9: every move at once
     log.append({"action": "trash", "path": "a\u2028b.png", "to": ".trash/2026-11-19/a\u2028b.png", "ts": "2026-11-19T10:00:00+02:00"})
     assert log.trashed()[".trash/2026-11-19/a\u2028b.png"] == ("a\u2028b.png", "2026-11-19T10:00:00+02:00")
+    with log.path.open("ab") as fh:  # v5.9 review: a line cut inside a letter, and one no parser takes
+        fh.write(b'{"action": "trash", "path": "art/\xd0\n' + b"[" * 200_000 + b"\n")
+    assert len(log.trashed()) == 2 and log.original_of(".trash/2026-11-19/ideas.md") == "notes/ideas.md"
     assert ActionLog(tmp_path / "none.jsonl").original_of("x") is None

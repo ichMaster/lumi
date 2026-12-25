@@ -363,17 +363,19 @@ def urllib_http(url: str, headers: dict, *, timeout: float = 5.0) -> tuple[int, 
 
 def urllib_raw(url: str, headers: dict, *, timeout: float = 5.0, limit: int = THUMB_MAX_BYTES) -> tuple[int, bytes, str]:
     """v5.7: a GET of a picture → ``(status, bytes, media type)``; any failure, another type or one over ``limit`` bytes
-    (v5.9: a whole picture is larger than a thumbnail) → no bytes (status 0 when nothing usable came)."""
+    (v5.9: a whole picture is larger than a thumbnail), and one that came shorter than it said → no bytes (status 0 when
+    nothing usable came)."""
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
             media = resp.headers.get_content_type()
-            data = resp.read(limit + 1)
+            data, whole = resp.read(limit + 1), resp.headers.get("Content-Length") or ""
     except urllib.error.HTTPError as exc:
         exc.close()
         return exc.code, b"", ""
     except (OSError, ValueError):
         return 0, b"", ""
-    return (200, data, media) if media in PICTURE_TYPES and len(data) <= limit else (0, b"", "")
+    cut = whole.isdigit() and len(data) < min(int(whole), limit)  # the connection ended before the picture did
+    return (200, data, media) if media in PICTURE_TYPES and len(data) <= limit and not cut else (0, b"", "")
 
 
 def urllib_post(url: str, headers: dict, *, timeout: float = 90.0, body: Any = None) -> tuple[int, Any, float]:
