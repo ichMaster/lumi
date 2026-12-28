@@ -1,6 +1,13 @@
 Lumi — Release notes
 ====================
 
+Version 5.9.2 (2026-12-28)
+---------------------------
+- The server keeps its logs to 10 days: at its start and every 6 hours it cuts the older lines of lumi.log, mood.log, cache-log.jsonl, tool-log.jsonl and the two Telegram logs. The ledgers of the paid media calls and of the tool calls keep 400 days, because the panel's Gallery and History read them. Her memory, the message bus and the actions log are never cut.
+- The panel's live tail and its alert rules go on from the same line after a cut: nothing is shown, sent or counted twice.
+- The deploy agent keeps the newest 10 data archives of prod: a deploy that passed deletes the older ones, a failed one deletes nothing.
+- The ROADMAP has a new phase, v5.11: the review of the facts with a button in the panel (planned).
+
 Version 5.9.1 (2026-12-25)
 ---------------------------
 - The panel's Prompt view: the figures and the copy buttons stay in place when a part of the prompt is chosen; the outline and the text scroll under them. A refresh or a copy keeps the place in the text.
