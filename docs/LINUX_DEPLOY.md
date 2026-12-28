@@ -348,9 +348,10 @@ v3-dev ── merge (ff) ──► main ── CI: gates + image ──► :sha-
   `confirm`).
 - **A deploy moves code only.** The agent never writes under a data root (it only reads prod's, into the archive)
   and never touches the settings files; its own files are `~/lumi/deploy/{deploy_agent.py,compose/,state.json,deploy.log,
-  agent.lock}` and the archives in `~/lumi/prod/backups/` (never pruned — delete old ones by hand when the disk wants
-  it). After a deploy that passes, the agent removes the Lumi images no instance runs or would roll back to (GHCR
-  keeps every tag). Settings changes are yours (`lumi-cli config set`, [§2b](#2b-settings-as-files-v29)); after one, restart the
+  agent.lock}` and the archives in `~/lumi/prod/backups/`. The newest 10 archives stay (`ARCHIVES_KEPT`, v5.9.2): a
+  prod deploy that passes deletes the older ones and names them in `deploy.log`; a failed one deletes nothing, and an
+  archive you made by hand under another name is never touched. After a deploy that passes, the agent also removes the
+  Lumi images no instance runs or would roll back to (GHCR keeps every tag). Settings changes are yours (`lumi-cli config set`, [§2b](#2b-settings-as-files-v29)); after one, restart the
   instance's containers. A deploy or rollback of an instance missing its settings files is refused before anything
   changes.
 

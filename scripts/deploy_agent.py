@@ -15,7 +15,8 @@ run every few minutes by a systemd user timer on the box, looks at GitHub itself
   that deploy is superseded the way back is those units — their checkout still holds the code they ran, and no
   image exists for a commit or tag older than the image workflow.
 - **Deploys move code, never data or settings** — the agent writes only its own state under ``~/lumi/deploy/`` and
-  the prod archives beside the data root (``data/`` is only read, into the archive).
+  the prod archives beside the data root (``data/`` is only read, into the archive). The newest ``ARCHIVES_KEPT``
+  archives stay; a prod deploy that passed its smoke deletes the older ones (v5.9.2).
 
 Commands::
 
@@ -50,6 +51,9 @@ IMAGE = "ghcr.io/ichmaster/lumi"  # deploy/compose/compose.yaml pulls it with th
 INSTANCES = ("dev", "prod")
 HEALTH_WAIT_S = 90.0  # how long a restarted server may take to answer /v1/health
 STABLE_S = 60.0  # the services must still be active this long after the restart
+ARCHIVES_KEPT = 10  # prod's data archives that stay after a deploy (the owner, 2026-12-28): ~700 MB each
+# Only the names the agent itself gives (see ``_backup``): an archive made by hand (``…-premove``) is never deleted.
+_ARCHIVE = re.compile(r"^data-\d{8}-\d{4}-(?:v\d+\.\d+\.\d+|[0-9a-f]{7,40}|untagged)\.tar\.gz$")
 _RELEASE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 SERVICES = ("server", "telegram-inbound", "telegram-outbound")  # deploy/compose/compose.yaml
@@ -61,6 +65,13 @@ Http = Callable[[str, dict], tuple[int, object]]
 
 
 # --- pure decisions ---------------------------------------------------------------------------------------------
+def stale_archives(names: list[str], keep: int = ARCHIVES_KEPT) -> list[str]:
+    """The agent's own archives past the newest ``keep``, oldest first. The name starts with the time it was made,
+    so the order of the names is the order in time."""
+    own = sorted(name for name in names if _ARCHIVE.match(name))
+    return own[:-keep] if keep > 0 else []
+
+
 # v2.9: an instance's settings live in settings.yaml + secrets.yaml; the pre-v2.9 .env survives as .env.migrated
 # (compose mounts it at /app/.env, where only a pre-v2.9 image looks — the way back).
 SETTINGS_FILES = ("settings.yaml", "secrets.yaml", ".env.migrated")
@@ -494,6 +505,20 @@ class Agent:
         self.log(f"{instance}: her data is archived → {target}")
         return True
 
+    def _prune_archives(self, instance: str) -> None:
+        """Delete the archives past the newest ``ARCHIVES_KEPT`` (v5.9.2 — one is ~700 MB and every release adds
+        one). Only after a deploy that passed; a file that can't be deleted is said and never fails the deploy."""
+        backups = self.home / instance / "backups"
+        gone = []
+        for name in stale_archives([p.name for p in backups.glob("data-*") if p.is_file()]):
+            try:
+                (backups / name).unlink()
+                gone.append(name)
+            except OSError as exc:
+                self.log(f"{instance}: an old archive was not deleted: {exc}")
+        if gone:
+            self.log(f"{instance}: old archives deleted, the newest {ARCHIVES_KEPT} stay: {', '.join(gone)}")
+
     # a deploy
     def deploy(self, state: dict, instance: str, ref: str) -> bool:
         """Deploy ``ref``'s image to ``instance`` → smoke → keep it, or go back to what ran before (the previous
@@ -523,6 +548,8 @@ class Agent:
             last[instance] = {"ref": ref, "result": "ok", "at": started}
             self.log(f"{instance}: {ref} is live — the smoke is green")
             self._prune(state)
+            if instance == "prod":
+                self._prune_archives(instance)
             return True
         self.log(f"{instance}: {ref} failed the smoke — {'; '.join(reasons)} — back to {previous} ({previous_runs})")
         side.setdefault("bad", []).append(ref)

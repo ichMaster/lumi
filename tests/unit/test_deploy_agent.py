@@ -29,6 +29,7 @@ from scripts.deploy_agent import (
     prod_action,
     release_tags,
     smoke_verdict,
+    stale_archives,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -549,6 +550,68 @@ def test_a_later_prod_deploy_stops_the_server_container_for_the_archive(world):
     stops = [c for c in world.cmds if c[0] == "env" and c[-2:] == ["stop", "server"]]
     assert len(stops) == 1 and stops[0][1] == "LUMI_IMAGE_TAG=v2.8.0"  # the running project, by its tag
     assert world.ups("prod") == ["v2.8.0", "v2.9.0"] and len(world.unit_calls("disable")) == 1
+
+
+def _old_archives(world, count: int) -> list[Path]:
+    """``count`` archives of earlier deploys, oldest first."""
+    backups = world.home / "prod" / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    made = [backups / f"data-2026{1 + i // 28:02d}{1 + i % 28:02d}-0900-v2.{i}.0.tar.gz" for i in range(count)]
+    for path in made:
+        path.write_bytes(b"old")
+    return made
+
+
+def test_stale_archives_are_the_agents_own_past_the_newest_ones():
+    own = ["data-20261225-2301-v5.9.0.tar.gz", "data-20261020-2210-v2.6.0.tar.gz", "data-20261101-0000-untagged.tar.gz",
+           "data-20261102-0000-0123abc.tar.gz"]
+    hand = ["data-20261020-0116-v2.1.1-premove.tar.gz", "notes.txt", "data-20260101-0000-v1.0.0.tar.gz.part"]
+    assert stale_archives(own + hand, keep=2) == ["data-20261020-2210-v2.6.0.tar.gz",
+                                                  "data-20261101-0000-untagged.tar.gz"]  # the oldest first
+    assert stale_archives(own + hand, keep=4) == stale_archives(own + hand, keep=9) == stale_archives([]) == []
+    assert stale_archives(own, keep=0) == []  # a wrong number never empties the folder
+
+
+def test_a_prod_deploy_keeps_the_newest_ten_archives(world):
+    world.main, world.tags = "m1", ["v2.7.0", "v2.8.0"]
+    old = _old_archives(world, 12)
+    by_hand = old[0].with_name("data-20250101-0000-v1.0.0-premove.tar.gz")
+    by_hand.write_bytes(b"hand")
+    agent, said = _agent(world)
+    agent.tick()  # dev's deploy deletes nothing
+    assert all(p.exists() for p in old)
+    agent.confirm("v2.8.0")
+    left = {p.name for p in old[0].parent.iterdir()}
+    stamp = time.strftime("%Y%m%d-%H%M", time.localtime(NOW))
+    assert left == {p.name for p in old[3:]} | {f"data-{stamp}-v2.7.0.tar.gz", by_hand.name}  # 9 old + the new one
+    line = next(line for line in said if "old archives deleted" in line)
+    assert all(p.name in line for p in old[:3]) and old[3].name not in line
+
+
+def test_a_failed_prod_deploy_deletes_no_archive(world):
+    world.main, world.tags, world.broken = "m1", ["v2.7.0", "v2.8.0"], {"v2.8.0"}
+    old = _old_archives(world, 12)
+    agent, _ = _agent(world)
+    agent.confirm("v2.8.0")
+    assert agent.load()["prod"]["bad"] == ["v2.8.0"] and all(p.exists() for p in old)
+
+
+def test_an_archive_that_cannot_be_deleted_never_fails_the_deploy(world, monkeypatch):
+    world.main, world.tags = "m1", ["v2.7.0", "v2.8.0"]
+    old = _old_archives(world, 12)
+    agent, said = _agent(world)
+    real = Path.unlink
+
+    def refuse(self, *args, **kwargs):
+        if self.name == old[0].name:
+            raise PermissionError(13, "denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    agent.confirm("v2.8.0")
+    assert agent.load()["prod"]["current"] == "v2.8.0" and agent.load()["last"]["prod"]["result"] == "ok"
+    assert old[0].exists() and any("an old archive was not deleted" in line for line in said)
+    assert not old[1].exists() and not old[2].exists() and old[3].exists()  # the others still go
 
 
 def test_a_failed_first_prod_deploy_goes_back_to_the_units_on_her_tag(world):
