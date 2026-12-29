@@ -48,6 +48,8 @@ def test_the_route_set_is_pinned(tmp_path):
         ("GET", "/v1/prompt"),  # v5.6: the last turn's prompt — owner only, read-only
         ("GET", "/v1/history"),  # v5.7: the conversation by pages — owner only, read-only
         ("GET", "/v1/facts"), ("POST", "/v1/facts/{action}"),  # v5.8: the facts, and their corrections — owner only
+        ("GET", "/v1/facts/review"), ("POST", "/v1/facts/review"),  # v5.11: the review of the facts — owner only; the
+        ("POST", "/v1/facts/review/apply"), ("POST", "/v1/facts/review/undo"),  # start is paid, the apply changes them
         ("GET", "/v1/summaries"),  # v5.8: every layer of her memory on one timeline — owner only, read-only
     }
 
@@ -1913,3 +1915,47 @@ def test_v58_the_facts_name_who_makes_a_vector(tmp_path):
     core = client.app.state.service.core
     core._recall_enabled, core._embedder = True, MockEmbedder()
     assert client.get("/v1/facts", headers=AUTH).json()["embedder"] == "voyage"
+
+
+# --- v5.11 LUMI-393: the review of the facts ----------------------------------------------------------------------------------
+REVIEW_ROUTES = (("get", "/v1/facts/review"), ("post", "/v1/facts/review"), ("post", "/v1/facts/review/apply"),
+                 ("post", "/v1/facts/review/undo"))
+
+
+def test_v511_the_reviews_routes_are_the_owners_only(tmp_path):
+    from tests._agora_world import ROOM_AUTH, agora_client
+
+    client, room = _facts_client(tmp_path), agora_client(tmp_path / "room")
+    for verb, path in REVIEW_ROUTES:
+        body = {"json": {"id": "x"}} if verb == "post" else {}
+        assert getattr(client, verb)(path, **body).status_code == 401, path
+        assert getattr(room, verb)(path, headers=ROOM_AUTH, **body).status_code == 403, path
+        assert getattr(client, verb)(path, headers=AUTH, **body).status_code == 404, path  # a core without the review
+
+
+def test_v511_the_shape_of_the_review_and_its_answers(tmp_path):
+    from tests._review_world import AUTH as MINE
+    from tests._review_world import review_client, wait_for
+
+    client, _core, _repo = review_client(tmp_path)
+    answer = client.get("/v1/facts/review", headers=MINE)
+    assert answer.headers["cache-control"] == "no-store"
+    assert answer.json() == {"state": "none", "review": None, "last": None, "next": answer.json()["next"]}
+    assert set(answer.json()["next"]) == {"model", "facts", "core_size", "calls", "cost"}
+    started = client.post("/v1/facts/review", headers=MINE)
+    assert started.status_code == 200 and started.json()["state"] == "running" and started.json()["next"] is None
+    review = wait_for(client, "ready")["review"]
+    assert set(review) == {"id", "started", "finished", "model", "facts", "calls", "done", "estimate", "usage", "error", "ignored",
+                           "proposal"}
+    assert set(review["usage"]) == {"input", "output", "cache_read", "cache_write", "ms", "cost"}
+    proposal = review["proposal"]
+    assert set(proposal) == {"duplicates", "outdated", "irrelevant", "calls", "core", "leaves"}
+    assert set(proposal["duplicates"][0]) == {"n", "text", "why", "other"} and set(proposal["duplicates"][0]["other"]) == {"n", "text"}
+    assert set(proposal["irrelevant"][0]) == {"n", "text", "why"}
+    assert set(proposal["calls"][0]) == {"n", "text", "why", "kind", "other", "pinned"}
+    assert set(proposal["core"][0]) == {"n", "text", "pinned", "held"} and set(proposal["leaves"][0]) == {"n", "text"}
+    done = client.post("/v1/facts/review/apply", json={"id": review["id"], "drop": [proposal["duplicates"][0]["n"]]}, headers=MINE)
+    assert done.status_code == 200 and set(done.json()) == {"obsolete", "core", "skipped", "counts"}
+    assert set(client.get("/v1/facts/review", headers=MINE).json()["last"]) == {"ts", "id", "model", "obsolete", "core", "skipped"}
+    back = client.post("/v1/facts/review/undo", headers=MINE)
+    assert back.status_code == 200 and set(back.json()) == {"restored", "skipped", "counts"}

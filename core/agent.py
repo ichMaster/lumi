@@ -1628,7 +1628,12 @@ class Core:
         inside = {f.fact for f in prompt_facts(facts, self._facts_core_max)} if self._facts_enabled else set()
         view = {name: fact_view(f, in_prompt=not f.obsolete and f.fact in inside) if f is not None else None
                 for name, f in (("before", change.before), ("after", change.after))}
-        return view | {"counts": facts_counts(facts, self._facts_core_max) | ({} if self._facts_enabled else {"in_prompt": 0})}
+        return view | {"counts": self.facts_counts()}
+
+    def facts_counts(self) -> dict[str, int]:
+        """How many facts are current, core, in her prompt and obsolete."""
+        counts = facts_counts(self._repo.facts(self._user_id), self._facts_core_max)
+        return counts | ({} if self._facts_enabled else {"in_prompt": 0})
 
     def index_fact(self, fact: LongTermFact) -> None:
         """The recall vector of a fact that became current, unless there is one (best-effort: a failure is logged, and the

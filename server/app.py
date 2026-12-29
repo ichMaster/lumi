@@ -48,7 +48,7 @@ from fastapi import (
     WebSocket,
 )
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from core import usage_origin
 from core.actions import (
@@ -73,6 +73,7 @@ from core.browse import (
 )
 from core.browse import _resolve as browse_resolve
 from core.commands import run_command
+from core.facts_review import FactsReview, ReviewBusy, ReviewRefused
 from core.facts_view import FACT_ACTIONS, FACTS_PAGE, FactRefused, UnknownFact
 from core.gallery import GALLERY_MAX_LIMIT, list_pictures, thumbnail
 from core.history import HISTORY_PAGE_MAX
@@ -139,6 +140,13 @@ class FactRequest(BaseModel):
     text: str | None = None
     confidence: float | None = None
     core: bool | None = None
+
+
+class ReviewApplyRequest(BaseModel):
+    """v5.11: what the owner ticked of a review's proposal, by its numbers; no ``core`` — the core stays as it is."""
+    id: str
+    drop: list[StrictInt] | None = None
+    core: list[StrictInt] | None = None
 
 
 class ObservedLineIn(BaseModel):
@@ -1019,6 +1027,70 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
             raise HTTPException(status_code=400, detail=str(exc)) from None
         embedder = getattr(config, "embed_provider", None) if getattr(core, "recall_enabled", False) else None
         return JSONResponse(page | {"embedder": embedder}, headers=FILES_JSON_HEADERS)
+
+    # --- v5.11 LUMI-393: the review of the facts — paid calls in a thread of their own, nothing changed before the apply --
+    def _review() -> FactsReview:
+        if (review := getattr(core, "facts_review", None)) is None:
+            raise HTTPException(status_code=404, detail="the review of the facts is not served")
+        return review
+
+    def _review_change(change: Callable[[], Any]) -> Any:
+        """An apply or an undo, under the turn lock as a correction is: a running turn → ``409 busy``."""
+        if not service.lock.acquire(timeout=FACTS_WAIT_S):
+            raise HTTPException(status_code=409, detail="busy")
+        try:
+            return change()
+        except ReviewBusy as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except ReviewRefused as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except OSError:
+            log.exception("the facts could not be written")
+            raise HTTPException(status_code=500, detail="the facts could not be written — nothing is changed") from None
+        finally:
+            service.lock.release()
+
+    @app.get("/v1/facts/review", dependencies=guarded)
+    def facts_review() -> JSONResponse:
+        """The review of the facts: ``{state, next, review, last}`` (``FactsReview.view``) — no turn lock, no model call."""
+        return JSONResponse(_review().view(), headers=FILES_JSON_HEADERS)
+
+    @app.post("/v1/facts/review", dependencies=guarded)
+    def facts_review_start(x_lumi_client: str | None = Header(default=None)) -> JSONResponse:
+        """Start a review — several **paid** calls, in a thread of its own and without the turn lock, so she answers
+        meanwhile. The same view, ``running``; one is running already → 409; no key or no facts → 400."""
+        review = _review()
+        try:
+            job = review.start()
+        except ReviewBusy as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except ReviewRefused as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except OSError:
+            log.exception("the review could not be written")
+            raise HTTPException(status_code=500, detail="the review could not be written — nothing is started") from None
+        view = review.view()
+        threading.Thread(target=job, name="facts-review", daemon=True).start()
+        _log("facts-review", {}, x_lumi_client, size=view["review"]["facts"])
+        return JSONResponse(view, headers=FILES_JSON_HEADERS)
+
+    @app.post("/v1/facts/review/apply", dependencies=guarded)
+    def facts_review_apply(req: ReviewApplyRequest, x_lumi_client: str | None = Header(default=None)) -> JSONResponse:
+        """Apply the ticked part of the current proposal: ``{obsolete, core, skipped, counts}``. Another proposal's id, or a
+        number this one doesn't hold → 400."""
+        done = _review_change(lambda: _review().apply(req.id, drop=req.drop, core=req.core) | {"counts": core.facts_counts()})
+        _log("facts-review-apply", {}, x_lumi_client, size=done["obsolete"])
+        return JSONResponse(done, headers=FILES_JSON_HEADERS)
+
+    @app.post("/v1/facts/review/undo", dependencies=guarded)
+    def facts_review_undo(later: BackgroundTasks, x_lumi_client: str | None = Header(default=None)) -> JSONResponse:
+        """Take the last applied review back: ``{restored, skipped, counts}``. A recall vector that is missing follows the
+        answer, outside the lock."""
+        done, facts = _review_change(lambda: _review().undo())
+        _log("facts-review-undo", {}, x_lumi_client, size=done["restored"])
+        for fact in facts:
+            later.add_task(core.index_fact, fact)
+        return JSONResponse(done | {"counts": core.facts_counts()}, headers=FILES_JSON_HEADERS, background=later)
 
     @app.post("/v1/facts/{action}", dependencies=guarded)
     def facts_edit(action: str, req: FactRequest, later: BackgroundTasks,
