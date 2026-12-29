@@ -50,7 +50,7 @@ class Refused(Exception):
 
 
 class Lost(Refused):
-    """No answer from the server — it may answer the next question."""
+    """No answer from the server — it may answer the next question, and what was asked may be done."""
 
 
 class Api:
@@ -180,6 +180,11 @@ class Run:
     def __init__(self, api: Api, *, ask: Callable[[str], str], say: Callable[[str], None], sleep: Callable[[float], None],
                  yes: bool = False) -> None:
         self.api, self._ask, self.say, self._sleep, self._yes = api, ask, say, sleep, yes
+        self.wrote = False  # a write was sent: without its answer nobody knows here whether it is done
+
+    def write(self, path: str, body: dict | None = None) -> dict[str, Any]:
+        self.wrote = True
+        return self.api.ask("POST", path, body)
 
     def sure(self, what: str) -> bool:
         """The owner's yes: on prod the typed word, whatever ``--yes`` says."""
@@ -214,7 +219,7 @@ class Run:
                 self.say("The proposal that waits now is replaced by the new one.")
             if not self.sure("Start a review of the facts"):
                 return 1
-            self.api.ask("POST", REVIEW)
+            self.write(REVIEW)
         view = self.wait()
         for line in view_lines(view):
             self.say(line)
@@ -250,7 +255,7 @@ class Run:
         self.say(f"{facts(len(drop))} to mark obsolete, " + (f"{size} in the core." if chosen else "the core stays as it is."))
         if not self.sure("Apply the review of the facts"):
             return 1
-        done = self.api.ask("POST", f"{REVIEW}/apply", {"id": view["review"]["id"], "drop": drop} | ({"core": chosen} if chosen else {}))
+        done = self.write(f"{REVIEW}/apply", {"id": view["review"]["id"], "drop": drop} | ({"core": chosen} if chosen else {}))
         self.say(f"Applied: {facts(done['obsolete'])} marked obsolete, "
                  + ("the core stayed as it was" if done["core"] is None else f"{done['core']} in the core") + ". undo takes it back.")
         self._skipped(done)
@@ -263,7 +268,7 @@ class Run:
         self.say(f"The review applied {last['ts']}: {facts(last['obsolete'])} marked obsolete.")
         if not self.sure("Undo the last review"):
             return 1
-        done = self.api.ask("POST", f"{REVIEW}/undo")
+        done = self.write(f"{REVIEW}/undo")
         self.say(f"Undone: {facts(done['restored'])} as before the review.")
         self._skipped(done)
         return 0
@@ -305,7 +310,7 @@ def main(argv: list[str] | None = None, *, http: httpx.Client | None = None, tok
             return run.apply(keep=args.keep, also=args.also, core=not args.no_core)
         return getattr(run, args.cmd)()
     except Refused as exc:
-        print(str(exc), file=err)
+        print(f"{exc}; it may be done, show says how it is" if isinstance(exc, Lost) and run.wrote else str(exc), file=err)
         return 1
     except KeyboardInterrupt:
         print("Stopped here. A review that runs goes on in the server: show says how it went.", file=err)

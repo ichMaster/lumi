@@ -127,6 +127,19 @@ def test_an_older_server_a_running_turn_and_a_stranger_on_the_port():
     assert "no answer from the server at http://box:8766" in _run(_server(refuse), "show")[2]
 
 
+def test_a_write_without_an_answer_may_be_done(tmp_path):  # code review
+    client, _core, _repo = review_client(tmp_path)
+    _run(client, "propose", "--yes")
+
+    def answer(request):
+        res = client.request(request.method, request.url.path, content=request.content, headers=dict(request.headers))
+        if request.method == "POST":
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(res.status_code, json=res.json())
+    code, _out, err, _asked = _run(_server(answer), "apply", "--yes")
+    assert code == 1 and "it may be done, show says how it is" in err and "Last applied " in _run(client, "show")[1]
+
+
 def test_it_waits_through_a_lost_answer_and_stops_asking_after_ten(tmp_path):
     client, _core, _repo = review_client(tmp_path)
     client.post(REVIEW, headers=AUTH)
