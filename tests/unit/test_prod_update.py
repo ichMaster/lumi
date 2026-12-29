@@ -1,5 +1,6 @@
 """Unit tests for the prod update script's pure helpers (LUMI-210) — no real git/uv/network."""
 
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from scripts.prod_update import (
     pids_working_in,
     prod_processes,
     set_keys,
+    stale_backups,
     valid_tag,
     yaml_set_keys,
 )
@@ -107,6 +109,72 @@ def test_dry_run_changes_nothing(tmp_path, capsys, monkeypatch):
     assert not (home / "backups").exists()  # no backup taken
     assert all("checkout" not in a and "fetch" not in a and "sync" not in a for a in calls)
     assert sorted(p.name for p in Path(home).iterdir()) == ["app", "data"]
+
+
+def test_stale_backups_are_the_scripts_own_past_the_newest_two():
+    own = ["data-20261228-1619-v5.9.1.tar.gz", "data-20261208-2348-v5.2.0.tar.gz", "data-20261225-2302-v5.9.0.tar.gz",
+           "data-20261101-0900-untagged.tar.gz"]
+    hand = ["data-20261020-0116-v2.1.1-premove.tar.gz", "notes.txt", "data-20260101-0000-v1.0.0.tar.gz.part"]
+    assert stale_backups(own + hand) == ["data-20261101-0900-untagged.tar.gz", "data-20261208-2348-v5.2.0.tar.gz"]
+    assert stale_backups(own[:2] + hand) == stale_backups([]) == []
+    assert stale_backups(own, keep=0) == []  # a wrong number never empties the folder
+
+
+def _prod_home(tmp_path, monkeypatch, broken: str = "") -> Path:
+    """A prod home with four old backups; git, uv, ps and lsof are faked — ``broken`` names the step that fails."""
+    home = tmp_path / "prod"
+    (home / "app" / ".git").mkdir(parents=True)
+    (home / "data").mkdir()
+    (home / "data" / "store.db").write_bytes(b"her memory")
+    (home / "backups").mkdir()
+    for name in ("data-20261208-2348-v5.2.0.tar.gz", "data-20261209-2125-v5.3.1.tar.gz",
+                 "data-20261225-2302-v5.9.0.tar.gz", "data-20261020-0116-v2.1.1-premove.tar.gz"):
+        (home / "backups" / name).write_bytes(b"old")
+
+    def fake_run(argv, check=False, **_):
+        code = 1 if broken and broken in argv else 0
+        if code and check:
+            raise subprocess.CalledProcessError(code, argv)
+        return subprocess.CompletedProcess(argv, code, "v5.9.1\n" if "describe" in argv else "", "")
+
+    monkeypatch.setattr("scripts.prod_update.subprocess.run", fake_run)
+    monkeypatch.setattr("scripts.prod_update._find_uv", lambda: "uv")
+    return home
+
+
+def test_an_update_keeps_the_newest_two_backups(tmp_path, capsys, monkeypatch):
+    home = _prod_home(tmp_path, monkeypatch)
+    main(["--tag", "v5.9.2", "--home", str(home)])
+    left = sorted(p.name for p in (home / "backups").iterdir())
+    assert left[:2] == ["data-20261020-0116-v2.1.1-premove.tar.gz", "data-20261225-2302-v5.9.0.tar.gz"]
+    assert len(left) == 3 and left[2].endswith("-v5.9.1.tar.gz")  # the one just made
+    out = capsys.readouterr().out
+    assert out.count("old backup deleted") == 2 and "v5.2.0" in out and "v5.3.1" in out
+    assert (home / "data" / "store.db").read_bytes() == b"her memory"
+
+
+@pytest.mark.parametrize("broken", ["checkout", "sync"])
+def test_an_update_that_failed_deletes_no_backup(tmp_path, monkeypatch, broken):
+    home = _prod_home(tmp_path, monkeypatch, broken)
+    with pytest.raises((SystemExit, subprocess.CalledProcessError)):
+        main(["--tag", "v5.9.2", "--home", str(home)])
+    assert len(list((home / "backups").iterdir())) == 5  # the four old ones and the new one
+
+
+def test_a_backup_that_cannot_be_deleted_is_only_said(tmp_path, capsys, monkeypatch):
+    home = _prod_home(tmp_path, monkeypatch)
+    real = Path.unlink
+
+    def refuse(self, *args, **kwargs):
+        if "v5.2.0" in self.name:
+            raise PermissionError(13, "denied", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    main(["--tag", "v5.9.2", "--home", str(home)])
+    assert "an old backup was not deleted" in capsys.readouterr().out
+    left = {p.name for p in (home / "backups").iterdir()}
+    assert "data-20261208-2348-v5.2.0.tar.gz" in left and "data-20261209-2125-v5.3.1.tar.gz" not in left
 
 
 def test_pids_working_in_parses_lsof_cwd_output(tmp_path):

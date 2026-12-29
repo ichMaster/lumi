@@ -47,7 +47,7 @@ install prod once, migrate her memory once, then update / roll back with one scr
   settings.yaml              instance.home: ~/lumi/prod/data · instance.env: prod   (v2.9; .env before)
   secrets.yaml               the keys (0600)
   data/                      her memory (store, vectors, journal, files, bus, logs)
-  backups/                   data-<YYYYmmdd-HHMM>-<tag>.tar.gz — one per update
+  backups/                   data-<YYYYmmdd-HHMM>-<tag>.tar.gz — one per update, the newest two stay
 ```
 
 Three rules hold it together:
@@ -133,7 +133,8 @@ python3 ~/development/lumi/scripts/prod_update.py --tag v2.1.1 --dry-run   # see
 
 It: refuses while prod runs → fetches tags and verifies the target (unknown tag → nothing changes) →
 backs up `data/` into `backups/` → checks out the tag → `uv sync --frozen --all-extras` → prints the
-running tag → lists the settings **new in this release's** example files that prod doesn't set (its
+running tag → deletes the backups past the newest two (`BACKUPS_KEPT`; only after an update that went through, and
+never one you made or renamed by hand) → lists the settings **new in this release's** example files that prod doesn't set (its
 `settings.yaml` / `secrets.yaml`, or a pre-v2.9 `.env`). Add the ones you want (`lumi-cli config set`), then start
 prod again.
 

@@ -6,11 +6,11 @@ The prod home (see docs/PROD_SETUP.md)::
       app/        a git checkout at a release tag (its uv venv at app/.venv)
       settings.yaml + secrets.yaml   (v2.9; .env before) instance.home, instance.env, the keys — never edited here
       data/       her memory — only ever READ here (into the backup tarball)
-      backups/    data-<YYYYmmdd-HHMM>-<old-tag>.tar.gz, one per update
+      backups/    data-<YYYYmmdd-HHMM>-<old-tag>.tar.gz, one per update; the newest BACKUPS_KEPT stay
 
 Steps: refuse while prod processes run (the SQLite store is in WAL mode — a live backup isn't safe) →
 fetch tags + validate the target → tar-backup data/ → checkout the tag → ``uv sync --frozen
---all-extras`` → print the running tag → warn about settings that are NEW in this release's example
+--all-extras`` → print the running tag → delete the backups past the newest two → warn about settings that are NEW in this release's example
 files (``settings.example.yaml`` / ``secrets.example.yaml``; ``.env.example`` before v2.9) and not set by the
 instance (its ``settings.yaml`` / ``secrets.yaml`` / ``.env`` — names only, the files are never touched).
 
@@ -33,6 +33,9 @@ from datetime import datetime
 from pathlib import Path
 
 DEFAULT_HOME = Path("~/lumi/prod")
+BACKUPS_KEPT = 2  # the backups that stay after an update (the owner, 2026-12-29): the Mac's data/ no longer changes
+# Only the names of a release this script itself gives: a backup made or renamed by hand is never deleted.
+_BACKUP_RE = re.compile(r"^data-\d{8}-\d{4}-(?:v\d+\.\d+\.\d+|untagged)\.tar\.gz$")
 _TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$")
 _KEY_RE = re.compile(r"^\s*#?\s*([A-Z][A-Z0-9_]*)\s*=")
 _ENV_TOKEN_RE = re.compile(r"·\s*env\s+([A-Z][A-Z0-9_]*)")  # the generated YAML examples' `· env NAME` comments
@@ -54,6 +57,12 @@ def valid_tag(tag: str) -> bool:
 def backup_name(now: datetime, old_tag: str | None) -> str:
     """``data-<YYYYmmdd-HHMM>-<old-tag>.tar.gz`` — sortable by time, labelled with what it was taken from."""
     return f"data-{now:%Y%m%d-%H%M}-{old_tag or 'untagged'}.tar.gz"
+
+
+def stale_backups(names: list[str], keep: int = BACKUPS_KEPT) -> list[str]:
+    """This script's own backups past the newest ``keep``, oldest first (a name starts with the time it was made)."""
+    own = sorted(name for name in names if _BACKUP_RE.match(name))
+    return own[:-keep] if keep > 0 else []
 
 
 def env_keys(text: str) -> set[str]:
@@ -156,6 +165,16 @@ def _current_tag(app: Path) -> str | None:
     return r.stdout.strip() or None
 
 
+def _prune_backups(backups: Path) -> None:
+    """Delete the backups past the newest ``BACKUPS_KEPT`` and name them; one that can't be deleted is only said."""
+    for name in stale_backups([p.name for p in backups.glob("data-*") if p.is_file()]):
+        try:
+            (backups / name).unlink()
+            print(f"old backup deleted (the newest {BACKUPS_KEPT} stay): {name}")
+        except OSError as exc:
+            print(f"WARNING: an old backup was not deleted: {exc}")
+
+
 def _die(msg: str) -> None:
     raise SystemExit(f"prod_update: {msg}")
 
@@ -199,6 +218,7 @@ def main(argv: list[str] | None = None) -> None:
         f"backup {data} → {backups / backup_name(datetime.now(), old_tag)}",
         f"checkout {args.tag} (was {old_tag or 'untagged'})",
         "uv sync --frozen --all-extras",
+        f"delete the backups past the newest {BACKUPS_KEPT}",
         "warn about settings new in this release",
     ]
     if args.dry_run:
@@ -231,7 +251,10 @@ def main(argv: list[str] | None = None) -> None:
     # 6. report
     print(f"prod now runs {_current_tag(app) or 'an UNTAGGED commit (?)'}")
 
-    # 7. config is the owner's: only point at what's new
+    # 7. old backups — only now, after an update that went through
+    _prune_backups(backups)
+
+    # 8. config is the owner's: only point at what's new
     new_example = "\n".join((app / name).read_text(encoding="utf-8")
                             for name in (*EXAMPLE_FILES, ".env.example") if (app / name).exists())
     prod_env = env_file.read_text(encoding="utf-8") if env_file.exists() else ""

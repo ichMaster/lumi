@@ -332,8 +332,8 @@ v3-dev ── merge (ff) ──► main ── CI: gates + image ──► :sha-
     - **The Mac prod client, in the same step** (the owner's rule, 2026-11-14 — a prod deploy is not done until it is
     done): once the box's smoke is green, move the Mac's client checkout to the same tag —
     `python3 scripts/prod_update.py --tag vA.B.C` (stop `~/lumi/prod/app`'s clients first: the TUI client,
-    `./lumi-desktop`). It archives the Mac-side fallback `data/`, checks out the tag and syncs every extra; it never
-    touches the settings. Then `cd ~/lumi/prod/app && ./lumi-cli status` must name the box's prod and its version.
+    `./lumi-desktop`). It archives the Mac-side fallback `data/` (the newest two archives stay there), checks out the tag and syncs
+    every extra; it never touches the settings. Then `cd ~/lumi/prod/app && ./lumi-cli status` must name the box's prod and its version.
     A release that adds a client-side setting lists it in that script's "new in this release" warning.
 - **The first container deploy** of an instance stops and disables its three v2.6 units before any container
     starts (the port and the brain lock are free; two brains never share her root).
