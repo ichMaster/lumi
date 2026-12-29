@@ -250,6 +250,12 @@ def test_a_fact_corrected_since_the_apply_takes_the_place_of_the_old_one_after_a
     assert core_of(back) == ["закріплений", "перше", "друге", "поза ядром, точніше"]
 
 
+def test_the_core_stays_when_every_chosen_fact_changed_meanwhile():  # code review #6
+    since = [replace(f, confidence=0.4) if f.fact == "любить чай" else f for f in FACTS]
+    rows, done = apply_review(since, REVIEW, drop=None, core=[5], now=NOW)
+    assert rows == since and (done["core"], done["skipped"], done["order"]) == (None, ["любить чай"], None)
+
+
 # --- the job ------------------------------------------------------------------------------------------------------------------
 class Model(MockLLMClient):
     """Answers the questions in turn; every call costs the same tokens."""
@@ -431,10 +437,80 @@ def test_a_file_that_cannot_be_read_starts_from_nothing(made):
         assert make(Model()).view()["state"] == "none"
 
 
+def test_half_an_emoji_in_a_reason_stops_nothing(made):  # code review #5
+    make, repo, _records, path = made
+    review = make(Model('{"duplicates": [], "irrelevant": [{"n": 6, "why": "one \\ud83d day"}]}', {"core": [5]}))
+    review.start()()
+    view = review.view()
+    assert view["state"] == "ready" and view["review"]["proposal"]["irrelevant"][0]["why"] == "one ? day"
+    assert json.loads(path.read_text(encoding="utf-8"))["review"]["state"] == "ready"
+    assert review.apply(view["review"]["id"], drop=[6])["obsolete"] == 1
+
+
+@pytest.mark.parametrize("odd", [{}, {"result": {"duplicates": []}}, {"duplicates": "none"}])
+def test_an_answer_of_another_shape_is_asked_for_once_more(made, odd):  # code review #8
+    make, *_ = made
+    review = make(Model(odd, JUDGED, odd, {"core": [5]}))
+    review.start()()
+    view = review.view()["review"]
+    assert [x["n"] for x in view["proposal"]["duplicates"]] == [3] and [x["n"] for x in view["proposal"]["core"]] == [2, 5]
+    assert (view["done"], view["usage"]["output"]) == (2, 4000)  # four calls paid
+    review = make(Model(odd, odd))
+    review.start()()
+    assert review.view()["state"] == "failed" and "could not be read, twice" in review.view()["review"]["error"]
+
+
+def test_a_wipe_stops_the_calls_of_a_running_review(made):  # code review #7
+    make, _repo, _records, path = made
+
+    class Wiping(Model):
+        def reply(self, *a, **kw):
+            review.forget()  # /forget while the model reads the first range
+            return super().reply(*a, **kw)
+
+    llm = Wiping(JUDGED, {"core": [5]})
+    review = make(llm)
+    review.start()()
+    assert len(llm.calls) == 1 and review.view()["state"] == "none" and not path.exists()
+
+
+def test_what_undo_needs_is_written_before_a_fact_changes(made, monkeypatch):  # code review #4
+    make, repo, _records, path = made
+    review = make(Model(JUDGED, {"core": [5]}))
+    review.start()()
+    before, number = repo.facts("owner"), review.view()["review"]["id"]
+    real = review._save
+
+    def full():
+        raise OSError("No space left on device")
+    monkeypatch.setattr(review, "_save", full)
+    with pytest.raises(OSError):
+        review.apply(number, drop=[3])
+    assert repo.facts("owner") == before and review.view()["state"] == "ready" and review.view()["last"] is None
+    monkeypatch.setattr(review, "_save", real)
+    persist = repo._persist
+    monkeypatch.setattr(repo, "_persist", full)
+    with pytest.raises(OSError):
+        review.apply(number, drop=[3])
+    assert repo.facts("owner") == before and make(Model()).view()["state"] == "ready"  # the file says so too
+
+    def stopped():  # the store is written, and the server is gone before anything else
+        persist()
+        raise SystemExit
+    monkeypatch.setattr(repo, "_persist", persist)
+    review.apply(number, drop=[3])
+    again = make(Model())  # the next start, from the file alone
+    assert again.view()["last"]["obsolete"] == 1
+    again.undo()
+    assert repo.facts("owner") == before and json.loads(path.read_text(encoding="utf-8"))["last"] is None
+
+
 def test_the_estimate_grows_with_the_list_and_counts_the_calls():
     small, large = fr.estimate("claude-opus-5-6", 5_000, 99), fr.estimate("claude-opus-5-6", 190_000, 2538)
     assert small["calls"] == 2 and large["calls"] == 7 + 1
     assert 0 < small["cost"] < 1 < large["cost"] < 6
+    assert fr.estimate("claude-opus-5-6", 190_000, 2538, "1h")["cost"] > large["cost"]  # a longer lifetime costs more to write
+    assert fr.cost_usd("claude-opus-5-6", ttl="1h", cache_write=1_000_000) == 8.0 != fr.cost_usd("claude-opus-5-6", cache_write=1_000_000)
 
 
 # --- the core's side -------------------------------------------------------------------------------------------------------------
@@ -450,7 +526,8 @@ def test_the_review_runs_on_claude_whatever_her_replies_run_on():
                                   max_tokens=100, effort="low", prompt_cache_ttl="1h", tool_step_routing=True))
     kwargs = client._base_kwargs("SYS", [{"role": "user", "content": "x"}], "claude-opus-5-6", "SYS")
     assert kwargs["max_tokens"] == fr.REVIEW_MAX_TOKENS and kwargs["output_config"] == {"effort": "high"}
-    assert kwargs["thinking"]["type"] == "adaptive" and kwargs["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert kwargs["thinking"]["type"] == "adaptive"
+    assert kwargs["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}  # the instance's lifetime (code review #9)
     with pytest.raises(LLMError, match="ANTHROPIC_API_KEY"):
         review_client(Config(provider="gemini", api_key=None))
 

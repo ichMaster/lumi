@@ -4003,5 +4003,6 @@ def build_core(
     )
     core.facts_review = FactsReview(  # v5.11: its file stands beside the store
         repository, user_id, path=cfg.store_path.parent / "facts-review" / f"{user_id}.json", model=cfg.facts_review_model,
-        make_llm=lambda: review_client(cfg), clock=core.clock, core_max=cfg.facts_core_max, record=core.log_review_call)
+        make_llm=lambda: review_client(cfg), clock=core.clock, core_max=cfg.facts_core_max, cache_ttl=cfg.prompt_cache_ttl,
+        record=core.log_review_call)
     return core

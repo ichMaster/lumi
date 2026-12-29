@@ -199,7 +199,8 @@ class Findings:
             if chain[-1] in self.gone or (names == "newer" and other < n):
                 return False  # what should stay is irrelevant itself, or what is called newer is older
             other = self.stays(other)
-        self.gone[n] = (kind, other, " ".join(str(item.get("why") or "").split())[:WHY_MAX])
+        why = str(item.get("why") or "").encode("utf-8", "replace").decode("utf-8")  # half of an emoji can't be written
+        self.gone[n] = (kind, other, " ".join(why.split())[:WHY_MAX])
         return True
 
     def ticked(self) -> set[int]:
@@ -266,8 +267,8 @@ def apply_review(facts: Sequence[LongTermFact], review: dict, *, drop: object, c
                  now: str) -> tuple[list[LongTermFact], dict]:
     """``(the new list, what was applied)``: the facts ``drop`` names become obsolete, each naming the fact that stays; the
     identity core becomes the pinned facts and then ``core`` in its order, every other listed fact leaves it. Nothing in
-    ``core`` → the core stays as it is. A fact changed since the proposal keeps all its marks and is named in ``skipped``;
-    a fact added since is not touched."""
+    ``core``, or nothing left of it → the core stays as it is. A fact changed since the proposal keeps all its marks and is
+    named in ``skipped``; a fact added since is not touched."""
     lines = {x["n"]: x for name in ("duplicates", "outdated", "irrelevant", "calls") for x in review["proposal"][name]}
     dropped = _picked(drop, set(lines), "drop")
     chosen = _picked(core, set(review["proposal"]["core"]), "core")
@@ -296,9 +297,9 @@ def apply_review(facts: Sequence[LongTermFact], review: dict, *, drop: object, c
                           replaced_by=None if other is None else listed[other - 1]["text"])
     order = None
     size = 0
+    first = [i for i, f in enumerate(rows) if f.pinned and f.core and not f.obsolete]
+    then: list[int] = []
     if chosen:
-        first = [i for i, f in enumerate(rows) if f.pinned and f.core and not f.obsolete]
-        then = []
         for n in chosen:
             i = places[n]
             if i is None:
@@ -307,6 +308,7 @@ def apply_review(facts: Sequence[LongTermFact], review: dict, *, drop: object, c
                     skipped.append(listed[n - 1]["text"])
             elif i not in gone and i not in first:
                 then.append(i)
+    if chosen and then:
         mine = {i for i in places.values() if i is not None}
         left = [i for i, f in enumerate(rows) if f.core and not f.obsolete and i not in mine and i not in first]
         block = [*first, *then, *left]
@@ -323,7 +325,7 @@ def apply_review(facts: Sequence[LongTermFact], review: dict, *, drop: object, c
         moved = list(range(len(rows)))
     changed = [[rows[i].fact, before[i], _marks(rows[i])] for i in range(len(rows)) if _marks(rows[i]) != before[i]]
     return [rows[i] for i in moved], {
-        "ts": now, "id": review["id"], "model": review["model"], "obsolete": len(gone), "core": size if chosen else None,
+        "ts": now, "id": review["id"], "model": review["model"], "obsolete": len(gone), "core": size if then else None,
         "skipped": list(dict.fromkeys(skipped)), "changed": changed, "order": order,
         "pinned": [f.fact for f in facts if f.pinned]}
 
@@ -380,26 +382,27 @@ def undo_review(facts: Sequence[LongTermFact], last: dict) -> tuple[list[LongTer
 
 
 # --- the estimate and the bill --------------------------------------------------------------------------------------------
-def cost_usd(model: str, *, input: int = 0, output: int = 0, cache_read: int = 0, cache_write: int = 0) -> float:
+def cost_usd(model: str, *, ttl: str = "5m", input: int = 0, output: int = 0, cache_read: int = 0, cache_write: int = 0) -> float:
     p = pricing_for(model)
-    return (input * p.input + output * p.output + cache_read * p.cache_read + cache_write * p.cache_write("5m")) / 1_000_000
+    return (input * p.input + output * p.output + cache_read * p.cache_read + cache_write * p.cache_write(ttl)) / 1_000_000
 
 
-def estimate(model: str, chars: int, total: int) -> dict[str, Any]:
+def estimate(model: str, chars: int, total: int, ttl: str = "5m") -> dict[str, Any]:
     """``{calls, cost}`` of a review of ``total`` facts whose list and rules have ``chars`` characters. A rough figure: how
     long the model reasons is not known before it answers."""
     calls = len(ranges(total)) + 1
     prompt = math.ceil(chars / CHARS_PER_TOKEN)
-    cost = cost_usd(model, cache_write=prompt, cache_read=prompt * (calls - 1),
+    cost = cost_usd(model, ttl=ttl, cache_write=prompt, cache_read=prompt * (calls - 1),
                     output=calls * OUTPUT_PER_CALL + total * OUTPUT_PER_FACT)
     return {"calls": calls, "cost": round(cost, 2)}
 
 
 # --- the job --------------------------------------------------------------------------------------------------------------
 def review_client(cfg: Config) -> LLMClient:
-    """The review's own client: always Claude, whatever her replies run on. :class:`LLMError` when there is no key."""
+    """The review's own client: always Claude, whatever her replies run on, with the instance's cache lifetime (a call can
+    reason for longer than five minutes). :class:`LLMError` when there is no key."""
     return build_llm(replace(cfg, provider="anthropic", model=cfg.facts_review_model, max_tokens=REVIEW_MAX_TOKENS,
-                             thinking=True, effort=REVIEW_EFFORT, prompt_cache_ttl="5m", tool_step_routing=False))
+                             thinking=True, effort=REVIEW_EFFORT, tool_step_routing=False))
 
 
 class FactsReview:
@@ -408,10 +411,10 @@ class FactsReview:
 
     def __init__(self, repository: Repository, user_id: str, *, path: Path, model: str, make_llm: Callable[[], LLMClient],
                  clock: Callable[[], datetime], core_max: int = 0, rules_path: Path = RULES_PATH,
-                 record: Callable[[ResponseStats | None, str, int], None] | None = None) -> None:
+                 cache_ttl: str = "5m", record: Callable[[ResponseStats | None, str, int], None] | None = None) -> None:
         self._repo, self._user_id, self._path, self.model = repository, user_id, Path(path), model
         self._make_llm, self._clock, self._core_max, self._rules_path = make_llm, clock, core_max, rules_path
-        self._record = record
+        self._ttl, self._record = cache_ttl, record
         self._lock = threading.RLock()  # the file and its copy here; never held during a call of the model
         self._data = self._read()
         review = self._data.get("review")
@@ -437,7 +440,7 @@ class FactsReview:
     def _save_quietly(self) -> None:
         try:
             self._save()
-        except OSError:  # what is here still holds until the server stops
+        except (OSError, ValueError):  # what is here still holds until the server stops
             log.warning("the review can't be written", exc_info=True)
 
     def _now(self) -> str:
@@ -465,7 +468,7 @@ class FactsReview:
                 raise ReviewRefused(str(exc)) from None
             review = {"id": secrets.token_hex(6), "state": "running", "started": self._now(), "finished": None,
                       "model": self.model, "facts": len(listed), "error": None, "done": 0,
-                      **estimate(self.model, len(system), len(listed)),
+                      **estimate(self.model, len(system), len(listed), self._ttl),
                       "usage": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "ms": 0, "cost": 0.0},
                       "list": [{"text": f.fact, "confidence": f.confidence, "core": f.core, "pinned": f.pinned,
                                 "held": n in core} for n, f in enumerate(listed, 1)]}
@@ -483,13 +486,13 @@ class FactsReview:
             found = Findings(len(listed), core)
             for first, last in ranges(len(listed)):
                 task = _fill(rules.judge, **{"from": first, "to": last, "total": len(listed), "gone": _numbers(found.gone)})
-                found.judged(self._ask(review, llm, system, task), first, last)
+                found.judged(self._ask(review, llm, system, task, [kind for kind, _ in KINDS]), first, last)
             pinned = {n for n, f in enumerate(listed, 1) if f.pinned and f.core}
             size = max((self._core_max or CORE_SIZE) - len(pinned), 0)
             chosen: list[int] = []
             if size:
                 task = _fill(rules.core, size=size, gone=_numbers(found.ticked()), pinned=_numbers(pinned))
-                chosen = found.ranked(self._ask(review, llm, system, task), size, pinned)
+                chosen = found.ranked(self._ask(review, llm, system, task, ["core"]), size, pinned)
             with self._lock:
                 review |= {"proposal": found.proposal() | {"core": chosen}, "ignored": found.ignored, "state": "ready"}
         except (ReviewFailed, LLMError) as exc:
@@ -499,25 +502,35 @@ class FactsReview:
             self._failed(review, type(exc).__name__)
         with self._lock:
             review["finished"] = self._now()
-            self._save_quietly()
+            if self._current(review):
+                self._save_quietly()
+
+    def _current(self, review: dict) -> bool:
+        """``False`` once her memory was wiped while this review ran: it holds nothing more and asks nothing more."""
+        return self._data.get("review") is review
 
     def _failed(self, review: dict, why: str) -> None:
         with self._lock:
             review |= {"state": "failed", "error": " ".join(why.split())[:300]}
 
-    def _ask(self, review: dict, llm: LLMClient, system: str, task: str) -> dict:
-        """One question, its answer read as JSON. Every call is on the bill, a useless answer too."""
+    def _ask(self, review: dict, llm: LLMClient, system: str, task: str, lists: Sequence[str]) -> dict:
+        """One question, its answer read as JSON with one of ``lists`` at least. Every call is on the bill, a useless answer
+        too."""
         why = ""
         for _ in range(REVIEW_TRIES):
+            with self._lock:
+                if not self._current(review):
+                    raise ReviewFailed("her memory was wiped while it ran")
             started = time.monotonic()
             text = llm.reply(system, [{"role": "user", "content": task}], self.model, cache_prefix=system)
             stats = getattr(llm, "last_stats", None)
             self._bill(review, stats, int((time.monotonic() - started) * 1000))
             answer = parse_answer(text or "")
-            if answer is not None:
+            if answer is not None and any(isinstance(answer.get(name), list) for name in lists):
                 with self._lock:
                     review["done"] += 1
-                    self._save_quietly()
+                    if self._current(review):
+                        self._save_quietly()
                 return answer
             stop = getattr(stats, "stop_reason", None)
             if stop == "refusal":
@@ -534,7 +547,7 @@ class FactsReview:
             for name, value in tokens.items():
                 usage[name] += value
             usage["ms"] += ms
-            usage["cost"] = round(usage["cost"] + cost_usd(self.model, **tokens), 4)
+            usage["cost"] = round(usage["cost"] + cost_usd(self.model, ttl=self._ttl, **tokens), 4)
         if self._record is not None:
             self._record(stats, self.model, ms)
 
@@ -555,7 +568,7 @@ class FactsReview:
         if state != "running":
             listed, _, _, system = self._question()
             answer["next"] = {"model": self.model, "facts": len(listed), "core_size": self._core_max or CORE_SIZE,
-                              **(estimate(self.model, len(system), len(listed)) if listed else {"calls": 0, "cost": 0.0})}
+                              **(estimate(self.model, len(system), len(listed), self._ttl) if listed else {"calls": 0, "cost": 0.0})}
         return answer
 
     @staticmethod
@@ -578,16 +591,27 @@ class FactsReview:
         return out
 
     def apply(self, review_id: object, *, drop: object = None, core: object = None) -> dict[str, Any]:
-        """Apply what the owner ticked of the current proposal, in one write of the store. → ``{obsolete, core, skipped}``."""
+        """Apply what the owner ticked of the current proposal, in one write of the store. → ``{obsolete, core, skipped}``.
+        The file is written first: what :meth:`undo` needs is there before a fact changes, and without it none does."""
         with self._lock:
             review = self._data.get("review")
             if not review or review["state"] != "ready" or review["id"] != review_id:
                 raise ReviewRefused("this proposal is no longer the current one — look at the review again")
-            now = self._now()
-            last = self._repo.edit_facts(self._user_id, lambda facts: apply_review(facts, review, drop=drop, core=core, now=now))
-            self._data["last"] = last
-            review["state"] = "applied"
-            self._save_quietly()
+            now, kept = self._now(), self._data.get("last")
+
+            def change(facts: list[LongTermFact]) -> tuple[list[LongTermFact], dict]:
+                rows, last = apply_review(facts, review, drop=drop, core=core, now=now)
+                self._data["last"], review["state"] = last, "applied"
+                self._save()
+                return rows, last
+
+            try:
+                last = self._repo.edit_facts(self._user_id, change)
+            except BaseException:
+                if review["state"] == "applied":  # the file or the store couldn't be written: nothing is applied
+                    self._data["last"], review["state"] = kept, "ready"
+                    self._save_quietly()
+                raise
             return {k: last[k] for k in ("obsolete", "core", "skipped")}
 
     def forget(self) -> None:
