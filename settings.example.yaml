@@ -152,6 +152,8 @@ memory:
   # facts: true
   # Identity-core injection cap (0 = all core facts). · an integer ≥ 0 · env LUMI_FACTS_CORE_MAX
   # facts_core_max: 0
+  # The review of the facts: the Claude model that reads them all (needs providers.anthropic_api_key). · env LUMI_FACTS_REVIEW_MODEL
+  # facts_review_model: claude-opus-5-6
 
 recall:
   # Semantic recall: index every message + /recall. · env LUMI_RECALL

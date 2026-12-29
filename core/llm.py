@@ -535,6 +535,7 @@ class ResponseStats:
     cache_read_tokens: int | None = None    # input tokens served from the prompt cache (v0.15)
     cache_write_tokens: int | None = None   # input tokens written to the cache this turn (v0.15)
     thinking: bool = False
+    stop_reason: str | None = None          # why the answer ended (v5.11, Anthropic): end_turn / max_tokens / refusal …
 
 
 class LLMError(RuntimeError):
@@ -681,6 +682,9 @@ def _call_with_retries(
 # so dated ids (claude-haiku-4-5-20251001) and future haiku revisions are covered.
 _NO_THINKING_PREFIXES = ("claude-haiku",)
 
+# v5.11: an answer that may be longer than this is read as a stream: the SDK refuses to wait for it in one response.
+STREAM_ABOVE = 16_000
+
 
 class AnthropicClient:
     """Claude Haiku via the official ``anthropic`` SDK.
@@ -798,6 +802,7 @@ class AnthropicClient:
             cache_read_tokens=getattr(usage, "cache_read_input_tokens", None),
             cache_write_tokens=getattr(usage, "cache_creation_input_tokens", None),
             thinking=self._thinking,
+            stop_reason=getattr(resp, "stop_reason", None),
         )
         self.last_thinking = (
             "".join(
@@ -824,9 +829,12 @@ class AnthropicClient:
 
         def _once() -> str:
             started = time.monotonic()
-            resp = self._client.messages.create(
-                **self._base_kwargs(system, messages, model, cache_prefix)
-            )
+            kwargs = self._base_kwargs(system, messages, model, cache_prefix)
+            if self._max_tokens > STREAM_ABOVE:
+                with self._client.messages.stream(**kwargs) as stream:
+                    resp = stream.get_final_message()
+            else:
+                resp = self._client.messages.create(**kwargs)
             self._capture(resp, model, int((time.monotonic() - started) * 1000))
             return "".join(
                 getattr(block, "text", "")

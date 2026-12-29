@@ -10,6 +10,7 @@ Per 1M tokens (provider list prices, July 2026). Rows tagged with the `[profiles
 | Model | Input | Output |
 |-------|------:|-------:|
 | claude-fable-5 | $10.00 | $50.00 |
+| claude-opus-5-6 *(the review of the facts, v5.11)* | $4.00 | $20.00 |
 | **claude-opus-4-8** *(anthropic reply)* | $5.00 | $25.00 |
 | **claude-sonnet-5** *(anthropic think/mood)* | $2.00 | $10.00 *(intro; $3/$15 from Sep 1, 2026)* |
 | **gemini-3.1-pro-preview** *(gemini reply)* | $2.00 | $12.00 |

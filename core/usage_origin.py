@@ -11,8 +11,9 @@ no origin, unless its kind is housekeeping (then the kind alone names it).
 
 **Origins** (ADMIN_PANEL_II §Every paid call): ``turn`` (the owner's turn, with its channel), ``directive:<name>`` (a
 ``%directive`` the owner typed), ``schedule:<row>`` (a scheduled row), ``idle`` (the v0.12 idle think and the v0.4
-nudge, which run outside the schedule), ``room`` and ``initiative`` (the Agora space), and ``housekeeping:<what>``
-(the mood, the session start and close, the compaction, the facts — whatever started the work around them).
+nudge, which run outside the schedule), ``room`` and ``initiative`` (the Agora space), ``probe`` and ``review`` (the
+panel's paid buttons), and ``housekeeping:<what>`` (the mood, the session start and close, the compaction, the facts —
+whatever started the work around them).
 
 **Channels:** ``window``, ``tui``, ``cli``, ``api`` (a client that names no known prefix), ``telegram``, ``agora``.
 """
@@ -37,6 +38,7 @@ ORIGIN_IDLE = "idle"
 ORIGIN_ROOM = "room"
 ORIGIN_INITIATIVE = "initiative"
 ORIGIN_PROBE = "probe"  # v5.2 (LUMI-348): the admin panel's "probe the model" button
+ORIGIN_REVIEW = "review"  # v5.11 (LUMI-392): the review of the facts, started by the owner
 
 # The model calls that are housekeeping whatever started the work around them (the ``kind`` of a cache-log record).
 HOUSEKEEPING_KINDS = frozenset({"mood", "session-start", "session-close", "compaction", "fact"})

@@ -391,3 +391,42 @@ def test_haiku_gets_no_thinking_or_effort_kwargs():
     assert "thinking" not in rec.last_kwargs and "output_config" not in rec.last_kwargs
     client.reply("sys", [{"role": "user", "content": "hi"}], "claude-opus-4-8")
     assert "thinking" in rec.last_kwargs and "output_config" in rec.last_kwargs
+
+
+# --- v5.11: a long answer is read as a stream --------------------------------------------------------------------------------
+@pytest.mark.parametrize(("max_tokens", "way"), [(16_000, "create"), (64_000, "stream")])
+def test_a_long_answer_is_streamed_and_a_short_one_is_not(max_tokens, way):
+    calls = []
+
+    class _Resp:
+        content = [type("B", (), {"type": "text", "text": "{}"})()]
+        usage = type("U", (), {"input_tokens": 3, "output_tokens": 4})()
+        stop_reason = "max_tokens"
+
+    class _Stream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get_final_message(self):
+            return _Resp()
+
+    class _Client:
+        class messages:  # noqa: N801 — mirrors client.messages
+            @staticmethod
+            def create(**kwargs):
+                calls.append(("create", kwargs))
+                return _Resp()
+
+            @staticmethod
+            def stream(**kwargs):
+                calls.append(("stream", kwargs))
+                return _Stream()
+
+    client = AnthropicClient("sk-test", max_tokens=max_tokens, _client=_Client())
+    assert client.reply("SYS", [{"role": "user", "content": "x"}], "claude-opus-5-6", cache_prefix="SYS") == "{}"
+    [(used, kwargs)] = calls
+    assert used == way and kwargs["max_tokens"] == max_tokens and kwargs["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert (client.last_stats.output_tokens, client.last_stats.stop_reason) == (4, "max_tokens")

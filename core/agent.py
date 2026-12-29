@@ -63,6 +63,7 @@ from core.cycle import CyclePhase, cycle_detail, format_cycle, menstrual_phase, 
 from core.deidentify import deidentify, personal_terms, topic_words
 from core.embedder import Embedder
 from core.emotion import DEFAULT_EMOTION, DEFAULT_INTENSITY, Emotion, EmotionState, validate
+from core.facts_review import FactsReview, review_client
 from core.facts_view import (
     FACTS_PAGE,
     FactChange,
@@ -599,6 +600,7 @@ class Core:
         self._repo = repository
         self._canon = canon
         self._space: object | None = None  # v3.2: the Agora space's memory (attach_space)
+        self.facts_review: FactsReview | None = None  # v5.11: the review of this user's facts (build_core makes it)
         # v0.38 Inner Voice: the think-phase instruction appended to the canon — the generic
         # REASONING_DIRECTIVE by default, or the authored core/inner_voice.md when LUMI_INNER_VOICE is on.
         self._reasoning_directive = reasoning_directive
@@ -1966,26 +1968,30 @@ class Core:
             return {"ok": False, "model": model, "ms": int((time.monotonic() - started) * 1000), "answer": "",
                     "error": type(exc).__name__}
         ms = int((time.monotonic() - started) * 1000)
-        self._log_probe(getattr(llm, "last_stats", None), model, ms)
+        self._log_side_call(PROBE_KIND, _usage_origin.ORIGIN_PROBE, getattr(llm, "last_stats", None), model, ms)
         answer = " ".join(str(text or "").split())[:PROBE_ANSWER_MAX]
         return {"ok": True, "model": model, "ms": ms, "answer": answer, "error": None}
 
-    def _log_probe(self, stats: ResponseStats | None, model: str, ms: int) -> None:
-        """The probe's one cache-log record (kind and origin ``probe``). Never raises."""
+    def log_review_call(self, stats: ResponseStats | None, model: str, ms: int) -> None:
+        """v5.11 (LUMI-392): one call of the review of the facts, in the cache log — kind and origin ``review``."""
+        self._log_side_call(_usage_origin.ORIGIN_REVIEW, _usage_origin.ORIGIN_REVIEW, stats, model, ms)
+
+    def _log_side_call(self, kind: str, origin: str, stats: ResponseStats | None, model: str, ms: int) -> None:
+        """The cache-log record of a call made on a client of its own, outside her conversation. Never raises."""
         if not self._cache_monitor or self._cache_log_path is None:
             return
         try:
             from core import cache_log
 
             cache_log.append_event(self._cache_log_path, cache_log.CacheEvent(
-                ts=self._clock().isoformat(timespec="seconds"), kind=PROBE_KIND,
+                ts=self._clock().isoformat(timespec="seconds"), kind=kind,
                 cache_read=(stats.cache_read_tokens if stats else 0) or 0,
                 cache_write=(stats.cache_write_tokens if stats else 0) or 0,
                 input=(stats.input_tokens if stats else 0) or 0, output=(stats.output_tokens if stats else 0) or 0,
                 gap_s=None, cause="none", model=(stats.model if stats else "") or model,
-                latency_ms=(stats.latency_ms if stats else None) or ms, origin=_usage_origin.ORIGIN_PROBE))
-        except Exception:  # noqa: BLE001 — monitoring must never break the probe
-            _usage_log.warning("the probe's cache record failed", exc_info=True)
+                latency_ms=(stats.latency_ms if stats else None) or ms, origin=origin))
+        except Exception:  # noqa: BLE001 — monitoring must never break the call it records
+            _usage_log.warning("the cache record of a %s call failed", kind, exc_info=True)
 
     def _accumulate_stats(self, *, turn: bool, kind: str = "reply", log_cache: bool = True) -> None:
         """Fold the LLM's most-recent call into the running totals + ``last_stats``.
@@ -3239,8 +3245,10 @@ class Core:
         )
 
     def clear_memory(self, user_id: str | None = None) -> None:
-        """Wipe the user's short + long-term memory (only this user)."""
+        """Wipe the user's short + long-term memory (only this user), the review of the facts with it."""
         self._repo.clear_memory(user_id or self._user_id)
+        if self.facts_review is not None and user_id in (None, self._user_id):
+            self.facts_review.forget()
 
     # --- Semantic recall indexing (v0.16) — best-effort, never blocks a turn ----
     @property
@@ -3833,7 +3841,7 @@ def build_core(
     from viewer.themes import load_themes  # local import: keep core/ free of a viewer dependency
 
     _faces_themes = load_themes(cfg.faces_dir)
-    return Core(
+    core = Core(
         llm=llm,
         repository=repository,
         canon=canon,
@@ -3988,3 +3996,7 @@ def build_core(
         cache_monitor=cfg.cache_monitor,
         voice_tags=voice_tags,
     )
+    core.facts_review = FactsReview(  # v5.11: its file stands beside the store
+        repository, user_id, path=cfg.store_path.parent / "facts-review" / f"{user_id}.json", model=cfg.facts_review_model,
+        make_llm=lambda: review_client(cfg), clock=core.clock, core_max=cfg.facts_core_max, record=core.log_review_call)
+    return core

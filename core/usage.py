@@ -40,6 +40,7 @@ class ModelPricing:
 
 # The table as it was before v2.10 — the fallback when core/pricing.yaml is missing or malformed.
 _BUILTIN_PRICING: dict[str, ModelPricing] = {
+    "claude-opus-5-6": ModelPricing(4.0, 20.0),
     "claude-opus-4-8": ModelPricing(5.0, 25.0),
     "claude-opus-4-7": ModelPricing(5.0, 25.0),
     "claude-opus-4-6": ModelPricing(5.0, 25.0),

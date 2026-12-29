@@ -231,6 +231,8 @@ SETTINGS: tuple[Setting, ...] = (
     _s("LUMI_FACTS", "memory.facts", "bool", True, "Inject the identity-core facts section."),
     _s("LUMI_FACTS_CORE_MAX", "memory.facts_core_max", "int", 0, "Identity-core injection cap (0 = all core facts).",
        min=0),
+    _s("LUMI_FACTS_REVIEW_MODEL", "memory.facts_review_model", "str", "claude-opus-5-6",
+       "The review of the facts: the Claude model that reads them all (needs providers.anthropic_api_key)."),
     # --- recall (semantic recall / RAG) ----------------------------------------------------------------------
     _s("LUMI_RECALL", "recall.enabled", "bool", False, "Semantic recall: index every message + /recall."),
     _s("LUMI_EMBED_PROVIDER", "recall.embed_provider", "enum", "local", "The embedder.",

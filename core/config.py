@@ -504,6 +504,7 @@ class Config:
     facts_enabled: bool = True      # LUMI_FACTS master switch: on → inject the `## Про Віталія` static
     #                                 facts section (the skill-curated identity-core); off → no section.
     facts_core_max: int = 0         # v0.36: identity-core injection cap (0 → all core facts)
+    facts_review_model: str = "claude-opus-5-6"  # v5.11: the review of the facts, always on Anthropic
     recall_scope: str = "messages"  # v0.36: default scope the recall tool searches when omitted
     prompt_cache: bool = True       # v0.15: mark the stable prompt prefix as a cache breakpoint
     prompt_cache_ttl: str = "5m"    # cache lifetime: 5m (default) or 1h (keeps it warm across thinks)
@@ -1016,6 +1017,7 @@ def load_config(*, load_env: bool = True, settings_dir: Path | None = None,
         date_tool_max_days=int(_get("LUMI_DATE_TOOL_MAX_DAYS") or 14),
         date_tool_max_calls=int(_get("LUMI_DATE_TOOL_MAX_CALLS") or 3),
         facts_core_max=int(_get("LUMI_FACTS_CORE_MAX") or 0),
+        facts_review_model=(_get("LUMI_FACTS_REVIEW_MODEL") or "claude-opus-5-6").strip(),
         recall_scope=(
             (_get("LUMI_RECALL_SCOPE") or "messages").strip().lower()
             if (_get("LUMI_RECALL_SCOPE") or "messages").strip().lower() in ("messages", "facts", "all")
