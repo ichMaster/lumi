@@ -330,16 +330,16 @@ def apply_review(facts: Sequence[LongTermFact], review: dict, *, drop: object, c
 
 def undo_review(facts: Sequence[LongTermFact], last: dict) -> tuple[list[LongTermFact], dict]:
     """``(the list as it was before that review, {restored, skipped})``: the marks, and the order when the core was changed.
-    A fact changed after the review stays as it is and is named; one added after it stays too."""
+    A fact changed after the review stays as it is and is named; one added after it stays too: at the end, unless it was
+    pinned by hand (then first) or corrects a fact of that time (then in its place, inside the core only if that was)."""
     rows, at = list(facts), _places(facts)
     skipped: list[str] = []
     restored: list[str] = []
-    touched: set[int] = set()
+    came = {f.replaced_by: f.fact for f in rows if f.obsolete and f.replaced_by}  # before the marks are given back
     for text, before, after in last["changed"]:
         i = at.get(text)
         if i is None or _marks(rows[i]) != after:
             skipped.append(text)
-            touched |= {i} if i is not None else set()
             continue
         rows[i] = _with_marks(rows[i], before)
         restored.append(text)
@@ -347,18 +347,31 @@ def undo_review(facts: Sequence[LongTermFact], last: dict) -> tuple[list[LongTer
         old = defaultdict(deque)
         for place, text in enumerate(last["order"]):
             old[text].append(place)
-        pinned = set(last["pinned"])
-        known: list[tuple[int, LongTermFact]] = []
+        place_of, pinned = {text: places[0] for text, places in old.items()}, set(last["pinned"])
+        outside = {text for text, before, _ in last["changed"] if not before[3]}  # that review put them into the core
+
+        def origin(text: str) -> str:
+            """The fact of that time which ``text`` corrects, through every correction since; else ``text`` itself."""
+            seen: set[str] = set()
+            now = text
+            while now not in place_of and now in came and now not in seen:
+                seen.add(now)
+                now = came[now]
+            return now if now in place_of else text
+
+        known: list[tuple[float, LongTermFact]] = []
         first: list[LongTermFact] = []
         rest: list[LongTermFact] = []
-        for i, f in enumerate(rows):
-            inside = f.core and not f.obsolete
-            if inside and f.pinned and f.fact not in pinned:  # pinned by hand since: it stays the first
+        for f in rows:
+            was = origin(f.fact)
+            if f.core and f.pinned and not f.obsolete and was not in pinned:  # pinned by hand since: it stays the first
                 first.append(f)
             elif old[f.fact]:
                 known.append((old[f.fact].popleft(), f))
+            elif was in place_of and not (f.core and was in outside):
+                known.append((place_of[was] + 0.5, f))
             else:
-                (first if inside and i not in touched else rest).append(f)
+                rest.append(f)
         rows = [f for _, f in sorted(known, key=lambda x: x[0])]
         start = next((i for i, f in enumerate(rows) if f.core and not f.obsolete), len(rows))
         rows[start:start] = first

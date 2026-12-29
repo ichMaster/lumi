@@ -222,6 +222,34 @@ def test_undo_leaves_alone_what_was_changed_or_added_after_the_apply():
     assert back[-1].fact == "доданий потім"
 
 
+def test_an_undo_leaves_what_she_learned_since_behind_the_old_core():  # code review #1
+    """Days after the apply: the extraction added core guesses at the end, the owner corrected a core fact twice."""
+    rows, done = apply_review(FACTS, REVIEW, drop=[3, 6], core=[5, 4], now=NOW)
+    learned = [fact(f"нове {n}", 20, core=True) for n in range(60)]
+    back, out = undo_review([*rows, *learned], done)
+    assert core_of(back)[:2] == ["закріплений", "давнє ядро"] and core_of(back)[2:] == [f.fact for f in learned]
+    assert out["skipped"] == [] and back[:len(FACTS)] == FACTS
+
+
+def test_a_fact_corrected_since_the_apply_takes_the_place_of_the_old_one_after_an_undo():  # code review #1
+    facts = [fact("закріплений", 1, core=True, pinned=True), fact("перше", 2, core=True), fact("друге", 3, core=True), fact("інше", 4)]
+    review = review_of(facts, core=[2, 4])
+    rows, done = apply_review(facts, review, drop=None, core=[2, 4], now=NOW)
+
+    def corrected(rows, text, new):  # as core.facts_view.change_facts does: the old row obsolete, the new one in its place
+        i = next(i for i, f in enumerate(rows) if f.fact == text)
+        return [*rows[:i], replace(rows[i], fact=new, replaced_by=None), replace(rows[i], obsolete=True, obsolete_ts=NOW, replaced_by=new, core=False),
+                *rows[i + 1:]]
+    for text, new in (("перше", "перше, точніше"), ("перше, точніше", "перше, ще точніше"), ("закріплений", "закріплений, точніше")):
+        rows = corrected(rows, text, new)
+    back, out = undo_review(rows, done)
+    assert core_of(back) == ["закріплений, точніше", "перше, ще точніше", "друге"] and len(back) == len(rows)
+    before = [fact("поза ядром", 1), *facts[:3]]  # it stood before the core; the review put it in
+    rows, done = apply_review(before, review_of(before, core=[1]), drop=None, core=[1], now=NOW)
+    back, _ = undo_review(corrected(rows, "поза ядром", "поза ядром, точніше"), done)
+    assert core_of(back) == ["закріплений", "перше", "друге", "поза ядром, точніше"]
+
+
 # --- the job ------------------------------------------------------------------------------------------------------------------
 class Model(MockLLMClient):
     """Answers the questions in turn; every call costs the same tokens."""
