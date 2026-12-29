@@ -2,7 +2,7 @@
 
 A fact marked `obsolete=true` is excluded from the core static block, the auto fact-RAG, AND
 `recall(scope=facts)` — but kept in the store (non-destructive, reversible, auditable). The
-`/review-facts` Claude Code skill proposes the obsolete set for human review (offline). Mocked."""
+review of the facts (v5.11, `core/facts_review.py`) proposes the obsolete set, the owner applies it. Mocked."""
 from __future__ import annotations
 
 from datetime import UTC, datetime

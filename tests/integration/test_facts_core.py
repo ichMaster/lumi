@@ -1,9 +1,9 @@
 """v0.36 LUMI-142 — the `core` (identity-core) flag.
 
 `LongTermFact.core` is set by the `[C]` marker at extraction (an initial guess) and, authoritatively,
-by the offline **/review-facts** skill (Opus). There is **no in-app session-start re-rank** — a weak
-housekeeping model was silently collapsing curated pins, so that logic was removed; the skill is the
-sole reranker. The core facts (up to `LUMI_FACTS_CORE_MAX`) are injected into `## Про Віталія`. Model mocked."""
+by the review of the facts (Opus; v5.11: `core/facts_review.py`). There is **no in-app session-start re-rank** — a weak
+housekeeping model was silently collapsing curated pins, so that logic was removed; the review, which the owner starts
+and applies, is the sole reranker. The core facts (up to `LUMI_FACTS_CORE_MAX`) are injected into `## Про Віталія`. Model mocked."""
 from __future__ import annotations
 
 from types import SimpleNamespace

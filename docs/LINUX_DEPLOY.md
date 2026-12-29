@@ -427,7 +427,7 @@ model, today's mood, turns, tokens and cost, latency, errors, data-root size, th
 minute with their history, the containers with start / stop / restart, usage per day / model / kind, and the logs.
 Since v2.11 it **changes the settings** too (below). It **never runs the core, never writes a data root** (each
 instance's `data/` is mounted read-only; only `settings.yaml`, `secrets.yaml` and `config-history/` beside it are
-written) and **makes no paid call** (only `/v1/health` and `/v1/state` of each server). A prod action asks for the
+written) and **makes no paid call by itself** (only a button that says so does). A prod action asks for the
 typed confirmation `prod`. It holds `docker.sock` — root-equivalent on the box — so it is LAN-only, behind its own
 token.
 
@@ -467,7 +467,7 @@ release waiting for `confirm`, or dev's `main` failing CI), `room` (when the Ago
 never red) and `voice` (her voice or dictation on without its key — whether a key is there, never its value).
 `telegram` also reads the outbound's `send failed` lines: amber on one in the last hour, red only after 10 minutes
 of failures with records waiting. `mood` turns red after 12:00 only when she has replied today without a complete reading — an instance nobody spoke to (an idle dev) stays amber. **Probe the model** on the Health view makes **one** real call to that instance's
-reply model through its server (`POST /v1/probe`, the owner's token) — the only paid call the panel can make; the
+reply model through its server (`POST /v1/probe`, the owner's token) — a paid call, like "Run now" (v5.5) and the review of the facts (v5.11); the
 answer, the time and the model are shown, one `probe` record lands in the instance's `cache-log.jsonl`, and the
 panel's audit names it.
 
@@ -593,6 +593,29 @@ attention strip lists them, and each instance's card on the Overview counts its 
 | an apply: `Permission denied` | the instance folder isn't the box user's (uid 1000) | `sudo chown ich: ~/lumi/<i> ~/lumi/<i>/settings.yaml ~/lumi/<i>/secrets.yaml` |
 | the Health tab: `alerts are off — no alerts.chat_id …` / `… telegram_token …` | the alerts block or the admin bot token is missing | §Alerts through the admin bot |
 | no Telegram message though prod is red | the admin bot was never started in its chat, or the token is wrong | press Start in the bot's chat; `docker logs lumi-admin-admin-1` shows `alert not sent — …` (never the token) |
+
+### Reviewing the facts (v5.11)
+
+She keeps every fact she learns about the owner; her prompt holds the first `memory.facts_core_max` of the identity core.
+**Lili → Memory → Facts → Review** cleans and ranks them:
+
+1. The dialog names the model (`memory.facts_review_model`, Claude Opus by default), the facts, the calls and a rough
+   cost; the instance's own Anthropic key pays. On prod type `prod`. She answers while the model reads.
+2. **Look at it** opens the proposal: the duplicates, the outdated and the irrelevant ones are ticked; a core fact that looks
+   obsolete is under "Core facts: your call" and never is. The new core has the facts pinned by hand first.
+3. **Apply** marks the ticked ones obsolete and sets the core; her next turn has it. Nothing is deleted, and **Undo** takes
+   the last applied review back.
+
+The same from a terminal, against the server of the checkout's settings (on the Mac, prod's is `~/lumi/prod/app`):
+
+```bash
+uv run --all-extras python scripts/review_facts.py propose      # says the cost and asks first
+uv run --all-extras python scripts/review_facts.py show         # the proposal with its numbers
+uv run --all-extras python scripts/review_facts.py apply --keep 3,14 --also 7
+uv run --all-extras python scripts/review_facts.py undo
+```
+
+The proposal and what Undo needs are in `<data root>/facts-review/owner.json`, a part of the data archive.
 
 ## The way back: the v2.6 units
 

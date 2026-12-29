@@ -354,7 +354,7 @@ One stream, `~/lumi/admin/audit.jsonl`, with a `source` on every entry, and the 
   - **The facts about the owner**, `GET /v1/facts`: the text, the confidence, the source line, when, the
     identity-core mark, obsolete or not. **Edits** through new owner routes: add, correct (the text, the confidence),
     mark obsolete, restore, pin or unpin in the identity core. **Non-destructive:** a correction marks the old row
-    obsolete and adds the new one; nothing is deleted (the `review-facts` skill's rule). The old row's new
+    obsolete and adds the new one; nothing is deleted (the rule of the facts' review). The old row's new
     `replaced_by` (additive) names the new text, shown as "corrected <date> → «…»". A fact is addressed by its text,
     as the store does today; its source line is its stored `meta`. The facts digest is marked
     stale and the fact's recall vector replaced. The edit takes the turn lock briefly; a running turn answers 409.
@@ -372,16 +372,17 @@ One stream, `~/lumi/admin/audit.jsonl`, with a `source` on every entry, and the 
 
 ## v5.11 — the review of the facts
 
-Prod kept 846 current facts in the identity core on 2026-12-25, and her prompt takes the first 50
-(`memory.facts_core_max`). The `/review-facts` skill can clean and rank them, but only an agent can run it, with every
+Prod marked 849 of its 2538 current facts as core on 2026-12-29, and her prompt takes the first 50
+(`memory.facts_core_max`). The `/review-facts` skill could clean and rank them, but only an agent could run it, with every
 Lumi process stopped, over `store.json`. v5.11 moves the review into the server and gives it a button.
 
 - **The review is code** (`core/facts_review.py`) with its rules in an authored text (`core/facts_review.md`). The model
   gets the current facts as a numbered list and answers with numbers and short reasons only, so it can't rewrite a
   fact; a number that isn't in the list, or one named twice, is dropped by the code.
 - **It proposes four lists:** duplicates (each with the fact that stays), outdated ones (each with the newer fact),
-  irrelevant ones, and the new identity core in its order (as many as `memory.facts_core_max`). A core fact that looks
-  outdated is in a list of its own, "Core — your call", and is never ticked beforehand.
+  irrelevant ones, and the new identity core in its order (as many as `memory.facts_core_max`; the facts the owner pinned
+  by hand first, always). A core fact — one her prompt holds now, or a pinned one — that looks obsolete is in a list of its
+  own, "Core facts: your call", and is never ticked beforehand.
 - **Nothing changes until Apply.** The proposal is a file in the instance's data root; each line has a tick box. Apply is
   one change under the turn lock, through the v5.8 rules (nothing deleted, `replaced_by` for a duplicate and an outdated
   one, the digest stale, the vectors replaced); a running turn → 409. A fact changed since the proposal is skipped and
@@ -395,7 +396,7 @@ Lumi process stopped, over `store.json`. v5.11 moves the review into the server 
   is a paid call; on prod the start, the apply and the undo need the typed `prod`, as "Run now" does. The panel's audit
   records the start, the apply with its counts and the undo. The call is in the usage ledger with its own origin.
 - **The script** `scripts/review_facts.py` does the same from a terminal over the same routes (propose, show, apply,
-  undo). It replaces the skill, which is removed.
+  undo), with the address and the token of its checkout's settings. It replaced the skill, which is removed.
 
 ## The page map
 
@@ -426,7 +427,8 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
 - **The server and the agent are separate areas** of the panel, its API and its registry, because the next version
   adds a second agent like Лілі (the owner, 2026-11-20).
 - **The facts are reviewed from the panel** with a button, and the `/review-facts` skill becomes a script (the owner,
-  2026-12-25): v5.11.
+  2026-12-25): v5.11. **The facts the owner pinned by hand stay in the identity core, and the review's model is Claude
+  Opus** (the owner, 2026-12-29).
 - **The logs keep 10 days on the server too** (the owner, 2026-12-25; v5.9.2). `media-ledger.jsonl` and `tools.jsonl` keep
   400 days, because the Gallery and the History read them.
 - **The look and the font are the mockup's** (the owner, 2026-11-21): the Nocturne system as the design made it
@@ -453,15 +455,16 @@ The instance switcher stays at the top; prod is red everywhere it appears. The a
    what she did. The alternative keeps only the tool's name and outcome.
 6. **The allowlist of her texts** (v5.6): the list above. **Decided (the owner, 2026-12-24): twelve files, without the
    diagnostic `core/inner_voice_trace.md`**, which stays in the repository only.
-7. **Pinning a fact in the identity core from the panel** (v5.8): proposed. The `review-facts` skill re-ranks the core
-   too, so a later run of it may unpin a fact the owner pinned, unless pins made in the panel are kept by it. For v5.11:
-   proposed — a fact the owner pinned in the panel stays in the core, first, and the model fills the rest.
+7. **Pinning a fact in the identity core from the panel** (v5.8), and what a review does with it. **Decided (the owner,
+   2026-12-29): a fact the owner pinned in the panel stays in the core, first, and the model fills the rest.** The
+   `core` mark alone is no pin, because the extraction sets it too; `pinned` is recorded since v5.11, so a fact pinned
+   before it has to be pinned again.
 8. **Retention:** usage and tool rollups 400 days, the health hourly rollup and container figures 90 days,
    incidents and alert history 400 days, the audit 12 × 2 MB. Proposed. **Resolved for v5.2's stores (2026-12-06):**
    the health minute rows 48 hours, the health hourly rollup and the container figures 90 days, incidents and
    container events 400 days (each alert is kept on its incident). The audit's retention stays open for v5.4.
-9. **The model of the review** (v5.11): proposed — Claude Opus, as the skill's rule was (a cheap model under-returned and
-   lost a curated core before), chosen by a setting like the other roles.
+9. **The model of the review** (v5.11). **Decided (the owner, 2026-12-29): Claude Opus**, as the skill's rule was (a cheap
+   model under-returned and lost a curated core before): `memory.facts_review_model`, default `claude-opus-5-6`.
 
 ## Not here
 

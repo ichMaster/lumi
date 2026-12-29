@@ -493,8 +493,9 @@ agreements**), re-ranked to **`LUMI_FACTS_CORE_MAX`** at each session start (bou
 (**`LUMI_FACTS_RAG`** — a `# Релевантні факти` block of the top-K relevant *non-core* facts, deduped against
 the core); and the **`recall(scope=facts)`** pull tool (each `LongTermFact` embedded as a `kind="fact"`
 vector; **`LUMI_RECALL_SCOPE`**). A **facts-hygiene** path adds an additive **`obsolete`** flag — excluded
-from *every* fact path, kept in the store for audit — curated by a **`/review-facts`** Claude Code skill
-(propose → review → apply; never auto-obsoletes a core fact). Additive contract changes
+from *every* fact path, kept in the store for audit — curated by a review (propose → review → apply; never
+auto-obsoletes a core fact): a Claude Code skill then, since v5.11 the **Review** button of the admin panel's Facts view
+and **`scripts/review_facts.py`**. Additive contract changes
 (`VectorRecord.kind`, `LongTermFact.core`/`obsolete`); off by default, byte-identical when off. See
 **[docs/PROMPT_OPTIMIZATION_II.md](docs/PROMPT_OPTIMIZATION_II.md)**.
 

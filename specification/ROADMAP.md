@@ -798,7 +798,7 @@ This is the **highest-risk** lean-memory tier — facts *are* identity, and a mi
 - **A `core` flag on `LongTermFact`** (additive, persisted in the store) — marks the identity-core: name, key relationships, **hard boundaries, standing agreements**. Set in two places: a **one-off backfill** (one model call over all facts → flag ~`LUMI_FACTS_CORE_MAX`) and, going forward, an **initial guess at extraction** (the session-close fact extraction tags each new fact `core` true/false).
 - **Re-flag at session start — *replaces* the facts-digest call (cost-neutral):** take only the **`core=true`** facts (the small pool — old + the few new from the last session), one model call re-ranks them to the top `LUMI_FACTS_CORE_MAX` and writes the flag back to the store; **boundaries/agreements are pinned** (kept even past the cap). The input is the **core pool** (~N facts), not all facts, so it's cheap — and it stands **in place of** the Phase-0 `_ensure_facts_digest` model call, not in addition to it.
 - **Shrink the facts block:** the prompt builder injects the **`core=true`** facts (≤ `LUMI_FACTS_CORE_MAX`) **instead of** the facts digest, behind `LUMI_FACTS_CORE_ONLY` (off → the Phase-0 digest, unchanged); the episodic tail moves to `recall(scope=facts)`.
-- **Facts hygiene (`obsolete` flag) + a `/review-facts` skill:** an additive **`obsolete`** flag on `LongTermFact` — an obsolete fact is **filtered out of every fact path** (core block, auto fact-RAG, `recall(scope=facts)`) but **kept** in the store (non-destructive, reversible). A **Claude Code skill** (`.claude/skills/`, the `/discover-topics` propose-then-apply pattern) reviews the whole facts DB on demand — **duplicates** (cosine-clustered from the fact vectors), **outdated** (superseded), **irrelevant** — proposes the obsolete set **with reasons** for **human review**, then writes `obsolete=true` back (store-free: stop the app + back up first). **A `core=true` fact is never auto-obsoleted** — only flagged for explicit review.
+- **Facts hygiene (`obsolete` flag) + a `/review-facts` skill** (since v5.11 a button in the admin panel and `scripts/review_facts.py`; the skill is removed)**:** an additive **`obsolete`** flag on `LongTermFact` — an obsolete fact is **filtered out of every fact path** (core block, auto fact-RAG, `recall(scope=facts)`) but **kept** in the store (non-destructive, reversible). A **Claude Code skill** (`.claude/skills/`, the `/discover-topics` propose-then-apply pattern) reviews the whole facts DB on demand — **duplicates** (cosine-clustered from the fact vectors), **outdated** (superseded), **irrelevant** — proposes the obsolete set **with reasons** for **human review**, then writes `obsolete=true` back (store-free: stop the app + back up first). **A `core=true` fact is never auto-obsoleted** — only flagged for explicit review.
 - Config: `LUMI_FACTS_CORE_ONLY` (off) + `LUMI_FACTS_CORE_MAX` (the core cap) + `LUMI_FACTS_RAG` (off — the auto-push) + `LUMI_FACTS_RAG_K` (its top-K) + `LUMI_RECALL_SCOPE` (which scopes the recall tool exposes) — reversible, opt-in.
 
 **DoD:** with `LUMI_FACTS_CORE_ONLY` on, the facts block injects only the **`core=true`** facts (≤ `LUMI_FACTS_CORE_MAX`, ~−10% of the prompt) and the long tail is **retrievable** — a planted reference to a tail fact makes `recall(scope=facts)` fire with the right answer (the **reconstruction test**); the **session-start re-flag** re-ranks the `core` pool to the cap (boundaries pinned) and persists the flag, replacing the facts-digest call (no extra model call); with `LUMI_FACTS_RAG` on, a **`# Релевантні факти`** block injects the top-K relevant **non-core** facts per turn (deduped against the `core` block); the **identity-core + every boundary stays injected** (never tool-gated); `recall(scope=facts|all)` returns the right store, **per-user isolated** (A↔B), fact hits **trusted** (no de-id); the fact embedding is **isolation-keyed** (A's fact never surfaces for B); **off → the full facts digest, byte-identical**; the `{reply, emotion, intensity}` contract is untouched.
@@ -2625,9 +2625,9 @@ directly (no write path into a data root).
 **Goal:** the owner cleans and ranks her facts with a button in the panel; the `/review-facts` skill becomes a script
 (the owner, 2026-12-25).
 
-Prod keeps 846 current facts in the identity core and her prompt takes the first 50, so which facts she always has with
-her is decided by their order. Today only the skill can review them: an agent reads `store.json` with every Lumi process
-stopped. In v5.11 the review runs inside the instance's server: the model gets the facts as a numbered list and answers
+Prod marks 849 of its 2538 current facts as core (2026-12-29) and her prompt takes the first 50, so which facts she always
+has with her is decided by their order. Before this phase only the skill could review them: an agent read `store.json` with
+every Lumi process stopped. In v5.11 the review runs inside the instance's server: the model gets the facts as a numbered list and answers
 with numbers and reasons, the code checks the answer and keeps a **proposal** — duplicates, outdated ones, irrelevant
 ones, the core facts that need the owner's own decision, and the new identity core in its order. The owner ticks what
 to accept and applies it; nothing is deleted, and the last review can be undone. The details are in
@@ -2640,8 +2640,9 @@ to accept and applies it; nothing is deleted, and the last review can be undone.
 - The routes `POST` / `GET /v1/facts/review`, `…/apply`, `…/undo` (owner only; the model works without the turn lock,
   the apply and the undo take it briefly, 409 while a turn runs) + the API contract; ARCHITECTURE §Server API v1 "v5.11
   (additive)".
-- The panel: the button in the Facts view with the model, the number of facts and the estimated cost (prod with the
-  typed `prod`), the progress, the proposal with its tick boxes, Apply and Undo; the audit lines.
+- The panel: the button in the Facts view with the model, the number of facts and the estimated cost, the progress, the
+  proposal with its tick boxes, Apply and Undo (on prod the start, the apply and the undo with the typed `prod`); the audit
+  lines.
 - `scripts/review_facts.py` over the same routes (propose, show, apply, undo); the skill `.claude/skills/review-facts/` is
   removed, and every document that names it points to the button and the script.
 

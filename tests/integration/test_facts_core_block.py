@@ -2,7 +2,7 @@
 
 `LUMI_FACTS` is the master switch: on → the `## Про Віталія` section injects the `core=true` facts
 (capped by `LUMI_FACTS_CORE_MAX`); off → no static facts section at all. The core is curated by the
-offline /review-facts skill (there is no in-app re-rank, and no digest/raw fallback). The episodic
+review of the facts (v5.11; there is no session-start re-rank, and no digest/raw fallback). The episodic
 tail (non-core facts) stays reachable via `recall(scope=facts)`. Model + embedder mocked."""
 from __future__ import annotations
 

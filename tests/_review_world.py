@@ -39,7 +39,7 @@ class ReviewModel(MockLLMClient):
         return text
 
 
-def review_client(tmp_path, *, llm=None, user: str = "owner", store=SqliteRepository, core_max: int = 3):
+def review_client(tmp_path, *, llm=None, user: str = "owner", store=SqliteRepository, core_max: int = 3, env: str = "dev"):
     """``(the client, the core, its store)``: the first and the fifth fact are in the core, the sixth is pinned by hand; a
     second user has one fact."""
     repo = store(tmp_path / "s.json")
@@ -57,7 +57,7 @@ def review_client(tmp_path, *, llm=None, user: str = "owner", store=SqliteReposi
 
     core.facts_review = FactsReview(repo, user, path=tmp_path / "facts-review" / f"{user}.json", model="claude-opus-5-6",
                                     make_llm=make, clock=core.clock, core_max=core_max)
-    client = TestClient(create_app(core, token=TOKEN, env="dev", version="5.11.0", actions_log=tmp_path / "actions.jsonl"))
+    client = TestClient(create_app(core, token=TOKEN, env=env, version="5.11.0", actions_log=tmp_path / "actions.jsonl"))
     return client, core, repo
 
 
