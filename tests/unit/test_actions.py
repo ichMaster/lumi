@@ -193,10 +193,10 @@ def test_the_log_has_one_line_per_action_and_no_content(tmp_path):
     log = ActionLog(tmp_path / "data" / "actions.jsonl")
     log.append({"ts": "2026-11-19T10:00:00+02:00", "action": "upload", "path": "a.txt", "size": 5, "client": "w1",
                 "data": "the file's text"})
-    log.append({"action": "trash", "path": "notes/ideas.md", "to": ".trash/2026-11-19/ideas.md"})
+    log.append({"action": "trash", "path": "notes/ideas.md", "to": ".trash/2026-11-19/ideas.md", "origin": "admin"})
     lines = [json.loads(line) for line in (tmp_path / "data" / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(lines) == 2 and "data" not in lines[0] and lines[0]["client"] == "w1"
-    assert set(lines[1]) == {"ts", "action", "path", "to"}
+    assert set(lines[1]) == {"ts", "action", "path", "to", "origin"} and "origin" not in lines[0]
     assert log.original_of(".trash/2026-11-19/ideas.md") == "notes/ideas.md"
     assert log.original_of(".trash/2026-11-19/other.md") is None
     assert log.trashed()[".trash/2026-11-19/ideas.md"][0] == "notes/ideas.md"  # v5.9: every move at once

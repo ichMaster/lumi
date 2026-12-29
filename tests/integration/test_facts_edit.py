@@ -158,7 +158,7 @@ def test_the_action_log_names_the_edit_and_never_its_text(tmp_path):
     client.post("/v1/facts/add", json={"text": "п'є каву"}, headers=AUTH)  # refused: nothing to log
     lines = [json.loads(line) for line in (tmp_path / "actions.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [{k: v for k, v in line.items() if k != "ts"} for line in lines] == [
-        {"action": "fact-correct", "size": 8, "client": "admin"}]
+        {"action": "fact-correct", "size": 8, "client": "admin", "origin": "admin"}]
 
 
 def test_each_user_edits_only_their_own(tmp_path):

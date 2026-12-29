@@ -40,7 +40,8 @@ UPLOAD_MAX_PICTURE = BROWSE_MAX_PICTURE  # 10 MB — what the window may load ba
 UPLOAD_MAX_TEXT = 1024 * 1024  # 1 MB of UTF-8 text
 NAME_MAX = 120  # characters of a file or folder name
 TRASH = ".trash"  # the trash folder at the sandbox's root
-LOG_FIELDS = ("ts", "action", "path", "to", "size", "client")  # what a log line may hold — never any content
+# what a log line may hold — never any content; ``origin`` since v5.10 (an older line has none)
+LOG_FIELDS = ("ts", "action", "path", "to", "size", "client", "origin")
 
 
 class Conflict(BrowseError):

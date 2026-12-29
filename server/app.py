@@ -224,6 +224,12 @@ def origin_of(header: str | None) -> str | None:
     return (header or "").strip()[:ORIGIN_MAX] or None
 
 
+def action_origin(client: str | None) -> str:
+    """v5.10 (LUMI-387): where an action of the owner came from, for its log line — ``admin`` for the panel, else the
+    client's channel (``window``, ``tui``, ``cli``, ``api``)."""
+    return ADMIN_CLIENT if client == ADMIN_CLIENT else usage_origin.channel_of(client)
+
+
 def _offer(sub: queue.Queue, item: Any) -> None:
     """Put without ever blocking: a full queue loses its oldest item first."""
     while True:
@@ -1068,7 +1074,7 @@ def create_app(core: Any, *, token: str, session: Any = None, env: str | None = 
         try:
             service.actions_log.append({"ts": core.clock().isoformat(timespec="seconds"), "action": action,
                                         "path": done.get("path"), "to": done.get("to"), "size": size,
-                                        "client": origin_of(client)})
+                                        "client": origin_of(client), "origin": action_origin(origin_of(client))})
         except OSError:
             log.warning("the action log could not be written", exc_info=True)
 

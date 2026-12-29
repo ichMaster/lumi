@@ -1086,6 +1086,29 @@ def test_v45_rename_trash_restore_and_download(tmp_path):
     assert lines[-1]["path"] == "notes/думки.md" and lines[-1]["size"] == len(dl.content)  # code review #1
 
 
+def test_v510_an_action_says_where_it_came_from(tmp_path):
+    """v5.10 LUMI-387: every line of the actions log has its ``origin`` — the panel's ``admin``, the window's ``window``,
+    another client's channel; a line written before is read as it was."""
+    client, _, _ = _actions_client(tmp_path)
+    (tmp_path / "actions.jsonl").write_text(json.dumps({"ts": "2026-11-19T10:00:00+02:00", "action": "trash", "path": "art/old.png",
+                                                        "to": ".trash/2026-11-19/old.png", "client": "desktop-1"}) + "\n")
+    ids = ["desktop-ab12", "admin", "tui-1", "cli-1", "admin-2", "", None]
+    for name in ids:
+        head = AUTH if name is None else {**AUTH, "X-Lumi-Client": name}
+        assert client.get("/v1/files/download", params={"path": "art/p.png"}, headers=head).status_code == 200
+    moved = client.post("/v1/files/trash", json={"path": "art/p.png"}, headers={**AUTH, "X-Lumi-Client": "admin"}).json()["to"]
+    client.post("/v1/files/restore", json={"path": moved}, headers={**AUTH, "X-Lumi-Client": "desktop-ab12"})
+    client.post("/v1/files/rename", json={"path": "art/p.png", "name": "z.png"}, headers={**AUTH, "X-Lumi-Client": "admin"})
+    client.post("/v1/files/upload", params={"name": "a.txt"}, content=b"a", headers={**AUTH, "X-Lumi-Client": "admin"})
+    lines = _log_lines(tmp_path)
+    assert "origin" not in lines[0]
+    assert [line["origin"] for line in lines[1:]] == ["window", "admin", "tui", "cli", "api", "api", "api",
+                                                      "admin", "window", "admin", "admin"]
+    assert set(lines[-1]) == {"ts", "action", "path", "size", "client", "origin"}
+    log = client.app.state.service.actions_log
+    assert log.original_of(".trash/2026-11-19/old.png") == "art/old.png" and log.original_of(moved) == "art/p.png"
+
+
 def test_v45_a_trashed_picture_leaves_the_gallery(tmp_path):
     client, root, _ = _actions_client(tmp_path)
     client.app.state.service.thumbs_dir = tmp_path / "cache"
@@ -1185,8 +1208,9 @@ def test_review_v45_1_a_download_and_a_shown_picture_are_logged_once(tmp_path):
     lines = _log_lines(tmp_path)
     assert [(line["action"], line["path"]) for line in lines] == [("show", "art/p.png"), ("show", "art/q.png"),
                                                                  ("show", "art/q.png")]
-    assert lines[0]["client"] == "w1" and all(set(line) <= {"ts", "action", "path", "to", "size", "client"}
+    assert lines[0]["client"] == "w1" and all(set(line) <= {"ts", "action", "path", "to", "size", "client", "origin"}
                                               for line in lines)
+    assert {line["origin"] for line in lines} == {"api"}  # v5.10: a shown picture's line has it too
     _gallery_sandbox(tmp_path / "bare" / "files")
     bare = TestClient(create_app(_files_core(tmp_path / "bare"), token=TOKEN))  # no action log configured
     assert bare.get("/v1/files/download", params={"path": "art/p.png"}, headers=AUTH).status_code == 200
