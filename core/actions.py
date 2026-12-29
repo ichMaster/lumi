@@ -132,6 +132,8 @@ def upload(root: str | Path, folder: object, name: object, data: bytes) -> dict:
             raise BadPath("a malformed path") from None
         if not dest.is_dir():
             raise NotFound(f"no such folder: {rel!r}")
+        if _in_trash(base, dest):
+            raise Conflict("nothing is uploaded into the trash")
     else:
         dest = base
         dest.mkdir(parents=True, exist_ok=True)  # a fresh sandbox: its root, nothing else
@@ -168,6 +170,8 @@ def rename(root: str | Path, path: object, name: object) -> dict:
     """Rename a file or a folder within its folder: ``{path, to}``. The new name is cleaned and must be free
     (:class:`Conflict` otherwise); the root, a link and anything out of the sandbox are refused."""
     base, entry = _entry(root, path)
+    if _in_trash(base, entry):
+        raise Conflict("nothing in the trash is renamed")  # it could not be restored: the log knows its path
     clean = clean_name(name)
     target = entry.parent / clean
     if target.exists() or target.is_symlink():

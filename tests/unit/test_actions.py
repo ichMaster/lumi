@@ -160,6 +160,19 @@ def test_trash_and_restore_move_and_never_delete(tmp_path):
     assert _fingerprint(root, skip=(".trash",)) == before
 
 
+def test_v5_10_review_the_trash_is_never_renamed_or_uploaded_into(tmp_path):
+    root = _sandbox(tmp_path)
+    moved = trash(root, "notes/ideas.md", "2026-11-19")["to"]
+    before = _fingerprint(root)
+    for path in (".trash", ".trash/2026-11-19", moved):
+        with pytest.raises(Conflict):
+            rename(root, path, "x")
+    for folder in (".trash", ".trash/2026-11-19"):
+        with pytest.raises(Conflict):
+            upload(root, folder, "x.md", b"x")
+    assert _fingerprint(root) == before and restore(root, moved, "notes/ideas.md")["to"] == "notes/ideas.md"
+
+
 def test_trash_refuses_the_trash_and_restore_refuses_a_taken_place(tmp_path):
     root = _sandbox(tmp_path)
     trash(root, "notes/ideas.md", "2026-11-19")
