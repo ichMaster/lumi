@@ -150,6 +150,11 @@ CALLS = [
     ("GET", "/api/agents/lili/dev/images", None), ("GET", "/api/agents/lili/dev/journal", None),
     ("GET", "/api/agents/lili/dev/journal/2026-12-01", None), ("GET", "/api/agents/lili/dev/files?path=notes", None),
     ("GET", "/api/agents/lili/dev/files/text?path=notes/a.md", None), ("GET", "/api/agents/lili/dev/files/raw?path=art/window.png", None),
+    # v5.10 (LUMI-388) — the window's actions on her files, asked through the panel (an older server refuses them)
+    ("POST", "/api/agents/lili/dev/files/upload?path=notes&name=a.md", None),
+    ("GET", "/api/agents/lili/dev/files/download?path=notes/a.md", None),
+    ("POST", "/api/agents/lili/dev/files/rename", {"path": "notes/a.md", "name": SET_SECRET}),
+    ("POST", "/api/agents/lili/prod/files/trash", {"path": "notes/a.md"}),
     # v5.4 (LUMI-357) — the audit: its filters, its chain, its export (last, so the writes above are in it)
     ("GET", "/api/audit?source=panel&result=done&q=secret", None), ("GET", "/api/audit?instance=dev&limit=5", None),
     ("GET", "/api/audit?source=panel,outside&result=refused,failed", None), ("GET", "/api/events?hours=24", None),
@@ -208,7 +213,8 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/{instance}/texts": "/api/agents/lili/dev/texts",
                  **{f"/api/agents/{{agent}}/{{instance}}/{x}": f"/api/agents/lili/dev/{x}"
                     for x in ("prompt", "state", "history", "thumb", "summaries", "facts", "thoughts", "images", "journal",
-                              "files", "files/text", "files/raw")},
+                              "files", "files/text", "files/raw", "files/upload", "files/download")},
+                 "/api/agents/{agent}/{instance}/files/{action}": "/api/agents/lili/dev/files/rename",
                  "/api/agents/{agent}/{instance}/journal/{date}": "/api/agents/lili/dev/journal/2026-12-01",
                  "/api/agents/{agent}/{instance}/facts/{action}": "/api/agents/lili/dev/facts/correct",
                  **{f"/api/agents/{{agent}}/{{instance}}/texts/{x}": f"/api/agents/lili/dev/texts/{x}"
@@ -237,6 +243,37 @@ def test_2_no_route_writes_into_a_data_root(world):
     for method, path, body in CALLS:
         _call(client, method, path, body, AUTH)
     assert {i.name: _fingerprint(i.data) for i in cfg.instances} == before
+
+
+def test_2b_v5_10_her_files_change_only_on_the_server(tmp_path):
+    """The panel has no way of its own into her sandbox: with a server that says "done" and does nothing, every file action
+    leaves the data root byte for byte as it was."""
+    from fastapi import FastAPI
+
+    app, cfg, _runner, servers, _health = build_world(tmp_path)
+    idle = FastAPI()
+    asked = []
+
+    @idle.api_route("/v1/files/{action}", methods=["GET", "POST"])
+    def nothing(action: str) -> dict:
+        asked.append(action)
+        return {"path": "notes/a.md", "to": ".trash/2026-11-10/a.md", "size": 1}
+
+    servers.apps["prod"] = TestClient(idle)
+    data = cfg.instance("prod").data
+    for rel in ("files/owner/notes/a.md", "files/owner/.trash/2026-11-09/b.md"):
+        (data / rel).parent.mkdir(parents=True)
+        (data / rel).write_text("її", encoding="utf-8")
+    folders = {p for p in data.rglob("*")}
+    before, client, url = _fingerprint(data), TestClient(app), "/api/agents/lili/prod/files/"
+    for method, path, body in (("POST", "upload?path=notes&name=c.md", b"new"), ("GET", "download?path=notes/a.md", None),
+                               ("POST", "rename", b'{"path": "notes/a.md", "name": "c.md"}'),
+                               ("POST", "trash", b'{"path": "notes/a.md"}'),
+                               ("POST", "restore", b'{"path": ".trash/2026-11-09/b.md"}')):
+        r = client.request(method, url + path, headers=AUTH | {"Content-Type": "application/json"}, content=body)
+        assert r.status_code == 200, (path, r.text)
+    assert asked == ["upload", "download", "rename", "trash", "restore"]
+    assert _fingerprint(data) == before and {p for p in data.rglob("*")} == folders
 
 
 def test_3_no_secret_in_any_response_or_the_audit_log(world):
@@ -412,13 +449,13 @@ def test_8_v5_2_no_health_run_sample_or_get_route_calls_the_probe_or_posts_to_a_
     assert servers.posts == []
     assert not [u for u in servers.urls if "/v1/probe" in u]
     # only the reads: the two of v2.10, v5.5's models and schedule views, v5.6's prompt, v5.7's day, conversation and
-    # thumbnail, v5.8's summaries and facts, v5.9's thoughts, pictures, journal and files — each a GET that never takes the
-    # turn lock and calls no model
+    # thumbnail, v5.8's summaries and facts, v5.9's thoughts, pictures, journal and files, v5.10's download — each a GET that
+    # never takes the turn lock and calls no model
     assert {u.rsplit("/v1/", 1)[1].split("?")[0] for u in servers.urls} == {"health", "state", "models", "schedule", "prompt",
                                                                             "today", "history", "images/thumb", "summaries",
                                                                             "facts", "thoughts", "images", "journal",
                                                                             "journal/2026-12-01", "files", "files/text",
-                                                                            "files/raw"}
+                                                                            "files/raw", "files/download"}
     assert [u for u in servers.urls if u.endswith("/v1/prompt")]
     assert [u for u in servers.urls if u.endswith("/v1/schedule")]  # the schedule's GET really read it
 

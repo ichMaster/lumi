@@ -207,6 +207,7 @@ def local_server():
         "/svg": (200, "image/svg+xml", b"<svg/>"),
         "/huge": (200, "image/png", b"0" * (h.THUMB_MAX_BYTES + 1)),
         "/cut": (200, "image/png", b"0" * 54),
+        "/empty": (200, "application/octet-stream", b""),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -226,6 +227,18 @@ def local_server():
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
     server.server_close()
+
+
+def test_v5_10_a_file_comes_whole_or_not_at_all(local_server):
+    body = b"\xff\xd8\xff" + b"0" * 10
+    assert h.urllib_file(local_server + "/thumb", {}, limit=13) == (200, body, None)
+    assert h.urllib_file(local_server + "/svg", {}, limit=100) == (200, b"<svg/>", None)  # any kind: it is only saved
+    assert h.urllib_file(local_server + "/empty", {}, limit=100) == (200, b"", None)
+    assert h.urllib_file(local_server + "/thumb", {}, limit=12) == (0, b"", "the file is larger than the panel takes")
+    assert h.urllib_file(local_server + "/cut", {}, limit=1000) == (0, b"", "the file didn't come whole")
+    assert h.urllib_file(local_server + "/refused", {}, limit=9) == (400, b"", "date must be YYYY-MM-DD")
+    assert h.urllib_file(local_server + "/broken", {}, limit=9) == (500, b"", None)
+    assert h.urllib_file("http://127.0.0.1:9/thumb", {}, timeout=0.5, limit=9) == (0, b"", None)
 
 
 def test_a_refusals_own_line_comes_with_its_status(local_server):

@@ -74,6 +74,7 @@ class FakeServers:
         self.posts: list[str] = []  # v5.2: every POST (only the probe route sends one)
         self.timeouts: list[float] = []  # each POST's timeout (v5.5 review #11)
         self.slow: set[str] = set()  # an instance whose POST times out
+        self.cut: set[str] = set()  # v5.10: an instance whose file breaks off on the way
         self.probe_fails: set[str] = set()  # v5.2: the instances whose model fails a probe
         self.models: dict[str, dict] = {}  # v5.5: each instance's GET /v1/models answer (absent → 404)
         self.commands: list[tuple[str, dict]] = []  # v5.5: each POST /v1/command's (instance, body)
@@ -125,7 +126,18 @@ class FakeServers:
             return 0 if r.status_code == 200 else r.status_code, b"", ""
         return 200, r.content, r.headers["content-type"]
 
-    def post(self, url: str, headers: dict, body: dict | None = None, timeout: float = 90.0):
+    def file(self, url: str, headers: dict, *, timeout: float = 20.0, limit: int):
+        """v5.10 (LUMI-388): any file's bytes (``admin.health.urllib_file``) from the instance's real server."""
+        self.urls.append(url)
+        name = {"8765": "prod", "8766": "dev"}[url.split(":")[2].split("/")[0]]
+        if name in self.down or name not in self.apps:
+            return (0, b"", None) if name in self.down else (404, b"", "Not Found")
+        if name in self.cut:
+            return 0, b"", "the file didn't come whole"
+        r = self.apps[name].get(url.split("/", 3)[3], headers=headers)
+        return (200, r.content, None) if r.status_code == 200 else (r.status_code, b"", r.json().get("detail"))
+
+    def post(self, url: str, headers: dict, body: dict | bytes | None = None, timeout: float = 90.0):
         """v5.2: ``POST /v1/probe`` behind each one's token (the mock model's answer, or a failure); v5.5: ``POST
         /v1/command`` and ``POST /v1/directive`` (their bodies recorded, a busy instance → 409; ``slow``: no answer
         within the ``timeout`` asked, as ``urllib_post`` says it — status 0 after that long)."""
@@ -136,8 +148,9 @@ class FakeServers:
             return 0, None, timeout * 1000
         if name in self.down:
             return 0, None, 5000.0
-        if name in self.apps and "/v1/facts/" in url and name not in self.busy:  # v5.8: the real server app writes
-            sent = json.dumps(body).encode("utf-8")  # as urllib_post sends it: a broken character goes as its escape
+        writes = "/v1/files/" in url or ("/v1/facts/" in url and name not in self.busy)
+        if name in self.apps and writes:  # v5.8: the real server app writes; v5.10: her files too, never held by a turn
+            sent = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")  # as urllib_post sends it
             r = self.apps[name].post(url.split("/", 3)[3], headers={"Content-Type": "application/json", **headers}, content=sent)
             return r.status_code, r.json(), 10.0
         if headers.get("Authorization") != f"Bearer {SECRETS[name]['server.token']}":
@@ -371,7 +384,7 @@ def build_world(tmp_path: Path):
                              services=lambda inst: runner.list(inst.name), clock=lambda: NOW,
                              redact=lambda _name, text: redact_all(cfg, text), events=samples.events_for,
                              agent_lock=lock)
-    app = create_app(cfg, runner, health, http=servers, post=servers.post, raw=servers.raw, clock=lambda: NOW,
+    app = create_app(cfg, runner, health, http=servers, post=servers.post, raw=servers.raw, file=servers.file, clock=lambda: NOW,
                      background=False, samples=samples, log_poll_s=0.05, log_stream_max_s=0.4)  # v5.3: a short live tail
     app.state.health = health
     return app, cfg, runner, servers, health

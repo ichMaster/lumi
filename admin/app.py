@@ -29,6 +29,8 @@ from urllib.parse import quote, urlsplit
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from admin import alerts as al
 from admin import audit as au
@@ -65,6 +67,9 @@ from core.scheduler import catch_up_occurrence
 STATIC = Path(__file__).resolve().parent / "static"
 READER = STATIC.parent.parent / "desktop" / "ui" / "reader.js"
 INCIDENT_RANGES = {"30d": 30, "90d": 90}
+FILE_UPLOAD_MAX = BROWSE_MAX_PICTURE  # v5.10: the largest file a server takes (core.actions: 10 MB)
+FILE_DOWNLOAD_MAX = 50 * 1024 * 1024  # v5.10: and the largest it gives (server.app DOWNLOAD_MAX)
+FILE_ASKED_MAX = 1000  # v5.10: characters of a refused action's path the audit keeps
 FACT_ASKED_MAX = 600  # v5.8: characters of a refused fact's text the audit keeps (the server takes up to 500)
 EVENT_HOURS_MAX = 168  # v5.2: /api/events looks back at most a week
 LOG_STREAMS_MAX = 4  # v5.3: the live tails open at once
@@ -121,6 +126,21 @@ def fact_asked(asked: dict[str, Any]) -> dict[str, Any]:
     return out | {k: cut(asked[k]) for k in ("confidence", "core") if k in asked}
 
 
+# v5.10 (LUMI-388): an action on her files, by the window's names; a refusal's status → the panel's
+FILE_ACTIONS = ("rename", "trash", "restore")
+FILE_REFUSED = {400: 422, 403: 403, 404: 404, 409: 409, 413: 413, 415: 415, 422: 422}
+
+
+def file_target(path: str, to: str = "") -> str:
+    """An action's target in the audit, as the window's lines have it: the path, or ``path → to``."""
+    return (f"{path} → {to}" if to else path)[:FILE_ASKED_MAX].encode("utf-8", "replace").decode("utf-8")
+
+
+def file_beside(folder: str, name: str) -> str:
+    """The path of ``name`` in ``folder`` (``""``: the sandbox's root)."""
+    return f"{folder.rstrip('/')}/{name}" if folder.strip("/ ") else name
+
+
 def _str(payload: Any, key: str) -> str | None:
     value = payload.get(key) if isinstance(payload, dict) else None
     if value is not None and not isinstance(value, str):
@@ -135,11 +155,11 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
                alerts: Alerts | None = None, rollups: us.Rollups | None = None,
                samples: sm.Samples | None = None, log_poll_s: float = 1.0,
                log_stream_max_s: float = 3600.0, watchers: wt.Watchers | None = None,
-               raw: cl.Raw = hl.urllib_raw) -> FastAPI:
+               raw: cl.Raw = hl.urllib_raw, file: cl.File = hl.urllib_file) -> FastAPI:
     audit = audit or Audit(cfg.home / AUDIT_FILE, clock=clock)
     # v5.4 (LUMI-358): the four watchers — run after each health run; the panel's own writes teach the outside one
     watchers = watchers or wt.Watchers(cfg, audit, runner, clock=clock, redact=lambda text: redact_logs(text))
-    owner_api = cl.InstanceClient(http, raw, post)  # v5.7: an instance's owner routes, its token on this side only
+    owner_api = cl.InstanceClient(http, raw, post, file)  # v5.7: an instance's owner routes, its token on this side only
     rollups = rollups or us.Rollups(cfg.home, cfg.instances, clock=clock)  # v5.1: the usage + tool rollups
     samples = samples or sm.Samples(cfg.home, runner, cfg.instances, clock=clock, proc=proc)  # v5.2: the containers
     @contextlib.asynccontextmanager
@@ -1281,6 +1301,85 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
     def agent_file_raw(agent: str, instance: str, path: str) -> Response:
         """A whole picture, as the server types it by its bytes (``GET /v1/files/raw``): never another kind of file."""
         return owner_picture(agent, instance, "/v1/files/raw", path, timeout=cl.PICTURE_TIMEOUT_S, limit=BROWSE_MAX_PICTURE)
+
+    # --- v5.10: the window's actions on her files (LUMI-388) — the server decides and writes, the panel asks and audits -
+
+    def file_refused(inst: rd.Instance, action: str, target: str, answer: cl.Answer) -> HTTPException:
+        """An action that wasn't done → its audit entry and the answer for the page, with the server's own line."""
+        def refuse(status: int, result: str, line: str) -> HTTPException:
+            record(action, inst.name, target, result)
+            return HTTPException(status_code=status, detail=redact_logs(line))
+
+        if answer.status == 0:
+            if not rd.server_token(inst):
+                return refuse(502, "refused: no server.token", answer.why)
+            if action == "download":
+                return refuse(502, f"failed: {answer.detail or 'no answer'}",
+                              f"{inst.name}: {answer.detail}" if answer.detail else f"{inst.name} didn't answer")
+            return refuse(502, "failed: no answer, it may have been done",
+                          f"{inst.name} didn't answer — it may have been done: look at the folder before trying again")
+        if answer.old:
+            return refuse(502, "refused: its server is older than v4.5", f"{inst.name}'s server is older than v4.5")
+        line = answer.detail or answer.why
+        if answer.status in FILE_REFUSED:
+            return refuse(FILE_REFUSED[answer.status], f"refused: {line}", line)
+        return refuse(502, f"failed: {line}", f"{inst.name}: {line}")
+
+    def file_done(inst: rd.Instance, action: str, asked: str, answer: cl.Answer) -> dict:
+        """What the server did → its audit entry and ``{instance, path, to | size}``; what it refused is raised."""
+        if answer.body is None:
+            raise file_refused(inst, action, asked, answer)
+        done = {k: answer.body[k] for k in ("path", "to", "size") if k in answer.body}
+        record(action, inst.name, file_target(str(done.get("path") or ""), str(done.get("to") or "")), "done",
+               {"size": done["size"]} if "size" in done else {})
+        return scrub({"instance": inst.name} | done)
+
+    @app.post("/api/agents/{agent}/{instance}/files/upload", dependencies=guarded)
+    async def agent_file_upload(agent: str, instance: str, request: Request, path: str = "", name: str = "") -> dict:
+        """A file into a folder of her sandbox, its bytes as the body (``POST /v1/files/upload``) → ``{instance, path,
+        size}``: a taken name gets ``(2)``. One over 10 MB is refused while it comes in; one that broke off isn't sent on."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        asked = file_target(file_beside(path, name))
+        data = bytearray()
+        try:
+            async for chunk in request.stream():
+                data.extend(chunk)
+                if len(data) > FILE_UPLOAD_MAX:
+                    raise file_refused(inst, "upload", asked, cl.Answer(413, detail="the file is larger than 10 MB"))
+        except ClientDisconnect:
+            record("upload", inst.name, asked, "failed: the upload broke off, nothing was sent on")
+            raise HTTPException(status_code=400, detail="the upload broke off") from None
+        answer = await run_in_threadpool(owner_api.post, inst, "/v1/files/upload", bytes(data), [("path", path), ("name", name)])
+        return await run_in_threadpool(file_done, inst, "upload", asked, answer)
+
+    @app.get("/api/agents/{agent}/{instance}/files/download", dependencies=guarded)
+    def agent_file_download(agent: str, instance: str, path: str) -> Response:
+        """Any file of her sandbox up to 50 MB, to save (``GET /v1/files/download``): whole or an error, and never a type a
+        browser would open."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        answer, data = owner_api.file(inst, "/v1/files/download", [("path", path)], limit=FILE_DOWNLOAD_MAX)
+        if answer.status != 200:
+            raise file_refused(inst, "download", file_target(path), answer)
+        shown = path.strip().strip("/")  # as the server reads it
+        record("download", inst.name, file_target(shown), "done", {"size": len(data)})
+        name = quote(shown.rsplit("/", 1)[-1], safe="")
+        return Response(content=data, media_type="application/octet-stream", headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{name}",
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+    @app.post("/api/agents/{agent}/{instance}/files/{action}", dependencies=guarded)
+    def agent_file_action(agent: str, instance: str, action: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """``rename {path, name}`` (within its folder, never over a taken name), ``trash {path}`` (into ``.trash/<day>/``,
+        nothing deleted) or ``restore {path}`` (to where it came from) → ``{instance, path, to}``."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        if action not in FILE_ACTIONS:
+            raise HTTPException(status_code=404, detail="no such action")
+        path, name = _str(payload, "path") or "", _str(payload, "name") or ""
+        asked, to = {"path": path}, ""
+        if action == "rename":
+            asked["name"] = name
+            to = file_beside(path.rstrip("/").rpartition("/")[0], name)
+        return file_done(inst, action, file_target(path, to), owner_api.post(inst, f"/v1/files/{action}", asked))
 
     # --- v5.8: her memory (LUMI-378) — the summaries read, the facts read and corrected ------------------------------
 

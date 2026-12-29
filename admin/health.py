@@ -30,6 +30,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -378,15 +379,37 @@ def urllib_raw(url: str, headers: dict, *, timeout: float = 5.0, limit: int = TH
     return (200, data, media) if media in PICTURE_TYPES and len(data) <= limit and not cut else (0, b"", "")
 
 
+def urllib_file(url: str, headers: dict, *, timeout: float = 20.0, limit: int) -> tuple[int, bytes, str | None]:
+    """v5.10: a GET of any file → ``(200, bytes, None)``; a refusal → its status and its own line; no answer, a file over
+    ``limit`` bytes and one that came shorter than it said → status 0 and why, never a part of it."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+            data, whole = resp.read(limit + 1), resp.headers.get("Content-Length") or ""
+    except urllib.error.HTTPError as exc:
+        said = None
+        with exc, contextlib.suppress(OSError):
+            said = _json_or_none(exc.read(REFUSAL_MAX_BYTES))
+        detail = said.get("detail") if isinstance(said, dict) else None
+        return exc.code, b"", detail if isinstance(detail, str) else None
+    except (OSError, ValueError, HTTPException):
+        return 0, b"", None
+    if len(data) > limit:
+        return 0, b"", "the file is larger than the panel takes"
+    if whole.isdigit() and len(data) < int(whole):
+        return 0, b"", "the file didn't come whole"
+    return 200, data, None
+
+
 def urllib_post(url: str, headers: dict, *, timeout: float = 90.0, body: Any = None) -> tuple[int, Any, float]:
     """v5.2: a POST → ``(status, json or None, elapsed ms)``; any failure → status 0. The model probe sends no body;
     v5.5's switch "now" sends ``body`` as JSON (``POST /v1/command``). v5.8: a refusal's own JSON body (``{"detail": …}``)
-    comes with its status, as in :func:`urllib_http`."""
+    comes with its status, as in :func:`urllib_http`. v5.10: ``bytes`` go as they are (an upload)."""
     start = time.monotonic()
     try:
-        data = b"" if body is None else json.dumps(body).encode("utf-8")
+        raw = isinstance(body, bytes)
+        data = b"" if body is None else body if raw else json.dumps(body).encode("utf-8")
         if body is not None:
-            headers = {**headers, "Content-Type": "application/json"}
+            headers = {**headers, "Content-Type": "application/octet-stream" if raw else "application/json"}
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(100_000)

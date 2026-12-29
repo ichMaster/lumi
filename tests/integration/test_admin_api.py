@@ -3,10 +3,12 @@ LUMI-263 — configure: settings, secrets, history, sections, promote, the audit
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import http.client
 import json
 from datetime import UTC, datetime, timedelta
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1560,9 +1562,11 @@ def test_v5_8_a_posts_refusal_keeps_its_line():
 
     from admin.health import urllib_post
 
+    sent = []
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
+            sent.append((self.headers["Content-Type"], self.rfile.read(int(self.headers["Content-Length"]))))
             if self.path == "/drop":
                 return
             self.send_response(400 if self.path == "/no" else 502)
@@ -1579,9 +1583,192 @@ def test_v5_8_a_posts_refusal_keeps_its_line():
         assert urllib_post(base + "/no", {}, body={})[:2] == (400, {"detail": "вже є"})
         assert urllib_post(base + "/html", {}, body={})[:2] == (502, None)
         assert urllib_post(base + "/drop", {}, body={})[:2] == (0, None)
+        assert sent == [("application/json", b"{}")] * 3
+        assert urllib_post(base + "/no", {}, body=b"\x89PNG\x00")[:2] == (400, {"detail": "вже є"})  # v5.10: an upload
+        assert sent[3:] == [("application/octet-stream", b"\x89PNG\x00")]
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- v5.10 LUMI-388: the window's actions on her files through the panel — over a real server ------------------------
+
+FILES = "/api/agents/lili/prod/files/"
+
+
+def _sandbox(tmp_path):
+    root = tmp_path / "server-prod" / "files" / "owner"
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def _server_lines(tmp_path) -> list[dict]:  # the ones after the fixture's own
+    text = (tmp_path / "server-prod" / "actions.jsonl").read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.split("\n") if line][1:]
+
+
+def _upload(client, data: bytes, **params):
+    return client.post(FILES + "upload", params=params, headers=AUTH, content=data)
+
+
+@pytest.mark.parametrize("name", ["дощ і сніг.md", "a#b?c%20d&e=f+g.md", """лапки "так" і 'ні'.md""", "крапка; кома.txt"])
+def test_v5_10_a_file_goes_the_whole_way_and_both_records_say_so(her_world, tmp_path, name):
+    client, servers = her_world
+    text, before = "її нотатка\n".encode(), _sandbox(tmp_path)
+    size, day = len(text), "2026-11-10"
+    twin = f"{name.rpartition('.')[0]} (2).{name.rpartition('.')[2]}"
+    assert _upload(client, text, path="notes", name=name).json() == {"instance": "prod", "path": f"notes/{name}", "size": size}
+    again = _upload(client, b"other", path="notes", name=name)
+    assert again.json() == {"instance": "prod", "path": f"notes/{twin}", "size": 5}  # never over a taken name
+    got = client.get(FILES + "download", params={"path": f"notes/{name}"}, headers=AUTH)
+    assert (got.status_code, got.content, got.headers["content-type"]) == (200, text, "application/octet-stream")
+    assert got.headers["content-disposition"] == f"attachment; filename*=UTF-8''{quote(name, safe='')}"
+    assert (got.headers["x-content-type-options"], got.headers["cache-control"]) == ("nosniff", "no-store")
+
+    def act(action, **body):
+        r = client.post(FILES + action, headers=AUTH, json=body)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    new = f"нова {name}"
+    assert act("rename", path=f"notes/{name}", name=new) == {"instance": "prod", "path": f"notes/{name}", "to": f"notes/{new}"}
+    gone = act("trash", path=f"notes/{new}")["to"]
+    assert gone == f".trash/{day}/{new}" and _sandbox(tmp_path)[gone] == text
+    assert act("restore", path=gone)["to"] == f"notes/{new}"
+    assert _sandbox(tmp_path) == before | {f"notes/{new}": text, f"notes/{twin}": b"other"}
+    steps = [("upload", f"notes/{name}", None, size), ("upload", f"notes/{twin}", None, 5), ("download", f"notes/{name}", None, size),
+             ("rename", f"notes/{name}", f"notes/{new}", None), ("trash", f"notes/{new}", gone, None),
+             ("restore", gone, f"notes/{new}", None)]
+    assert [(e["action"], e["path"], e.get("to"), e.get("size"), e["client"], e["origin"]) for e in _server_lines(tmp_path)] == [
+        (*step, "admin", "admin") for step in steps]
+    assert [(e["source"], e["action"], e["instance"], e["target"], e["result"], e["changes"]) for e in _entries(tmp_path)] == [
+        ("panel", action, "prod", f"{path} → {to}" if to else path, "done", {} if n is None else {"size": n})
+        for action, path, to, n in steps]
+    assert "нотатка" not in (tmp_path / "admin" / "audit.jsonl").read_text(encoding="utf-8")
+    assert client.post("/api/audit/verify", headers=AUTH).json()["ok"] is True
+
+
+def test_v5_10_the_window_watcher_doesnt_tell_the_panels_actions_again(her_world, tmp_path):
+    client, _servers = her_world
+    watchers, log = client.app.state.watchers, tmp_path / "prod" / "data" / "actions.jsonl"
+    log.unlink(missing_ok=True)
+    watchers.run()
+    count = len(_entries(tmp_path))
+    client.post(FILES + "trash", headers=AUTH, json={"path": "readme.txt"})
+    log.write_bytes(b"".join((tmp_path / "server-prod" / "actions.jsonl").read_bytes().splitlines(keepends=True)[1:]))
+    watchers.run()
+    assert [(e["source"], e["action"]) for e in _entries(tmp_path)[count:]] == [("panel", "trash")]
+
+
+def test_v5_10_a_refused_action_changes_nothing_and_is_in_the_audit_with_the_servers_line(her_world, tmp_path):
+    from tests._admin_world import all_secret_values
+
+    client, servers = her_world
+    before, secret = _sandbox(tmp_path), SECRETS["prod"]["server.token"]
+
+    def refused(r, status, result, target):
+        entry = _entries(tmp_path)[-1]
+        assert (r.status_code, entry["result"], entry["target"]) == (status, result, target), (r.text, entry)
+        assert not any(v in r.text for v in all_secret_values()) and entry["source"] == "panel"
+        return r.json()["detail"]
+
+    def act(action, **body):
+        return client.post(FILES + action, headers=AUTH, json=body)
+
+    assert "already exists" in refused(act("rename", path="notes/birds.md", name="дощ.md"), 409,
+                                       "refused: 'notes/дощ.md' already exists", "notes/birds.md → notes/дощ.md")
+    for name in ("", "../x.md", "a/b.md", ".hidden", "a\0b.md"):
+        assert act("rename", path="notes/birds.md", name=name).status_code == 422, name
+    for path in ("../store.json", "/etc/passwd", "notes/../../store.json", "a\0b", "", "."):
+        for action in ("trash", "restore"):
+            assert act(action, path=path).status_code == 422, (action, path)
+        assert client.get(FILES + "download", params={"path": path}, headers=AUTH).status_code in (404, 422), path
+        if path.strip("."):  # an upload's folder is read from the sandbox's root: "/etc/passwd" is no folder there
+            assert _upload(client, b"x", path=path, name="x.md").status_code in (404, 422), path
+    assert _entries(tmp_path)[-2]["target"] == "." and _entries(tmp_path)[-2]["result"].startswith("refused: ")
+    refused(act("trash", path="/etc/passwd"), 422, _entries(tmp_path)[-1]["result"], "/etc/passwd")
+    refused(act("trash", path="notes/none.md"), 404, "refused: no such file or folder: 'notes/none.md'", "notes/none.md")
+    refused(act("trash", path=f"notes/{secret}.md"), 404, "refused: no such file or folder: 'notes/•••.md'", "notes/•••.md")
+    refused(act("trash", path=".trash/2026-11-09/lost.png"), 409, "refused: already in the trash", ".trash/2026-11-09/lost.png")
+    refused(act("restore", path="notes/birds.md"), 422, "refused: only an item in the trash can be restored", "notes/birds.md")
+    refused(_upload(client, b"MZ\x00\x01", path="", name="a.exe"), 415, "refused: not a picture or a text file: 'a.exe'", "a.exe")
+    refused(_upload(client, b"a" * (1024 * 1024 + 1), path="notes", name="big.txt"), 413, "refused: 'big.txt' is larger than 1 MB",
+            "notes/big.txt")
+    refused(_upload(client, b"x", path="nowhere", name="x.md"), 404, "refused: no such folder: 'nowhere'", "nowhere/x.md")
+    posts = len(servers.posts)
+    refused(_upload(client, b"\x89PNG\r\n\x1a\n" + b"0" * (10 * 1024 * 1024), path="art", name="big.png"), 413,
+            "refused: the file is larger than 10 MB", "art/big.png")
+    assert len(servers.posts) == posts  # nothing was sent on
+    refused(act("trash", path="н" * 5000), 404, _entries(tmp_path)[-1]["result"], "н" * 1000)
+    refused(client.get(FILES + "download", params={"path": "notes"}, headers=AUTH), 404, "refused: no such file: 'notes'", "notes")
+    assert client.post(FILES + "trash", headers=AUTH | {"Content-Type": "application/json"},
+                       content=b'{"path": "\\ud83d.md"}').status_code == 422  # half of an emoji
+    assert _entries(tmp_path)[-1]["target"] == "?.md"
+    count = len(_entries(tmp_path))
+    assert act("delete", path="notes/birds.md").status_code == 404 and act("trash", path=["a"]).status_code == 422
+    assert len(_entries(tmp_path)) == count and _sandbox(tmp_path) == before and _server_lines(tmp_path) == []
+    assert client.post("/api/audit/verify", headers=AUTH).json()["ok"] is True
+
+
+def test_v5_10_a_running_turn_doesnt_hold_a_file_action(her_world, tmp_path):
+    client, servers = her_world
+    with servers.apps["prod"].app.state.service.lock:  # her turn is running
+        assert _upload(client, b"x", path="", name="x.md").status_code == 200
+        assert client.post(FILES + "trash", headers=AUTH, json={"path": "readme.txt"}).status_code == 200
+    assert "x.md" in _sandbox(tmp_path) and "readme.txt" not in _sandbox(tmp_path)
+
+
+def test_v5_10_no_answer_an_older_server_and_no_token_are_told_apart(her_world, tmp_path):
+    client, servers = her_world
+    dev = "/api/agents/lili/dev/files/"
+
+    def failed(r, line, result):
+        assert (r.status_code, r.json()["detail"], _entries(tmp_path)[-1]["result"]) == (502, line, result)
+
+    lost = "prod didn't answer — it may have been done: look at the folder before trying again"
+    servers.slow.add("prod")
+    failed(_upload(client, b"x", path="", name="x.md"), lost, "failed: no answer, it may have been done")
+    failed(client.post(FILES + "trash", headers=AUTH, json={"path": "readme.txt"}), lost, "failed: no answer, it may have been done")
+    assert servers.timeouts[-2:] == [20.0, 20.0]
+    servers.slow.clear()
+    servers.down.add("prod")
+    failed(client.get(FILES + "download?path=readme.txt", headers=AUTH), "prod didn't answer", "failed: no answer")
+    servers.down.clear()
+    old, result = "dev's server is older than v4.5", "refused: its server is older than v4.5"
+    failed(client.post(dev + "upload?name=x.md", headers=AUTH, content=b"x"), old, result)
+    failed(client.post(dev + "restore", headers=AUTH, json={"path": ".trash/a/b"}), old, result)
+    failed(client.get(dev + "download?path=a", headers=AUTH), old, result)
+    (tmp_path / "dev" / "secrets.yaml").unlink()
+    failed(client.post(dev + "trash", headers=AUTH, json={"path": "a"}), "dev has no server.token", "refused: no server.token")
+    failed(client.get(dev + "download?path=a", headers=AUTH), "dev has no server.token", "refused: no server.token")
+    assert client.post("/api/agents/lili/nope/files/trash", headers=AUTH, json={"path": "a"}).status_code == 404
+
+
+def test_v5_10_a_download_that_didnt_come_whole_is_an_error(her_world, tmp_path):
+    client, servers = her_world
+    servers.cut.add("prod")
+    r = client.get(FILES + "download?path=readme.txt", headers=AUTH)
+    assert (r.status_code, r.json()["detail"]) == (502, "prod: the file didn't come whole")
+    assert _entries(tmp_path)[-1]["result"] == "failed: the file didn't come whole"
+
+
+def test_v5_10_an_upload_that_breaks_off_sends_nothing_on(her_world, tmp_path):
+    client, servers = her_world
+    before, sent = _sandbox(tmp_path), []
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": FILES + "upload", "raw_path": (FILES + "upload").encode(), "query_string": b"path=notes&name=x.md",
+             "headers": [(b"authorization", AUTH["Authorization"].encode()), (b"content-length", b"100")],
+             "client": ("127.0.0.1", 1), "server": ("testserver", 80), "root_path": ""}
+    parts = [{"type": "http.request", "body": b"half", "more_body": True}, {"type": "http.disconnect"}]
+
+    async def receive():
+        return parts.pop(0) if len(parts) > 1 else parts[0]
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(client.app(scope, receive, send))
+    assert _entries(tmp_path)[-1]["result"] == "failed: the upload broke off, nothing was sent on"
+    assert _entries(tmp_path)[-1]["target"] == "notes/x.md" and servers.posts == [] and _sandbox(tmp_path) == before
 
 
 # --- v5.9 LUMI-383: her thoughts, pictures, journal and files through the panel — over a real server -----------------
