@@ -3,8 +3,8 @@
 **Status:** v5.1 built (2026-11-21: the usage origin and channel, the media and tool ledgers, the panel's
 rollups, the new shell, the Usage and Tools views); v5.2 built (2026-12-06: the health history and its uptime, the
 incidents, the containers and the box, the thirteen checks with their thresholds, the model probe, the Health,
-Incidents and Containers views); v5.3–v5.10 released; v5.11 planned. Placed as **v5** (the owner, 2026-11-20); the
-old v5–v9 moved to v6–v10. Ten phases, operations first (the owner's choice), then Лілі in the panel:
+Incidents and Containers views); v5.3–v5.11 released. Placed as **v5** (the owner, 2026-11-20); the
+old v5–v9 moved to v6–v10. Eleven phases, operations first (the owner's choice), then Лілі in the panel:
 
 | Phase | Area | What | Release |
 |-------|------|------|---------|
@@ -18,6 +18,7 @@ old v5–v9 moved to v6–v10. Ten phases, operations first (the owner's choice)
 | v5.8 | agent | Her memory: the summaries and the facts about you | 5.8.0 |
 | v5.9 | agent | Лілі in the panel II: thoughts, gallery, journal and files | 5.9.0 |
 | v5.10 | agent | Edits of her files from the panel (the v4.5 actions) | 5.10.0 |
+| v5.11 | agent | The review of the facts with a button in the panel | 5.11.0 |
 
 The design was made in Claude Design from [design/v5/BRIEF.md](../../design/v5/BRIEF.md) (English only). Its handoff
 is in [design/v5/handoff/](../../design/v5/handoff/README.md) (2026-11-21); the brief's last section lists what the

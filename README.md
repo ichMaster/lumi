@@ -12,7 +12,14 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.10.0 — Edits of her files from the panel** (version 5; version 4 complete, last 4.8.1).
+**5.11.0 — The review of the facts from the panel** (version 5 complete).
+- **The Review button** in the panel's Facts view: Claude reads every fact she keeps about you and proposes duplicates, outdated
+  and irrelevant ones, and a new identity core in its order. The button says the estimated cost first.
+- Nothing changes before **Apply**, line by line as you tick it, and **Undo** gives everything back. Nothing is deleted.
+- A fact pinned by hand stays in the core.
+- `scripts/review_facts.py` does the same from a terminal; the `/review-facts` skill is removed.
+
+**5.10.0 — Edits of her files from the panel** (version 5).
 - **Files:** upload into the open folder, rename in the row, move to the trash and restore, download any file.
 - **An open picture:** the same actions in the Gallery, its Trash and Files; a renamed picture keeps its model and the times it
   went to Telegram.

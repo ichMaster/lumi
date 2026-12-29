@@ -17,7 +17,7 @@ started. Each version and each phase carries its own **Status:** line under its 
 | v2 — Client/server split | ✅ Closed | `2.1.0`–`2.12.3` |
 | v3 — Agora | ✅ Closed | `3.1.0`–`3.4.1` |
 | v4 — The window | ✅ Closed | `4.1.0`–`4.8.1` |
-| v5 — The admin panel II | 🟡 In progress | `5.1.0`–`5.10.0` |
+| v5 — The admin panel II | ✅ Closed | `5.1.0`–`5.11.0` |
 | v6 — Personality | 🔲 Planned | — |
 | v7 — Server platform | 🔲 Planned | — |
 | v8 — Face, voice, shared mind, dictation | 🔲 Planned | — |
@@ -2110,7 +2110,7 @@ the tool descriptions unchanged.
 
 ## v5 — The admin panel II: the server and the agent
 
-**Status:** 🟡 In progress — the design is in [design/v5/handoff/](../design/v5/handoff/README.md) (2026-11-21); v5.1 released `5.1.0`, v5.2 released `5.2.0`, v5.3 released `5.3.0`–`5.3.1`, v5.4 released `5.4.0`, v5.5 released `5.5.0`–`5.5.3`, v5.6 released `5.6.0`, v5.7 released `5.7.0`, v5.8 released `5.8.0`, v5.9 released `5.9.0`–`5.9.2`, v5.10 released `5.10.0`.
+**Status:** ✅ Closed — the design is in [design/v5/handoff/](../design/v5/handoff/README.md) (2026-11-21); v5.1 released `5.1.0`, v5.2 released `5.2.0`, v5.3 released `5.3.0`–`5.3.1`, v5.4 released `5.4.0`, v5.5 released `5.5.0`–`5.5.3`, v5.6 released `5.6.0`, v5.7 released `5.7.0`, v5.8 released `5.8.0`, v5.9 released `5.9.0`–`5.9.2`, v5.10 released `5.10.0`, v5.11 released `5.11.0`.
 
 The v2.10–v2.11 panel (`lumi-admin` on the box, port 8767) watches and configures both instances: eight health
 checks, the containers' start / stop / restart, a 7-day usage table, a log tail, the settings editor with history and
@@ -2620,7 +2620,7 @@ directly (no write path into a data root).
 
 ### v5.11 — The review of the facts from the panel
 
-**Status:** 🟡 In progress — issues generated (LUMI-391…395).
+**Status:** ✅ Closed — released `5.11.0`.
 
 **Goal:** the owner cleans and ranks her facts with a button in the panel; the `/review-facts` skill becomes a script
 (the owner, 2026-12-25).

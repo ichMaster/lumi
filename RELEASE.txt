@@ -1,6 +1,16 @@
 Lumi — Release notes
 ====================
 
+Version 5.11.0 (2026-12-29)
+---------------------------
+- v5.11 — the review of the facts from the panel, for both instances; the eleventh and last phase of v5, the admin panel II. Claude Opus reads the facts as a numbered list and answers with numbers and short reasons, so it can't rewrite a fact; the code checks every number.
+- A pin made by hand is recorded as one, apart from the core mark that the extraction sets too; a fact pinned before this version has to be pinned once more (LUMI-391).
+- The review itself: duplicates, outdated and irrelevant facts, the core facts it would let go (left to the owner), and the new identity core with the pinned facts first; applied and undone in one write, nothing deleted; memory.facts_review_model, default claude-opus-5-6 (LUMI-392).
+- The server's routes: the state with the cost of a new review, the start, the apply, the undo. She answers while a review runs (LUMI-393).
+- The Facts view: the Review button with its estimated cost, how it goes, the proposal with its tick boxes, Apply and Undo; on prod all three writes ask for the typed prod; each one is in the audit (LUMI-394).
+- scripts/review_facts.py does the same from a terminal, and the /review-facts skill is removed (LUMI-395).
+- Code review: an undo keeps the old core before what she learned since; a proposal replaced by another one is drawn anew; an answer of the model that breaks off is asked for again; what Undo needs is written before a fact changes.
+
 Version 5.10.0 (2026-12-29)
 ---------------------------
 - v5.10 — the edits of her files from the panel, for both instances: upload, download, rename, move to the trash and restore; the tenth phase of v5, the admin panel II. Her server decides and writes, with the window's v4.5 rules: nothing is overwritten, nothing is deleted.
