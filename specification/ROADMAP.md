@@ -2620,7 +2620,7 @@ directly (no write path into a data root).
 
 ### v5.11 — The review of the facts from the panel
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-391…395).
 
 **Goal:** the owner cleans and ranks her facts with a button in the panel; the `/review-facts` skill becomes a script
 (the owner, 2026-12-25).
