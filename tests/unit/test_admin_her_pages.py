@@ -711,6 +711,18 @@ def test_v5_10_a_picture_opened_from_files_has_the_same_actions(tmp_path):
     assert got["gone"] == [["ніч.png: its folder is gone: 'art'", "bad", False], True]
 
 
+def test_v5_10_review_a_question_over_an_open_picture_goes_with_it(tmp_path):
+    got = _her_eval(tmp_path, "gallery", PICTURE + _whole("confirmDialog").replace("function confirmDialog", "function realDialog") + """
+  let said = "none yet"; const ask = () => { realDialog({ instance: "prod", title: "Move it?", action: "Move to trash", typed: false }).then((v) => { said = v; }); }, page = () => [said, APP.inert, DIALOGS.children.length, dialogOpen, !!dialogClose];
+  await press(tile("window.png")); ask(); await quiet(); out.asked = page();
+  await key("Escape"); out.no = [...page(), !!box()]; said = "none yet";
+  ask(); leavePictures("files"); await quiet(); out.left = page();
+""")
+    assert got["asked"] == ["none yet", True, 2, True, True]
+    assert got["no"] == [None, True, 1, True, True, True]  # Cancel: the picture holds the page again
+    assert got["left"] == [None, False, 0, False, False]  # Back: the question is a Cancel, the page is free
+
+
 def test_v5_9_review_a_large_picture_keeps_the_list_it_was_opened_from(tmp_path):
     got = _her_eval(tmp_path, "gallery", GALLERY + """
   const nextOne = () => all(box()).find((n) => n.attrs["aria-label"] === "Next picture");

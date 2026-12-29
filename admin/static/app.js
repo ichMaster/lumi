@@ -5408,6 +5408,7 @@ function openLightbox({ instance, items, at, total, later, thumb, back, since, c
   const place = el("span", { class: "kicker", role: "status" }), stage = el("div", { class: "lb-stage" }), about = el("div", { class: "lb-about" });
   const title = el("div", { class: "lb-title" }), acts = el("div", { class: "lb-acts" });
   const close = () => {
+    if (dialogClose && dialogClose !== close) dialogClose();  // a question over it goes with it, as Cancel
     open = false;
     lightbox = null;
     full.clear();
