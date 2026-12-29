@@ -686,6 +686,10 @@ _NO_THINKING_PREFIXES = ("claude-haiku",)
 STREAM_ABOVE = 16_000
 
 
+class StreamCut(LLMError):
+    """A streamed answer that ended before its end — worth another try."""
+
+
 class AnthropicClient:
     """Claude Haiku via the official ``anthropic`` SDK.
 
@@ -831,8 +835,7 @@ class AnthropicClient:
             started = time.monotonic()
             kwargs = self._base_kwargs(system, messages, model, cache_prefix)
             if self._max_tokens > STREAM_ABOVE:
-                with self._client.messages.stream(**kwargs) as stream:
-                    resp = stream.get_final_message()
+                resp = self._streamed(kwargs)
             else:
                 resp = self._client.messages.create(**kwargs)
             self._capture(resp, model, int((time.monotonic() - started) * 1000))
@@ -1247,13 +1250,28 @@ class AnthropicClient:
         )
         self.last_thinking = "\n".join(acc["think"]) or None
 
+    def _streamed(self, kwargs: dict) -> object:
+        """The whole message of a streamed call. What goes wrong inside a stream has the status 200 already spent (an
+        ``overloaded_error`` event) or is the transport's own error: both are a :class:`StreamCut`."""
+        import httpx  # the SDK's transport
+
+        try:
+            with self._client.messages.stream(**kwargs) as stream:
+                return stream.get_final_message()
+        except httpx.TransportError as exc:
+            raise StreamCut(f"the answer broke off ({type(exc).__name__})") from exc
+        except self._anthropic.APIStatusError as exc:
+            if exc.status_code != 200:
+                raise
+            raise StreamCut(f"the answer broke off: {exc}") from exc
+
     def _run(self, fn: Callable[[], _T], err: str) -> _T:
         try:
             return _call_with_retries(
                 fn,
                 retries=self._retries,
                 backoff=self._backoff,
-                is_retryable=lambda exc: isinstance(exc, self._retryable),
+                is_retryable=lambda exc: isinstance(exc, (*self._retryable, StreamCut)),
             )
         except self._anthropic.APIError as exc:  # bounded retry exhausted / non-retryable
             raise LLMError(f"{err}: {exc}") from exc

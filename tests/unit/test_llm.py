@@ -1,5 +1,7 @@
 """Unit tests for the LLMClient seam (LUMI-002)."""
 
+import json
+
 import pytest
 
 from core.llm import (
@@ -430,3 +432,50 @@ def test_a_long_answer_is_streamed_and_a_short_one_is_not(max_tokens, way):
     [(used, kwargs)] = calls
     assert used == way and kwargs["max_tokens"] == max_tokens and kwargs["system"][0]["cache_control"] == {"type": "ephemeral"}
     assert (client.last_stats.output_tokens, client.last_stats.stop_reason) == (4, "max_tokens")
+
+
+def _sse(*events) -> bytes:
+    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+
+
+ANSWERED = _sse(
+    ("message_start", {"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+                                                            "content": [], "stop_reason": None, "stop_sequence": None,
+                                                            "usage": {"input_tokens": 3, "output_tokens": 1}}}),
+    ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "{}"}}),
+    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+    ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 4}}),
+    ("message_stop", {"type": "message_stop"}))
+OVERLOADED = _sse(("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}))
+
+
+@pytest.mark.parametrize("cut", ["dropped", "slow", "overloaded"])
+@pytest.mark.parametrize("times", [1, 3])
+def test_a_stream_that_breaks_off_is_asked_again_and_then_an_error_of_ours(cut, times):  # v5.11 code review #3
+    """The real SDK over a transport of the test's: no network."""
+    import anthropic
+    import httpx
+
+    asked = []
+
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            yield ANSWERED[:300]
+            raise httpx.RemoteProtocolError("peer closed connection") if cut == "dropped" else httpx.ReadTimeout("slow")
+
+    def handler(request):
+        asked.append(request)
+        broken = len(asked) <= times
+        body = {"content": ANSWERED} if not broken else {"content": OVERLOADED} if cut == "overloaded" else {"stream": Broken()}
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, **body)
+
+    sdk = anthropic.Anthropic(api_key="sk-test", http_client=httpx.Client(transport=httpx.MockTransport(handler)), max_retries=0)
+    client = AnthropicClient("sk-test", max_tokens=64_000, backoff=0, _client=sdk)
+    ask = lambda: client.reply("SYS", [{"role": "user", "content": "x"}], "claude-opus-5-6")  # noqa: E731
+    if times == 1:
+        assert ask() == "{}" and len(asked) == 2 and client.last_stats.stop_reason == "end_turn"
+    else:  # one try and two more
+        with pytest.raises(LLMError, match="broke off"):
+            ask()
+        assert len(asked) == 3
