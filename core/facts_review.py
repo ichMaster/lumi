@@ -55,10 +55,11 @@ WHY_MAX = 200  # characters of a reason kept
 KINDS = (("duplicates", "keep"), ("outdated", "newer"), ("irrelevant", None))
 STATES = ("none", "running", "ready", "failed", "applied")
 
-# The estimate before a start: Ukrainian text in tokens, and what a call answers (its reasoning is most of it).
-CHARS_PER_TOKEN = 2.2
-OUTPUT_PER_CALL = 8_000
-OUTPUT_PER_FACT = 20
+# The estimate before a start: Ukrainian text in tokens, and what a call answers, its reasoning included. Measured on dev
+# (2026-12-29): 99 facts in two calls had 2.1 characters per token and 4,000 tokens of answers; the estimate stays above it.
+CHARS_PER_TOKEN = 2.1
+OUTPUT_PER_CALL = 3_000
+OUTPUT_PER_FACT = 35
 
 log = logging.getLogger("lumi.review")
 
