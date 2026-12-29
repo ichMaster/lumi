@@ -1900,3 +1900,88 @@ def test_v5_9_nothing_is_written_by_the_four_views(her_world, tmp_path):
                          ("thumb", {"path": ".trash/2026-11-09/lost.png"})):
         assert _her(client, view, **params).status_code == 200, view
     assert snapshot() == before
+
+
+# --- v5.11 LUMI-394: the review of the facts through the panel to a real server ------------------------------------------------
+def _reviewed(client, state: str) -> dict:
+    import time
+
+    until = time.monotonic() + 10
+    while (page := client.get("/api/agents/lili/prod/facts/review", headers=AUTH).json()["page"])["state"] != state:
+        assert time.monotonic() < until, page
+        time.sleep(0.01)
+    return page
+
+
+def test_v5_11_a_review_is_started_applied_and_undone_with_its_audit(her_world, tmp_path):
+    client, servers = her_world
+    url, facts = "/api/agents/lili/prod/facts/review", "/api/agents/lili/prod/facts?show=core"
+    before = client.get(facts, headers=AUTH).json()["page"]
+    asked = client.post(url, headers=AUTH, json={})
+    assert asked.status_code == 422 and "type 'prod'" in asked.json()["detail"]
+    assert _reviewed(client, "none")["next"]["facts"] == 5
+    started = client.post(url, headers=AUTH, json={"confirm": "prod"})
+    assert started.status_code == 200 and started.json()["state"] == "running" and started.json()["instance"] == "prod"
+    page = _reviewed(client, "ready")
+    done = client.post(f"{url}/apply", headers=AUTH, json={"id": page["review"]["id"], "drop": [3, 4], "core": [5, 2], "more": "x", "confirm": "prod"})
+    assert done.status_code == 200 and (done.json()["obsolete"], done.json()["core"], done.json()["skipped"]) == (2, 2, [])
+    assert [f["text"] for f in client.get(facts, headers=AUTH).json()["page"]["items"]] == ["ходить пішки", "любить дощ"]
+    undone = client.post(f"{url}/undo", headers=AUTH, json={"confirm": "prod"})
+    assert undone.status_code == 200 and undone.json()["counts"]["obsolete"] == 1
+    assert client.get(facts, headers=AUTH).json()["page"] == before
+    entries = [(e["action"], e["instance"], e["target"], e["result"].split(":")[0], e.get("changes")) for e in _entries(tmp_path)]
+    estimate = f"${page['review']['estimate']:.2f}"
+    assert entries[1:] == [
+        ("facts review started", "prod", "facts", "done", {"model": "claude-opus-5-6", "facts": 5, "calls": 2, "estimate": estimate}),
+        ("facts review applied", "prod", "facts", "done", {"obsolete": 2, "core": 2}),
+        ("facts review undone", "prod", "facts", "done", {"restored": 4})]
+    assert entries[0][:4] == ("facts review started", "prod", "facts", "refused")
+    assert client.post("/api/audit/verify", headers=AUTH).json()["ok"] is True
+
+
+def test_v5_11_a_refused_review_says_why_and_is_in_the_audit(her_world, tmp_path):
+    client, servers = her_world
+    url = "/api/agents/lili/prod/facts/review"
+
+    def refused(path, status, **body):
+        r = client.post(path, headers=AUTH, json=body)
+        assert r.status_code == status, r.text
+        return r.json()["detail"], _entries(tmp_path)[-1]
+
+    for path, entry_name in (("/apply", "facts review applied"), ("/undo", "facts review undone")):  # every write on prod
+        line, entry = refused(f"{url}{path}", 422, id="x", drop=[3])
+        assert "type 'prod'" in line and (entry["action"], entry["result"]) == (entry_name, f"refused: {line}")
+    line, entry = refused(f"{url}/undo", 422, confirm="prod")
+    assert line == "no applied review to undo" and entry["result"] == f"refused: {line}"
+    client.post(url, headers=AUTH, json={"confirm": "prod"})
+    review = _reviewed(client, "ready")["review"]["id"]
+    line, entry = refused(f"{url}/apply", 422, id="another", drop=[3], confirm="prod")
+    assert "no longer the current one" in line and entry["changes"] == {"ticked drop": 1}
+    line, _entry = refused(f"{url}/apply", 422, id=review, drop=["3"], confirm="prod")
+    assert line
+    servers.busy.add("prod")
+    line, entry = refused(f"{url}/apply", 409, id=review, drop=[3], core=[5], confirm="prod")
+    assert line == "prod is busy — a turn is running; try again" and entry["result"] == "refused: busy"
+    assert entry["changes"] == {"ticked drop": 1, "ticked core": 1}
+    servers.busy.clear()
+    servers.slow.add("prod")
+    line, entry = refused(f"{url}/apply", 502, id=review, drop=[3], confirm="prod")
+    assert "didn't answer" in line and entry["result"] == "failed: no answer, it may be done"
+    servers.slow.clear()
+    for path in ("", "/apply", "/undo"):  # dev here is a server older than v5.11
+        line, entry = refused(f"/api/agents/lili/dev/facts/review{path}", 502, id="x")
+        assert line == "dev's server is older than v5.11" and entry["result"] == "refused: its server is older than v5.11"
+    assert client.get("/api/agents/lili/dev/facts/review", headers=AUTH).json()["old"] is True
+
+
+def test_v5_11_a_server_with_the_corrections_alone_is_an_older_one(her_world, tmp_path, monkeypatch):
+    """v5.8 … v5.10: the path is there for POST alone — a GET is its 405, a start a correction it doesn't know."""
+    from admin.client import Answer, InstanceClient
+
+    client, _servers = her_world
+    monkeypatch.setattr(InstanceClient, "get", lambda *a, **k: Answer(405, why="HTTP 405", detail="Method Not Allowed"))
+    monkeypatch.setattr(InstanceClient, "post", lambda *a, **k: Answer(404, why="HTTP 404", detail="no such action"))
+    assert client.get("/api/agents/lili/prod/facts/review", headers=AUTH).json() == {
+        "instance": "prod", "old": True, "error": None, "page": None}
+    r = client.post("/api/agents/lili/prod/facts/review", headers=AUTH, json={"confirm": "prod"})
+    assert r.status_code == 502 and r.json()["detail"] == "prod's server is older than v5.11"

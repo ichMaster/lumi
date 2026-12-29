@@ -392,8 +392,8 @@ Lumi process stopped, over `store.json`. v5.11 moves the review into the server 
   `GET /v1/facts/review` answers its state and the proposal, `POST /v1/facts/review/apply` and `…/undo`. The model works
   without the turn lock, so she answers as usual meanwhile.
 - **The button** is in the Facts view. Its dialog names the model, the number of facts and the estimated cost, because it
-  is a paid call; prod needs the typed `prod`, as "Run now" does. The panel's audit records the start, the apply with its
-  counts and the undo. The call is in the usage ledger with its own origin.
+  is a paid call; on prod the start, the apply and the undo need the typed `prod`, as "Run now" does. The panel's audit
+  records the start, the apply with its counts and the undo. The call is in the usage ledger with its own origin.
 - **The script** `scripts/review_facts.py` does the same from a terminal over the same routes (propose, show, apply,
   undo). It replaces the skill, which is removed.
 

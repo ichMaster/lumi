@@ -1519,6 +1519,35 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
   background: color-mix(in srgb, var(--warn) 12%, transparent); } .fc-refused .icon { flex: none; color: var(--warn); } .fc-refused span { flex: 1; }
 @media (max-width: 860px) { .fc-row { grid-template-columns: 24px minmax(0, 1fr) 92px; } .fc-conf, .fc-head > :nth-child(3), .fc-when, .fc-head > :nth-child(4) { display: none; } }
 
+/* the review of the facts (v5.11 LUMI-394): the lines under the toolbar, the proposal in the list's place */
+.rv-bars { flex: none; display: flex; flex-direction: column; border-bottom: 1px solid var(--color-divider); }
+.rv-bars[hidden], .rv[hidden], .sm-pane[hidden] { display: none; }
+.rv-line { display: flex; align-items: center; gap: 10px; padding: 8px 24px; font-size: 12.5px; color: var(--color-neutral-300); }
+.rv-line > .icon { flex: none; color: var(--color-neutral-400); } .rv-line.on > .icon { color: var(--agent); } .rv-line.bad > .icon { color: var(--bad); }
+.rv-line > span { min-width: 0; overflow-wrap: anywhere; } .rv-line .btn { flex: none; padding: 3px 10px; font-size: 12px; }
+.rv-line details { font-size: 12px; } .rv-line summary { cursor: pointer; } .rv-line details div { padding: 3px 0 0 14px; }
+.rv { flex: 1; min-height: 0; overflow: auto; }
+.rv > * { max-width: 1000px; margin: 0 24px; }
+.rv-top { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 12px 0 2px; font-size: 12.5px; } .rv-top .btn { font-size: 12px; }
+.rv-top .dim { color: var(--color-neutral-400); }
+.rv .note { margin: 4px 0 6px; font-size: 12.5px; color: var(--color-neutral-400); text-wrap: pretty; } .rv > .note { margin: 18px 24px; }
+.rv-sec { padding: 18px 0 4px; } .rv-sec[hidden] { display: none; }
+.rv-head { display: flex; align-items: center; gap: 10px; } .rv-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.rv-head .n { font: 11.5px var(--mono); color: var(--color-neutral-400); }
+.rv-sec.calls .rv-head h3 { color: var(--warn); }
+.rv input[type="checkbox"] { flex: none; width: 15px; height: 15px; margin: 0; accent-color: var(--color-accent); }
+.rv-row { display: grid; grid-template-columns: 15px minmax(0, 1fr); gap: 12px; align-items: start; padding: 8px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--color-text) 7%, transparent); }
+label.rv-row { cursor: pointer; } label.rv-row:hover { background: color-mix(in srgb, var(--color-text) 3%, transparent); } .rv-row input { margin-top: 3px !important; }
+.rv-fact { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 12.5px; }
+.rv-fact .t { font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.rv-other { color: var(--color-neutral-300); overflow-wrap: anywhere; } .rv-why { color: var(--color-neutral-500); overflow-wrap: anywhere; }
+.rv-tag { display: inline-flex; align-items: center; gap: 4px; margin-left: 8px; font-size: 11.5px; color: var(--agent); } .rv-tag.new { color: var(--color-neutral-400); }
+.rv .tk-more { margin: 10px 0 0; }
+.rv-foot { position: sticky; bottom: 0; display: flex; align-items: center; gap: 14px; margin-top: 18px !important; padding: 12px 0; background: var(--color-bg);
+  border-top: 1px solid var(--color-divider); }
+.rv-says { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; } .rv-sum { font-size: 13px; } .rv-told { font-size: 12.5px; color: var(--warn); }
+
 /* — Her: the Thoughts view (v5.9 LUMI-384, Thoughts.dc.html) — */
 #thoughts.view, #journal.view { position: absolute; inset: 0; padding: 0; display: flex; flex-direction: column; font-size: 13px; }
 #thoughts > .state-loading, #thoughts > .state-error, #journal > .state-loading, #journal > .state-error { margin: 20px 24px; }

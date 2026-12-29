@@ -43,8 +43,9 @@ class Answer:
 
     @property
     def old(self) -> bool:
-        """v5.9: the server has no such route — its own 404 for a thing or a feature that is off carries a line."""
-        return self.missing and self.detail in (None, "Not Found")
+        """v5.9: the server has no such route — its own 404 for a thing or a feature that is off carries a line. v5.11: a path
+        it has for another verb alone (405) is no route either."""
+        return self.status == 405 or (self.missing and self.detail in (None, "Not Found"))
 
 
 class InstanceClient:

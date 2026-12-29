@@ -1398,6 +1398,82 @@ def create_app(cfg: AdminConfig, runner: ct.ContainerRunner, health: hl.HealthRu
         params = [("limit", str(limit)), ("show", show), ("obsolete", str(obsolete).lower())]
         return owner_page(agent, instance, "/v1/facts", params + [(k, v) for k, v in (("before", before), ("q", q)) if v])
 
+    # --- v5.11: the review of the facts (LUMI-394) — the server's own; the panel asks, confirms and audits -------------
+
+    def review_asked(agent: str, instance: str, entry: str, what: str, payload: dict) -> rd.Instance:
+        """The instance of one of the review's writes: on prod each of them needs the typed ``prod`` — a review costs money, an
+        apply and an undo change many facts at once."""
+        inst = agent_instance_or_404(agent, instance)[0]
+        try:
+            ed.check_confirm(inst.name, _str(payload, "confirm"), what)
+        except ed.EditError as exc:
+            record(entry, inst.name, "facts", f"refused: {exc}")
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return inst
+
+    def review_done(inst: rd.Instance, entry: str, path: str, asked: dict, told: Callable[[dict], dict],
+                    tried: dict[str, Any] | None = None) -> dict:
+        """One of the review's writes on the instance, with its audit entry: ``told`` — what of the answer the audit keeps,
+        ``tried`` — of a refusal. 409 — a turn or another review runs; 422 — what the server refuses with its line."""
+        def refuse(status: int, result: str, line: str) -> HTTPException:
+            record(entry, inst.name, "facts", result, tried)
+            return HTTPException(status_code=status, detail=redact_logs(line))
+
+        answer = owner_api.post(inst, path, asked)
+        if answer.body is not None:
+            record(entry, inst.name, "facts", "done", told(answer.body))
+            return scrub({"instance": inst.name} | answer.body)
+        if answer.status == 0:
+            if not rd.server_token(inst):
+                raise refuse(502, "refused: no server.token", answer.why)
+            raise refuse(502, "failed: no answer, it may be done", f"{inst.name} didn't answer — look at the review before trying again")
+        line = answer.detail or answer.why
+        if answer.status == 409:
+            raise refuse(409, f"refused: {line}", f"{inst.name} is busy — a turn is running; try again" if line == "busy" else line)
+        if answer.old or line == "no such action":  # a server before v5.11 takes the start for a correction's name
+            raise refuse(502, "refused: its server is older than v5.11", f"{inst.name}'s server is older than v5.11")
+        if answer.status in (400, 404, 422):
+            raise refuse(422, f"refused: {line}", line)
+        raise refuse(502, f"failed: {line}", f"{inst.name}: {line}")
+
+    @app.get("/api/agents/{agent}/{instance}/facts/review", dependencies=guarded)
+    def agent_review(agent: str, instance: str) -> dict:
+        """The review of the facts as the server has it (``GET /v1/facts/review``): its state, the proposal, what a new one
+        would cost, the last applied one."""
+        return owner_page(agent, instance, "/v1/facts/review", [])
+
+    @app.post("/api/agents/{agent}/{instance}/facts/review", dependencies=guarded)
+    def agent_review_start(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """Start a review: **several paid calls** on the instance's Anthropic key."""
+        inst = review_asked(agent, instance, "facts review started", "a review of the facts", payload)
+
+        def told(view: dict) -> dict:
+            review = view.get("review") or {}
+            return {k: review.get(k) for k in ("model", "facts", "calls")} | {"estimate": f"${review.get('estimate') or 0:.2f}"}
+
+        return review_done(inst, "facts review started", "/v1/facts/review", {}, told)
+
+    @app.post("/api/agents/{agent}/{instance}/facts/review/apply", dependencies=guarded)
+    def agent_review_apply(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """Apply what is ticked: ``{id, drop, core, confirm}`` → ``{instance, obsolete, core, skipped, counts}``."""
+        inst = review_asked(agent, instance, "facts review applied", "applying a review of the facts", payload)
+        asked = {k: payload[k] for k in ("id", "drop", "core") if payload.get(k) is not None}
+        tried = {f"ticked {k}": len(asked[k]) for k in ("drop", "core") if isinstance(asked.get(k), list)}
+
+        def told(done: dict) -> dict:
+            core = done.get("core")
+            return ({"obsolete": done.get("obsolete"), "core": "as it was" if core is None else core}
+                    | ({"skipped": len(done["skipped"])} if done.get("skipped") else {}))
+
+        return review_done(inst, "facts review applied", "/v1/facts/review/apply", asked, told, tried)
+
+    @app.post("/api/agents/{agent}/{instance}/facts/review/undo", dependencies=guarded)
+    def agent_review_undo(agent: str, instance: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
+        """Take the last applied review back: ``{confirm}`` → ``{instance, restored, skipped, counts}``."""
+        inst = review_asked(agent, instance, "facts review undone", "undoing a review of the facts", payload)
+        return review_done(inst, "facts review undone", "/v1/facts/review/undo", {},
+                           lambda done: {"restored": done.get("restored")} | ({"skipped": len(done["skipped"])} if done.get("skipped") else {}))
+
     @app.post("/api/agents/{agent}/{instance}/facts/{action}", dependencies=guarded)
     def agent_fact_edit(agent: str, instance: str, action: str, payload: dict = Body(default={})) -> dict:  # noqa: B008
         """One correction (``POST /v1/facts/<action>``: ``add`` / ``correct`` / ``obsolete`` / ``restore`` / ``pin`` /

@@ -232,6 +232,18 @@ def remember(repo, session_id: str) -> None:
     repo.set_facts_digest(FactsDigest("owner", "чай; дощ; кіт; ніч", 5, at(days=3)))
 
 
+def her_review(home: Path, repo):
+    """v5.11 (LUMI-394): the review of the five facts by a model with a script: one duplicate, one outdated, a core fact it
+    would let go, and a new core of two."""
+    from core.facts_review import FactsReview
+    from tests._review_world import ReviewModel
+
+    judged = {"duplicates": [{"n": 3, "keep": 2, "why": "says the same"}, {"n": 1, "keep": 5, "why": "a habit too"}],
+              "outdated": [{"n": 4, "newer": 5, "why": "walks by day now"}, {"n": 99, "newer": 5}], "irrelevant": []}
+    return FactsReview(repo, "owner", path=home / "facts-review" / "owner.json", model="claude-opus-5-6", core_max=2,
+                       clock=lambda: NOW, make_llm=lambda: ReviewModel(judged, {"core": [5, 2]}))
+
+
 def her_room(home: Path):
     """v5.8: the Agora room she keeps digests of — one running digest of three lines (three voices) and a day's gist."""
     from core.clock import fixed_clock
@@ -353,6 +365,7 @@ def lili_server(root: Path, name: str, turns: list[dict] | None = None, *, mood:
     remember(repo, session.id)
     her_things(root, name, home, repo)
     core.attach_space(her_room(home))
+    core.facts_review = her_review(home, repo)
     return TestClient(server_app(core, token=SECRETS[name]["server.token"], env=name, version="5.9.0",
                                  thumbs_dir=home / "thumbs", actions_log=home / "actions.jsonl"))
 

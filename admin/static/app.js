@@ -5047,27 +5047,255 @@ function factsFrame() {
   const search = el("input", { class: "input", lang: "uk", maxlength: "200", value: fcv.q, placeholder: t("facts.search"), "aria-label": t("facts.searchLabel"),
                                oninput: (ev) => typeFacts(ev.target.value) });
   const counted = el("span", { class: "fc-count", role: "status" });
-  const again = el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"), onclick: () => loadFacts() },
+  const again = el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t("history.again"), title: t("history.again"), onclick: () => { loadFacts(); loadReview(); } },
                    icon("arrows-clockwise", 13));
+  const review = el("button", { class: "btn btn-secondary", type: "button", hidden: "", title: t("facts.review.hint"), "data-key": "review", onclick: startReview }, icon("sparkle", 13), t("facts.review.button"));
   const add = el("button", { class: "btn btn-primary", type: "button", "data-key": "add", onclick: () => openFact(null) }, icon("plus", 13), t("facts.add"));
   const head = el("div", { class: "fc-row fc-head", hidden: "" }, el("span", {}), ["fact", "confidence", "when"].map((k) => el("span", {}, t(`facts.head.${k}`))), el("span", {}));
   const list = el("div", { class: "fc-list" }, loadingState(t("nav.views.facts"), fcv.instance));
   const pane = el("div", { class: "sm-pane" }, head, list);
   fcv.ui = { filters, box, search, counted, add, head, list, pane };
+  rev.ui = { button: review, bars: el("div", { class: "rv-bars", hidden: "" }), prop: el("div", { class: "rv", hidden: "" }), pane };
   $("#facts").replaceChildren(el("div", { class: "tk-bar" },
     el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("facts.filter") }, filters.map((r, i) =>
       el("label", { class: "seg-opt" }, r, t(`facts.filters.${["all", "core", "obsolete"][i]}`)))),
     el("label", { class: "fc-check" }, box, t("facts.showObsolete")),
     el("div", { class: "log-search tk-search fc-search" }, icon("magnifying-glass", 14), search), counted,
-    el("div", { class: "tk-jump" }, again, add)), pane);
+    el("div", { class: "tk-jump" }, again, review, add)), rev.ui.bars, rev.ui.prop, pane);
   drawFactsBar();
 }
 
 async function renderFacts() {
   clearTimeout(fcv.timer);
   Object.assign(fcv, { instance: state.instance, items: [], next: null, counts: null, phase: "loading", acting: new Set() });
+  if (rev.instance !== state.instance) Object.assign(rev, { instance: state.instance, id: null, busy: "" });
+  Object.assign(rev, { view: null, open: false, note: "", lost: "", drawn: "" });
   factsFrame();
-  await loadFacts();
+  await Promise.all([loadFacts(), loadReview()]);
+}
+
+// --- the review of the facts (v5.11 LUMI-394) ---------------------------------------------------------------------------------
+// Claude reads every fact and proposes what is obsolete and a new identity core (/api/agents/<agent>/<instance>/facts/review);
+// the server runs it and keeps the proposal, this page asks how it goes. A line under the toolbar says so. The proposal takes
+// the list's place, a tick box on every line: Apply sends what is ticked, nothing else. A core fact proposed to go is the
+// owner's call — never ticked beforehand —, a fact pinned by hand stays in the core. A refusal leaves the ticks as they are.
+const REVIEW_POLL_MS = 4000;
+const REVIEW_PART = 100;  // the lines of a list drawn at once
+const REVIEW_LISTS = ["calls", "duplicates", "outdated", "irrelevant"];
+const rev = { instance: null, seq: 0, view: null, lost: "", id: null, drop: new Set(), core: new Set(), shown: {}, open: false, busy: "", note: "",
+              drawn: "", timer: null, ui: null };
+
+const reviewHere = (name) => rev.instance === name && name === state.instance && state.view === "facts";
+const reviewAt = (iso) => whenShort(iso, isoLocal(Date.now()).slice(0, 10));  // "14:05" today, "12-24 14:05" before it
+const reviewAbout = (x) => `$${x.toFixed(2)}`;  // an estimate, in cents
+const reviewProposal = () => rev.view.review.proposal;
+const reviewCore = () => reviewProposal().core.filter((x) => !x.pinned && rev.core.has(x.n) && !rev.drop.has(x.n)).map((x) => x.n);
+
+async function loadReview() {
+  clearTimeout(rev.timer);
+  rev.seq += 1;
+  const got = await askHer(rev, "facts/review");
+  if (got.stop || !reviewHere(rev.instance)) return;
+  rev.lost = got.error || "";
+  if (got.page) takeReview(got.page); else drawReview();
+  if (rev.view && rev.view.state === "running") rev.timer = setTimeout(() => { if (reviewHere(rev.instance)) loadReview(); }, REVIEW_POLL_MS);
+}
+
+function takeReview(view) {
+  const review = view.review, ran = rev.view && rev.view.state === "running";
+  rev.view = view;
+  if (review && review.proposal && review.id !== rev.id) {  // another proposal: what it ticks itself
+    const p = review.proposal;
+    Object.assign(rev, { id: review.id, note: "", shown: {}, drop: new Set(REVIEW_LISTS.slice(1).flatMap((k) => p[k].map((x) => x.n))),
+                         core: new Set(p.core.map((x) => x.n)) });
+  }
+  if (view.state !== "ready") rev.open = false;
+  if (ran && view.state === "ready") showToast(t("facts.review.readyToast"));
+  if (ran && view.state === "failed") showToast(t("facts.review.failedToast"), "bad");
+  drawReview();
+}
+
+function reviewLines() {  // what stands under the toolbar: the review that runs, waits or failed, and the last applied one
+  const v = rev.view, r = v && v.review, line = (tone, ic, ...rest) => el("div", { class: `rv-line ${tone}` }, icon(ic, 15, ic === "circle-notch" ? "spin" : ""), ...rest);
+  const act = (key, label, onclick, cls = "btn-secondary") => el("button", { class: `btn ${cls}`, type: "button", "data-key": key, disabled: rev.busy ? "" : null, onclick }, label);
+  if (!v) return [];
+  const spent = r && t("facts.review.spent", { cost: usd(r.usage.cost) }), out = [];
+  if (v.state === "running") {
+    out.push(line("", "circle-notch", el("span", {}, [t("facts.review.running", { model: r.model, n: count(r.facts), at: reviewAt(r.started) }),
+      t("facts.review.progress", { done: r.done, calls: r.calls }), spent, rev.lost ? t("facts.review.lost") : ""].filter(Boolean).join(" · "))));
+  } else if (v.state === "ready" && !rev.open) {
+    const p = r.proposal, gone = REVIEW_LISTS.slice(1).reduce((n, k) => n + p[k].length, 0);
+    out.push(line("on", "sparkle", el("span", {}, [t("facts.review.ready", { at: reviewAt(r.finished) }), t("facts.review.readyGone", { n: count(gone) }),
+      p.calls.length ? t("facts.review.readyCalls", { n: count(p.calls.length) }) : "", p.core.length ? t("facts.review.readyCore", { n: count(p.core.length) }) : "", spent].filter(Boolean).join(" · ")),
+      act("review-open", t("facts.review.look"), () => { rev.open = true; drawReview(); rev.ui.prop.scrollTop = 0; focusReview("review-back"); }, "btn-primary")));
+  } else if (v.state === "failed") {
+    out.push(line("bad", "warning-circle", el("span", {}, `${t("facts.review.failed", { at: reviewAt(r.finished || r.started), why: r.error })} · ${spent}`)));
+  }
+  if (v.last && !rev.open && v.state !== "running") {
+    const l = v.last, stayed = l.skipped.length;
+    out.push(line("", "check-circle", el("span", {}, [t("facts.review.applied", { at: reviewAt(l.ts) }), plural("facts.review.appliedGone", l.obsolete, { n: count(l.obsolete) }),
+      l.core == null ? t("facts.review.coreStays") : t("facts.review.appliedCore", { n: count(l.core) })].join(" · ")),
+      stayed ? el("details", {}, el("summary", {}, plural("facts.review.skipped", stayed, { n: count(stayed) })), l.skipped.map((x) => el("div", { lang: "uk" }, x))) : "",
+      act("review-undo", t("facts.review.undo"), undoReview)));
+  }
+  if (rev.note && !rev.open) out.push(line("bad", "warning-circle", el("span", { role: "alert" }, rev.note)));
+  return out;
+}
+
+function focusReview(key) {
+  const on = [...$("#facts").querySelectorAll("[data-key]")].find((n) => n.dataset.key === key);
+  if (on) on.focus({ preventScroll: true });
+}
+
+function drawReview() {
+  if (!rev.ui || !reviewHere(rev.instance)) return;
+  const { button, bars, prop, pane } = rev.ui, v = rev.view;
+  button.hidden = !v || (v.next && !v.next.facts);
+  button.disabled = !!rev.busy || !v || v.state === "running";
+  const now = JSON.stringify([v && { ...v, review: v.review && { ...v.review, proposal: null } }, rev.open, rev.busy, rev.note, rev.lost]);
+  if (now !== rev.drawn) keepFocus(bars, () => bars.replaceChildren(...reviewLines()));  // the same words aren't said twice
+  rev.drawn = now;
+  bars.hidden = !bars.children.length;
+  const fresh = rev.open && prop.hidden;
+  prop.hidden = !rev.open;
+  pane.hidden = rev.open;
+  if (!rev.open) prop.replaceChildren(); else if (fresh) drawProposal(); else syncProposal();
+}
+
+// One line of the proposal: its tick box, the fact, the one that stays in its place, the reason in the model's words.
+function proposalLine(x, box) {
+  return el("label", { class: "rv-row" }, box, el("span", { class: "rv-fact" },
+    el("span", {}, el("span", { class: "t", lang: "uk" }, x.text), x.pinned ? [" ", el("span", { class: "rv-tag" }, icon("push-pin-fill", 12), t("facts.review.pinned"))] : "",
+      x.held === false ? [" ", el("span", { class: "rv-tag new" }, t("facts.review.new"))] : ""),
+    x.other ? el("span", { class: "rv-other" }, t(`facts.review.${(x.kind || x.list) === "outdated" ? "newer" : "stays"}`), " ", el("span", { lang: "uk" }, `«${x.other.text}»`)) : "",
+    x.why || x.kind ? el("span", { class: "rv-why" }, [x.kind ? t(`facts.review.kind.${x.kind}`) : "", x.why].filter(Boolean).join(" — ")) : ""));
+}
+
+function proposalBox(set, n, label) {
+  return el("input", { type: "checkbox", checked: set.has(n) ? "" : null, "aria-label": label, onchange: (ev) => {
+    if (ev.target.checked) set.add(n); else set.delete(n);
+    syncProposal();
+  } });
+}
+
+function proposalSection(key, items, set) {  // a list with its tick box for all of it, drawn in parts
+  const boxes = rev.ui.boxes[key] = new Map(), rows = el("div", { class: "rv-rows" });
+  const all = el("input", { type: "checkbox", "aria-label": t("facts.review.all", { list: t(`facts.review.lists.${key}`) }), onchange: (ev) => {
+    items.filter((x) => !(key === "core" && x.pinned)).forEach((x) => (ev.target.checked ? set.add(x.n) : set.delete(x.n)));
+    syncProposal();
+  } });
+  const ticked = el("span", { class: "n" }), draw = () => {
+    const upto = rev.shown[key] || REVIEW_PART, left = items.length - upto;
+    items.slice(boxes.size, upto).forEach((x) => {
+      const box = proposalBox(set, x.n, x.text);
+      boxes.set(x.n, box);
+      rows.append(proposalLine({ ...x, list: key }, box));
+    });
+    more.hidden = left <= 0;
+    more.replaceChildren(t("facts.review.more", { n: count(Math.min(left, REVIEW_PART)), left: count(left) }));
+  };
+  const more = el("button", { class: "btn btn-secondary tk-more", type: "button", onclick: () => { rev.shown[key] = (rev.shown[key] || REVIEW_PART) + REVIEW_PART; draw(); syncProposal(); } });
+  draw();
+  rev.ui.heads[key] = { all, ticked, items, set };
+  return el("section", { class: `rv-sec ${key}`, "aria-label": t(`facts.review.lists.${key}`) },
+    el("div", { class: "rv-head" }, all, el("h3", {}, t(`facts.review.lists.${key}`)), ticked), el("p", { class: "note" }, t(`facts.review.about.${key}`)), rows, more);
+}
+
+function drawProposal() {
+  const r = rev.view.review, p = r.proposal, ui = rev.ui;
+  Object.assign(ui, { boxes: {}, heads: {}, leaves: el("section", { class: "rv-sec leaves" }), sum: el("span", { class: "rv-sum", role: "status" }),
+                      told: el("span", { class: "rv-told", role: "alert" }), apply: el("button", { class: "btn btn-primary", type: "button", onclick: applyReview }, t("facts.review.apply")) });
+  const sections = REVIEW_LISTS.filter((k) => p[k].length).map((k) => proposalSection(k, p[k], rev.drop));
+  const facts = [t("facts.review.of", { at: reviewAt(r.finished), model: r.model, n: count(r.facts) }), t("facts.review.cost", { cost: usd(r.usage.cost), estimate: reviewAbout(r.estimate) }),
+                 r.ignored ? plural("facts.review.ignored", r.ignored, { n: count(r.ignored) }) : ""].filter(Boolean).join(" · ");
+  ui.prop.replaceChildren(el("div", { class: "rv-top" },
+    el("button", { class: "btn btn-secondary", type: "button", "data-key": "review-back", onclick: closeProposal }, icon("arrow-left", 13), t("facts.review.back")), el("span", { class: "dim" }, facts)),
+    ...(sections.length ? sections : [el("p", { class: "note" }, t("facts.review.nothing"))]),
+    ...(p.core.length ? [proposalSection("core", p.core, rev.core), ui.leaves] : [el("p", { class: "note" }, t("facts.review.noCore"))]),
+    el("div", { class: "rv-foot" }, ui.apply, el("div", { class: "rv-says" }, ui.sum, ui.told)));
+  syncProposal();
+}
+
+function reviewSum() {  // what Apply does with what is ticked
+  const chosen = reviewCore().length, core = chosen && chosen + reviewProposal().core.filter((x) => x.pinned).length;
+  return [plural("facts.review.willGo", rev.drop.size, { n: count(rev.drop.size) }), core ? t("facts.review.willCore", { n: count(core) }) : t("facts.review.coreStays")].join(" · ");
+}
+
+function syncProposal() {  // what is ticked, on the boxes and in the words; the lines themselves stay, with the place read
+  const ui = rev.ui, p = reviewProposal(), chosen = reviewCore(), held = !!p.core.length;
+  for (const [key, h] of Object.entries(ui.heads)) {
+    const mine = h.items.filter((x) => !(key === "core" && x.pinned)), gone = (x) => key === "core" && rev.drop.has(x.n), on = mine.filter((x) => h.set.has(x.n) && !gone(x)).length;
+    Object.assign(h.all, { checked: !!on && on === mine.length, indeterminate: !!on && on < mine.length, disabled: !!rev.busy || !mine.length });
+    h.ticked.replaceChildren(t("facts.review.ticked", { n: count(on), all: count(mine.length) }));
+    for (const x of h.items) {
+      const box = ui.boxes[key].get(x.n), locked = key === "core" && x.pinned;
+      if (box) Object.assign(box, { checked: locked || (h.set.has(x.n) && !gone(x)), disabled: !!rev.busy || locked || gone(x) });
+    }
+  }
+  if (held) {
+    const kept = new Set([...chosen, ...p.core.filter((x) => x.pinned).map((x) => x.n)]);
+    const out = chosen.length ? [...p.leaves, ...p.core.filter((x) => x.held && !kept.has(x.n))].filter((x) => !rev.drop.has(x.n)) : [];
+    ui.leaves.hidden = !out.length;
+    ui.leaves.replaceChildren(el("div", { class: "rv-head" }, el("h3", {}, t("facts.review.lists.leaves")), el("span", { class: "n" }, count(out.length))),
+      el("p", { class: "note" }, t("facts.review.about.leaves")), ...out.map((x) => el("div", { class: "rv-row" }, el("span", {}), el("span", { class: "rv-fact" }, el("span", { class: "t", lang: "uk" }, x.text)))));
+  }
+  ui.sum.replaceChildren(reviewSum());
+  ui.told.replaceChildren(rev.note);
+  ui.apply.disabled = !!rev.busy || (!rev.drop.size && !chosen.length);
+  ui.apply.replaceChildren(t(rev.busy === "apply" ? "facts.review.applying" : "facts.review.apply"));
+}
+
+function closeProposal() {
+  Object.assign(rev, { open: false, note: "" });
+  drawReview();
+  focusReview("review-open");
+}
+
+async function reviewWrite(busy, path, body, done) {  // one write: its refusal said where it was asked, the ticks as they were
+  const name = rev.instance;
+  Object.assign(rev, { busy, note: "" });
+  drawReview();
+  try {
+    const answer = await sendFact(name, path, body);
+    if (rev.instance === name) rev.busy = "";
+    showToast(done(answer));
+    if (reviewHere(name)) { await Promise.all([loadReview(), busy === "start" ? null : loadFacts()]); return true; }
+  } catch (e) {
+    if (rev.instance === name) rev.busy = "";
+    if (e.message === "401") return false;
+    if (reviewHere(name)) { rev.note = e.status === 409 && busy !== "start" ? t("facts.refused") : e.message; drawReview(); } else showToast(e.message, "bad");
+  }
+  return false;
+}
+
+async function startReview() {
+  const name = rev.instance, next = rev.view && rev.view.next;
+  if (rev.busy || !next) return;
+  const body = el("div", {}, el("p", {}, t("facts.review.startBody", { model: next.model, n: count(next.facts), calls: next.calls })), el("p", {}, t("facts.review.startCost", { cost: reviewAbout(next.cost) })),
+                  el("p", {}, t("facts.review.startAfter")), rev.view.state === "ready" ? el("p", {}, t("facts.review.startReplaces")) : "");
+  const confirm = await askConfirm(name, t("facts.review.startTitle", { instance: name }), { always: true, body, action: t("facts.review.start") });
+  if (reviewHere(name)) focusReview("review");
+  if (confirm === null || !reviewHere(name) || rev.busy) return;
+  await reviewWrite("start", "review", { confirm }, () => t("facts.review.started"));
+}
+
+async function applyReview() {
+  const name = rev.instance, id = rev.id, core = reviewCore();
+  if (rev.busy) return;
+  const confirm = await askConfirm(name, t("facts.review.applyTitle", { instance: name }), {
+    body: el("div", {}, el("p", {}, reviewSum()), el("p", {}, t("facts.review.applyBody"))), action: t("facts.review.apply") });  // prod alone asks
+  if (reviewHere(name) && rev.open) rev.ui.apply.focus({ preventScroll: true });
+  if (confirm === null || !reviewHere(name) || rev.busy || rev.id !== id) return;
+  if (await reviewWrite("apply", "review/apply", { id, drop: [...rev.drop], ...(core.length ? { core } : {}), confirm }, () => t("facts.review.appliedToast"))) focusReview("review-undo");
+}
+
+async function undoReview() {
+  const name = rev.instance;
+  if (rev.busy) return;
+  const confirm = await askConfirm(name, t("facts.review.undoTitle"), { always: true, body: t("facts.review.undoBody"), action: t("facts.review.undo") });
+  if (reviewHere(name)) focusReview("review-undo");
+  if (confirm === null || !reviewHere(name) || rev.busy) return;
+  if (await reviewWrite("undo", "review/undo", { confirm }, (done) => (done.skipped.length ? plural("facts.review.undoneBut", done.skipped.length, { n: count(done.skipped.length) }) : t("facts.review.undone")))) focusReview(rev.view.state === "ready" ? "review-open" : "review");
 }
 
 // --- her: what the four views of v5.9 share -----------------------------------------------------------------------------------

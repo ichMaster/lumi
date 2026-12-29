@@ -4,6 +4,7 @@ behind it: what the page asks, what it draws, what a correction does."""
 from __future__ import annotations
 
 import json
+import re
 import socket
 import threading
 import time
@@ -61,12 +62,13 @@ def _memory_eval(tmp_path, view, body, extra=""):
     section = js[js.index("// --- the Summaries view (v5.8"):js.index("// --- the Schedule view")]
     for name in ("SUM_PAUSE_MS", "FACT_PAUSE_MS"):
         section = section.replace(f"const {name} = 350;", f"const {name} = 5;")
+    section = section.replace("const REVIEW_POLL_MS = 4000;", "const REVIEW_POLL_MS = 5;")
     with _panel(tmp_path) as (base, servers):
         script = (FAKE_DOM + LOG_DOM + (STATIC / "icons.js").read_text(encoding="utf-8")
                   + f"\nconst STRINGS = {json.dumps(_strings())};\nconst BASE = {json.dumps(base)};\n"
                   + f"const state = {{ view: {json.dumps(view)}, instance: 'prod', agent: 'lili', token: {json.dumps(ADMIN_TOKEN)},"
                   + " instances: ['prod', 'dev'] };\n" + """
-const SECTION = new N("section"), DIALOGS = new N("dialogs"), APP = new N("app"), calls = [], toasts = [], scrolls = [], asked = [];
+const SECTION = new N("section"), DIALOGS = new N("dialogs"), APP = new N("app"), calls = [], toasts = [], scrolls = [], asked = [], polls = [];
 const $ = (sel) => (sel === `#${state.view}` ? SECTION : sel === "#dialog-root" ? DIALOGS : sel === "#app" ? APP : null);
 document.addEventListener = (k, f) => { document.on = { ...document.on, [k]: f }; };
 document.removeEventListener = (k) => { delete document.on[k]; };
@@ -85,6 +87,7 @@ const fetch = async (path, o = {}) => {
   try { return await answer(path, o); } finally { flying -= 1; }
 };
 let answer = async (path, o) => {
+  if (!o.method && path.endsWith("/facts/review")) { polls.push(path.split("/lili/")[1]); if (GATE) await GATE; return over(BASE + path, o); }  // v5.11
   calls.push([o.method || "GET", decodeURIComponent(path.replace(/\\+/g, " ")).split("/lili/")[1], ...(typeof o.body === "string" ? [JSON.parse(o.body)] : [])]);
   if (GATE) await GATE;
   if (o.method && BUSY > 0) { BUSY -= 1; return refused(409, "prod is busy — a turn is running; try again"); }
@@ -503,3 +506,162 @@ def test_the_list_is_read_again_when_a_change_moves_what_belongs_in_it(tmp_path)
     assert got["left"] == [["любить дощ"], "0 matches"] and got["back"] == "1 match"
     assert got["other"] == ["любить дощ"] and got["match"] == [["гуляє під дощ ем", "любить дощ"], "2 matches"]
     assert got["line"] == [["п'є чай, не каву"], []]
+
+
+# --- v5.11 LUMI-394: the review of the facts ----------------------------------------------------------------------------------
+REVIEW = FACTS + """
+  const lines = () => texts("rv-line"), sec = (key) => all(rev.ui.prop).find((n) => n.className === `rv-sec ${key}`);
+  const facts = (key) => byClass("rv-row", sec(key)).map((r) => [words(byClass("t", r)[0]), (all(r).find((n) => n.tag === "input") || {}).checked]);
+  const boxOf = (key, text) => all(byClass("rv-row", sec(key)).find((r) => words(byClass("t", r)[0]) === text)).find((n) => n.tag === "input");
+  const tick = (box, on) => { box.checked = on; box.on.change({ target: box }); };
+  const answerProd = (text) => { const input = all(DIALOGS).find((n) => n.tag === "input"); input.value = text; input.on.input({}); };
+  const sure = async (press, action) => { const done = press(); await until(() => DIALOGS.children.length); const asked = words(DIALOGS); answerProd("prod"); button(action, DIALOGS).on.click(); await done; return asked; };
+  const reviewed = async () => { rev.ui.button.on.click(); await until(() => DIALOGS.children.length); answerProd("prod"); button("Start the review", DIALOGS).on.click(); await until(() => rev.view.state === "ready"); await quiet(); };
+"""
+
+
+def _review_eval(tmp_path, body):
+    return _memory_eval(tmp_path, "facts", REVIEW + body, extra="async " + _whole("askConfirm") + _whole("confirmDialog"))
+
+
+def test_a_review_is_started_with_its_cost_shown_and_its_proposal_waits(tmp_path):
+    got, _ = _review_eval(tmp_path, """
+  await renderFacts();
+  Object.assign(out, { button: [rev.ui.button.hidden, words(rev.ui.button)], none: rev.ui.bars.hidden });
+  rev.ui.button.on.click(); await until(() => DIALOGS.children.length);
+  out.dialog = words(DIALOGS); button("Cancel", DIALOGS).on.click(); await quiet(); out.cancelled = calls.filter((c) => c[0] === "POST").length;
+  await reviewed();
+  Object.assign(out, { posts: calls.filter((c) => c[0] === "POST"), toasts: toasts.map((x) => x[0]), line: lines(), again: rev.ui.button.disabled, listed: rows().length });
+""")
+    assert got["button"] == [False, "Review"] and got["none"] is True and got["cancelled"] == 0
+    assert "claude-opus-5-6 reads all 5 current facts in 2 calls" in got["dialog"] and "about $0." in got["dialog"]
+    assert "Nothing changes until you apply" in got["dialog"] and "is replaced" not in got["dialog"]
+    assert got["posts"] == [["POST", "prod/facts/review", {"confirm": "prod"}]]
+    assert got["toasts"][0] == "The review has started" and got["again"] is False and got["listed"] == 5
+    [line] = got["line"]
+    assert line.startswith("A proposal waits since ") and "2 to mark obsolete · 1 for you to decide · a new core of 2 · $" in line
+
+
+def test_the_proposal_has_its_lists_with_the_core_facts_never_ticked(tmp_path):
+    got, _ = _review_eval(tmp_path, """
+  await renderFacts(); await reviewed();
+  button("Look at it").on.click();
+  Object.assign(out, { hidden: [rev.ui.pane.hidden, rev.ui.prop.hidden, rev.ui.bars.hidden], calls: facts("calls"), duplicates: facts("duplicates"), outdated: facts("outdated"),
+    core: facts("core"), leaves: facts("leaves").map((x) => x[0]), others: texts("rv-other"), why: texts("rv-why"), sum: texts("rv-sum")[0], top: texts("rv-top")[0], none: !sec("irrelevant") });
+  tick(boxOf("calls", "п'є чай, не каву"), true); out.called = [texts("rv-sum")[0], facts("leaves").length];
+  tick(boxOf("core", "любить дощ"), false); out.fewer = [texts("rv-sum")[0], facts("leaves").map((x) => x[0])];
+  tick(boxOf("core", "ходить пішки"), false); out.stays = [texts("rv-sum")[0], sec("leaves").hidden, rev.ui.apply.disabled];
+  for (const key of ["duplicates", "outdated", "calls"]) tick(rev.ui.heads[key].all, false);
+  out.nothing = [texts("rv-sum")[0], rev.ui.apply.disabled];
+  tick(rev.ui.heads.core.all, true); out.all = [facts("core").map((x) => x[1]), rev.ui.heads.core.all.checked, texts("rv-sum")[0]];
+  button("Back to the facts").on.click(); out.back = [rev.ui.pane.hidden, rev.ui.prop.hidden, lines().length, document.activeElement.dataset.key];
+  button("Look at it").on.click(); out.kept = facts("duplicates");
+""")
+    assert got["hidden"] == [True, False, True] and got["none"] is True
+    assert got["calls"] == [["п'є чай, не каву", False]]
+    assert got["duplicates"] == [["живе з котом", True]] and got["outdated"] == [["працює вночі", True]]
+    assert got["core"] == [["ходить пішки", True], ["любить дощ", True]] and got["leaves"] == ["п'є чай, не каву"]
+    assert got["others"] == ["Stays: «ходить пішки»", "Stays: «любить дощ»", "Newer: «ходить пішки»"]
+    assert got["why"] == ["a duplicate — a habit too", "says the same", "walks by day now"]
+    assert got["sum"] == "2 facts become obsolete · 2 in the core" and "1 line of its answer" in got["top"]
+    assert got["called"] == ["3 facts become obsolete · 2 in the core", 0]
+    assert got["fewer"] == ["3 facts become obsolete · 1 in the core", ["любить дощ"]]
+    assert got["stays"] == ["3 facts become obsolete · the core stays as it is", True, False]
+    assert got["nothing"] == ["0 facts become obsolete · the core stays as it is", True]
+    assert got["all"] == [[True, True], True, "0 facts become obsolete · 2 in the core"]
+    assert got["back"] == [False, True, 1, "review-open"] and got["kept"] == [["живе з котом", False]]  # the ticks stay
+
+
+def test_what_is_ticked_is_what_is_applied_and_an_undo_gives_it_back(tmp_path):
+    got, servers = _review_eval(tmp_path, """
+  await renderFacts(); await reviewed(); button("Look at it").on.click();
+  tick(boxOf("outdated", "працює вночі"), false); tick(boxOf("calls", "п'є чай, не каву"), true);
+  const cancelled = rev.ui.apply.on.click(); await until(() => DIALOGS.children.length); button("Cancel", DIALOGS).on.click(); await cancelled;
+  out.cancelled = [calls.filter((c) => c[0] === "POST").length, document.activeElement === rev.ui.apply, facts("calls")];
+  BUSY = 1; out.applies = await sure(() => rev.ui.apply.on.click(), "Apply");
+  Object.assign(out, { refused: [texts("rv-told")[0], facts("outdated"), facts("calls"), rev.ui.apply.disabled] });
+  await sure(() => rev.ui.apply.on.click(), "Apply"); await quiet();
+  Object.assign(out, { posts: calls.filter((c) => c[0] === "POST").slice(1), rows: rows().map((r) => r[0]), pinned: byClass("fc-row core").length, line: lines(), hidden: rev.ui.prop.hidden, focus: document.activeElement.dataset.key });
+  await setFacts({ show: "core" }); out.core = rows().map((r) => r[0]);
+  await setFacts({ show: "all" });
+  button("Undo").on.click(); await until(() => DIALOGS.children.length); out.asks = words(DIALOGS); answerProd("prod"); button("Undo", DIALOGS).on.click(); await until(() => rev.view.state === "ready"); await quiet();
+  Object.assign(out, { back: rows().map((r) => r[0]), toast: toasts.at(-1), after: lines(), last: calls.filter((c) => c[0] === "POST").at(-1) });
+""")
+    assert got["refused"] == ["Refused — she is in the middle of a turn. Try again in a moment.", [["працює вночі", False]],
+                              [["п'є чай, не каву", True]], False]
+    assert got["cancelled"] == [1, True, [["п'є чай, не каву", True]]]  # the start alone; the ticks stay
+    assert "Apply the review on prod" in got["applies"] and "2 facts become obsolete · 2 in the core" in got["applies"]
+    first, second = got["posts"]
+    assert first == second and first[1] == "prod/facts/review/apply"
+    assert {k: v for k, v in first[2].items() if k != "id"} == {"drop": [3, 1], "core": [5, 2], "confirm": "prod"} and first[2]["id"]
+    assert got["rows"] == ["ходить пішки", "працює вночі", "любить дощ"] and got["core"] == ["ходить пішки", "любить дощ"]
+    assert got["hidden"] is True and got["focus"] == "review-undo"
+    [line] = got["line"]
+    assert line.startswith("Last review applied ") and "2 marked obsolete · 2 in the core" in line
+    assert "as it was before" in got["asks"] and "Type prod to confirm" in got["asks"]
+    assert got["last"][1:] == ["prod/facts/review/undo", {"confirm": "prod"}] and len(got["back"]) == 5
+    assert got["toast"][0] == "Undone: the facts are as they were before the review"
+    assert len(got["after"]) == 1 and got["after"][0].startswith("A proposal waits")
+    assert [f.fact for f in servers.apps["prod"].app.state.service.core._repo.facts("owner") if f.core] == [
+        "п'є чай, не каву", "любить дощ", "живе з котом"]
+
+
+VIEW = """
+  const fact = (n) => ({ n, text: `факт ${n}`, why: "same", other: { n: 999, text: "той, що лишається" } });
+  const view = (more, review) => ({ state: "ready", next: { model: "m", facts: 9, calls: 2, cost: 1.5, core_size: 50 }, last: null, ...more,
+    review: { id: "r1", started: "2026-11-10T15:00:00+02:00", finished: "2026-11-10T15:04:00+02:00", model: "m", facts: 9, calls: 2, done: 2, estimate: 1.5, error: null, ignored: 0,
+      usage: { input: 0, output: 0, cache_read: 0, cache_write: 0, ms: 0, cost: 1.25 }, proposal: { duplicates: [], outdated: [], irrelevant: [], calls: [], core: [], leaves: [] }, ...review } });
+"""
+
+
+def test_a_long_list_is_drawn_in_parts_and_all_of_it_is_ticked(tmp_path):
+    got, _ = _review_eval(tmp_path, VIEW + """
+  await renderFacts();
+  const p = { duplicates: Array.from({ length: 230 }, (_, i) => fact(i + 1)), outdated: [], irrelevant: [], calls: [], leaves: [],
+              core: [{ n: 300, text: "закріплений", pinned: true, held: true }, { n: 301, text: "новий", pinned: false, held: false }] };
+  takeReview(view({}, { proposal: p })); rev.open = true; drawReview();
+  const drawn = () => byClass("rv-row", sec("duplicates")).length;
+  Object.assign(out, { first: drawn(), more: words(button("Show", sec("duplicates"))), head: texts("n", sec("duplicates")), core: facts("core"), tags: texts("rv-tag"), locked: boxOf("core", "закріплений").disabled });
+  tick(rev.ui.heads.duplicates.all, false); out.off = rev.drop.size; tick(rev.ui.heads.duplicates.all, true); out.on = rev.drop.size;
+  tick(boxOf("duplicates", "факт 5"), false); out.part = [rev.ui.heads.duplicates.all.checked, rev.ui.heads.duplicates.all.indeterminate];
+  const top = byClass("rv-row", sec("duplicates"))[0]; button("Show", sec("duplicates")).on.click(); out.second = [drawn(), byClass("rv-row", sec("duplicates"))[0] === top];
+  button("Show", sec("duplicates")).on.click(); out.third = [drawn(), button("Show", sec("duplicates")).hidden];
+  tick(boxOf("core", "новий"), false); out.sum = texts("rv-sum")[0];
+""")
+    assert (got["first"], got["more"], got["head"]) == (100, "Show 100 more of 130", ["230 of 230 ticked"])
+    assert got["core"] == [["закріплений", True], ["новий", True]] and got["tags"] == ["pinned by you", "new in her prompt"]
+    assert got["locked"] is True and (got["off"], got["on"], got["part"]) == (0, 230, [False, True])
+    assert got["second"] == [200, True] and got["third"] == [230, True]
+    assert got["sum"] == "229 facts become obsolete · the core stays as it is"  # the pinned one alone is no new core
+
+
+def test_the_line_says_how_a_review_goes_and_why_it_failed(tmp_path):
+    got, _ = _review_eval(tmp_path, VIEW + """
+  await renderFacts();
+  const shown = (more, review) => { takeReview(view(more, review)); return lines(); };
+  out.running = shown({ state: "running", next: null }, { done: 1, proposal: undefined }); out.off = rev.ui.button.disabled;
+  rev.lost = "unreachable"; drawReview(); out.lost = lines()[0].includes("asking again"); rev.lost = "";
+  out.failed = shown({ state: "failed" }, { error: "the answer of m was cut, twice", proposal: undefined });
+  Object.assign(out, { toast: toasts.at(-1), on: rev.ui.button.disabled });
+  out.applied = shown({ state: "applied", last: { ts: "2026-11-10T15:10:00+02:00", id: "r1", model: "m", obsolete: 1, core: null, skipped: ["любить чай"] } });
+  out.empty = shown({ state: "none", next: { model: "m", facts: 0, calls: 0, cost: 0 } }, {}).length; out.hidden = rev.ui.button.hidden;
+""")
+    at = r"(\d{4}-)?11-10 15:\d\d"  # the year only in another one
+    [running], [failed], [applied] = got["running"], got["failed"], got["applied"]
+    assert re.fullmatch(f"m is reading 9 facts since {at} · 1 of 2 calls done · \\$1.25 spent", running) and got["off"] is True
+    assert got["lost"] is True and got["toast"] == ["The review failed", "bad"] and got["on"] is False
+    assert re.fullmatch(f"The review of {at} failed: the answer of m was cut, twice. Nothing was changed · \\$1.25 spent", failed)
+    assert re.fullmatch(f"Last review applied {at} · 1 marked obsolete · the core stays as it is 1 had changed and stayed любить чай Undo", applied)
+    assert got["empty"] == 0 and got["hidden"] is True
+
+
+def test_an_older_server_shows_no_review_and_a_refused_start_says_why(tmp_path):
+    got, _ = _review_eval(tmp_path, """
+  state.instance = "dev"; await renderFacts(); Object.assign(out, { old: [rev.ui.button.hidden, rev.ui.bars.hidden], polls: [...polls] });
+  state.instance = "prod"; await renderFacts(); out.shown = rev.ui.button.hidden;
+  const real = answer; answer = async (path, o) => (o.method ? refused(422, "ANTHROPIC_API_KEY is not set") : real(path, o));
+  rev.ui.button.on.click(); await until(() => DIALOGS.children.length); answerProd("prod"); button("Start the review", DIALOGS).on.click(); await until(() => rev.note); await quiet();
+  Object.assign(out, { note: lines(), again: rev.ui.button.disabled });
+""")
+    assert got["old"] == [True, True] and got["polls"] == ["dev/facts/review"] and got["shown"] is False
+    assert got["note"] == ["ANTHROPIC_API_KEY is not set"] and got["again"] is False

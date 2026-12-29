@@ -145,6 +145,13 @@ CALLS = [
     ("GET", "/api/agents/lili/dev/summaries?tier=day&q=x", None), ("GET", "/api/agents/lili/prod/facts?show=core", None),
     ("GET", "/api/agents/lili/dev/facts", None),
     ("POST", "/api/agents/lili/dev/facts/correct", {"fact": "a", "text": SET_SECRET}),
+    # v5.11 (LUMI-394) — the review of the facts: its view, the paid start, the apply and the undo (an older server refuses)
+    ("GET", "/api/agents/lili/dev/facts/review", None), ("GET", "/api/agents/lili/prod/facts/review", None),
+    ("POST", "/api/agents/lili/dev/facts/review", {}), ("POST", "/api/agents/lili/prod/facts/review", {"confirm": SET_SECRET}),
+    ("POST", "/api/agents/lili/dev/facts/review/apply", {"id": SET_SECRET, "drop": [1]}),
+    ("POST", "/api/agents/lili/dev/facts/review/undo", {}),
+    ("POST", "/api/agents/lili/prod/facts/review/apply", {"id": "x", "drop": [1], "confirm": SET_SECRET}),
+    ("POST", "/api/agents/lili/prod/facts/review/undo", {"confirm": SET_SECRET}),
     # v5.9 (LUMI-383) — her thoughts, pictures, journal and files, read-only
     ("GET", "/api/agents/lili/dev/thoughts?kind=think&spoken=true", None), ("GET", "/api/agents/lili/dev/images?trash=true", None),
     ("GET", "/api/agents/lili/dev/images", None), ("GET", "/api/agents/lili/dev/journal", None),
@@ -212,8 +219,8 @@ def test_1_every_api_route_needs_the_token(world):
                  "/api/agents/{agent}/{instance}/schedule/{name}/run": "/api/agents/lili/dev/schedule/catchup/run",
                  "/api/agents/{agent}/{instance}/texts": "/api/agents/lili/dev/texts",
                  **{f"/api/agents/{{agent}}/{{instance}}/{x}": f"/api/agents/lili/dev/{x}"
-                    for x in ("prompt", "state", "history", "thumb", "summaries", "facts", "thoughts", "images", "journal",
-                              "files", "files/text", "files/raw", "files/upload", "files/download")},
+                    for x in ("prompt", "state", "history", "thumb", "summaries", "facts", "facts/review", "facts/review/apply",
+                              "facts/review/undo", "thoughts", "images", "journal", "files", "files/text", "files/raw", "files/upload", "files/download")},
                  "/api/agents/{agent}/{instance}/files/{action}": "/api/agents/lili/dev/files/rename",
                  "/api/agents/{agent}/{instance}/journal/{date}": "/api/agents/lili/dev/journal/2026-12-01",
                  "/api/agents/{agent}/{instance}/facts/{action}": "/api/agents/lili/dev/facts/correct",
@@ -449,11 +456,11 @@ def test_8_v5_2_no_health_run_sample_or_get_route_calls_the_probe_or_posts_to_a_
     assert servers.posts == []
     assert not [u for u in servers.urls if "/v1/probe" in u]
     # only the reads: the two of v2.10, v5.5's models and schedule views, v5.6's prompt, v5.7's day, conversation and
-    # thumbnail, v5.8's summaries and facts, v5.9's thoughts, pictures, journal and files, v5.10's download — each a GET that
+    # thumbnail, v5.8's summaries and facts, v5.11's review of them, v5.9's thoughts, pictures, journal and files, v5.10's download — each a GET that
     # never takes the turn lock and calls no model
     assert {u.rsplit("/v1/", 1)[1].split("?")[0] for u in servers.urls} == {"health", "state", "models", "schedule", "prompt",
                                                                             "today", "history", "images/thumb", "summaries",
-                                                                            "facts", "thoughts", "images", "journal",
+                                                                            "facts", "facts/review", "thoughts", "images", "journal",
                                                                             "journal/2026-12-01", "files", "files/text",
                                                                             "files/raw", "files/download"}
     assert [u for u in servers.urls if u.endswith("/v1/prompt")]
