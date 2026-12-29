@@ -306,7 +306,9 @@ def test_v5_1_a_schedule_or_models_save_on_prod_keeps_the_typed_prod():
     js = _js()
     apply = _fn(js, "applySection")
     assert "await askConfirm(name," in apply and "always" not in apply  # prod → the typed "prod"; dev → no dialog
-    assert "typed: false" not in js  # no write skips the typed step on prod
+    # no write skips the typed step on prod, but one: a file's move to the trash and back, asked as the window asks (v5.10)
+    move = js[js.index("const moveFile = "):js.index("const downloadFile = ")]
+    assert js.count("typed: false") == 1 == move.count("typed: false")
 
 
 def test_v5_1_every_configuration_string_comes_from_strings_json():
@@ -942,7 +944,7 @@ N.prototype.append = function (...c) {
 };
 N.prototype.replaceChildren = function (...c) { this.children = []; this.append(...c); };
 N.prototype.replaceWith = function (x) { const p = this.parent, i = p.children.indexOf(this); p.children[i] = x; x.parent = p; };
-Object.defineProperty(N.prototype, "classList", { get() { const self = this; return { toggle(c, on) {
+Object.defineProperty(N.prototype, "classList", { get() { const self = this; return { add(c) { this.toggle(c, true); }, toggle(c, on) {
   const s = new Set(self.className.split(" ").filter(Boolean)); if (on) s.add(c); else s.delete(c);
   self.className = [...s].join(" "); } }; } });
 N.prototype.querySelectorAll = function (sel) {

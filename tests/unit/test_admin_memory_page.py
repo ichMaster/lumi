@@ -72,7 +72,7 @@ document.addEventListener = (k, f) => { document.on = { ...document.on, [k]: f }
 document.removeEventListener = (k) => { delete document.on[k]; };
 const pad2 = (n) => String(n).padStart(2, "0"), clock = (d) => d.toTimeString().slice(0, 8);
 const count = (n) => n == null ? "—" : String(n), agentName = () => "Lili", logout = () => { if (dialogClose) dialogClose(); }, retryNow = () => {};
-const showToast = (m, tone) => toasts.push(tone ? [m, tone] : [m]), loadingState = () => el("div", { class: "state-loading" });
+const showToast = (m, tone, stays) => toasts.push([m, tone, stays].filter((x) => x !== undefined)), loadingState = () => el("div", { class: "state-loading" });
 let LIMIT = 0, GATE = null, BUSY = 0, LOST = false, dialogOpen = false, dialogClose = null;
 const refused = (status, detail) => ({ ok: false, status, json: async () => ({ detail }) });
 const over = async (...asked) => {  // an answer is here when its body is: on Linux it comes well after the headers
@@ -85,7 +85,7 @@ const fetch = async (path, o = {}) => {
   try { return await answer(path, o); } finally { flying -= 1; }
 };
 let answer = async (path, o) => {
-  calls.push([o.method || "GET", decodeURIComponent(path.replace(/\\+/g, " ")).split("/lili/")[1], ...(o.body ? [JSON.parse(o.body)] : [])]);
+  calls.push([o.method || "GET", decodeURIComponent(path.replace(/\\+/g, " ")).split("/lili/")[1], ...(typeof o.body === "string" ? [JSON.parse(o.body)] : [])]);
   if (GATE) await GATE;
   if (o.method && BUSY > 0) { BUSY -= 1; return refused(409, "prod is busy — a turn is running; try again"); }
   if (o.method && LOST) { await over(BASE + path, o); return refused(502, "prod didn't answer — look at the list before trying again"); }

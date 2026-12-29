@@ -37,6 +37,11 @@ N.prototype.remove = function () { const p = this.parent; if (p) p.children.spli
 const blobs = [], revoked = [], live = () => blobs.filter((b) => !revoked.includes(b.url)).length;
 URL.createObjectURL = (b) => { blobs.push({ url: `blob:${blobs.length}`, ...b }); return blobs.at(-1).url; };
 URL.revokeObjectURL = (url) => revoked.push(url);
+const saved = [], dialogs = [];  // the files given to the browser to save; the questions asked before an action
+document.body = new N("body"); N.prototype.click = function () { if (this.tag === "a") saved.push([this.attrs.download, blobs.find((b) => b.url === this.attrs.href).size]); };
+N.prototype.setSelectionRange = function (a, b) { this.selected = [a, b]; };
+let CONFIRM = undefined;  // null: Cancel
+const confirmDialog = async (o) => { dialogs.push([o.instance, o.title, o.body, o.action, o.typed]); return CONFIRM; };
 const key = async (k, more = {}) => { const ev = { key: k, preventDefault() { ev.kept = true; }, stopPropagation() {}, ...more }; if (document.on && document.on.keydown) document.on.keydown(ev); await quiet(); return !!ev.kept; };
 """)
     return _memory_eval(world, view, body, extra)[0]
@@ -460,6 +465,145 @@ def test_v5_9_review_the_focus_stays_where_the_owner_is(tmp_path):
   await press(button("Load earlier")); out.end = [!!button("Load earlier"), document.activeElement === tile("june.png")];
 """)
     assert got["end"] == [False, True]
+
+
+# --- v5.10 LUMI-389: the window's actions in the Files view -------------------------------------------------------------
+
+
+ACTIONS = FILES + """
+  const item = (name) => byClass("fl-item").find((i) => i.row && i.row.attrs.title === name), acts = (name) => byClass("fl-acts", item(name))[0].children.map((b) => b.attrs["aria-label"]);
+  const act = (name, label) => press(byClass("fl-acts", item(name))[0].children.find((b) => b.attrs.title === label)), names = () => fileRows().map((r) => r.attrs.title);
+  const field = () => byClass("fl-name")[0] && all(byClass("fl-name")[0]).find((x) => x.tag === "input"), focused = () => (document.activeElement ? document.activeElement.dataset.key : null);
+  const type = async (value, k = "Enter") => { const i = field(); if (value !== null) i.value = value; const ev = { key: k, target: i, preventDefault() {}, stopPropagation() { ev.held = true; } }; i.on.keydown(ev); await quiet(); return ev.held; };
+  const file = (name, text) => Object.assign(new Blob([text]), { name }), send = async (...files) => { flv.ui.chosen.files = files; flv.ui.chosen.on.change(); await quiet(); };
+  const held = async (f, meanwhile = async () => {}) => { let open; GATE = new Promise((r) => { open = r; }); const going = f(); await wait(); await meanwhile(); GATE = null; open(); await going; await quiet(); };
+"""
+NAME = """дощ #1 100% "так" & 'ні'.md"""
+
+
+def test_v5_10_files_are_uploaded_one_by_one_into_the_open_folder(tmp_path):
+    import json
+
+    got = _her_eval(tmp_path, "files", ACTIONS + f"""
+  const NAME = {json.dumps(NAME)};
+""" + """
+  const up = flv.ui.upload; out.button = [words(up), up.attrs.title, up.hidden]; up.on.click();
+  await press(row("notes")); n = calls.length; await send(file(NAME, "її")); out.one = [asks(), names().includes(NAME), focused(), toasts.pop(), flv.ui.chosen.value];
+  n = calls.length; await send(file(NAME, "ще"), file("a.exe", "\u0000MZ"), Object.defineProperty(file("big.png", "x"), "size", { value: 11 * 1024 * 1024 }), file("b.txt", "b"));
+  out.many = [asks(), names(), toasts.pop(), focused()];
+  let label = ""; n = calls.length; await held(() => send(file("c.md", "c"), file("d.md", "d")), async () => { label = [words(up), up.disabled]; flv.ui.chosen.files = [file("late.md", "x")]; flv.ui.chosen.on.change(); });
+  out.busy = [label, words(up), up.disabled, asks().filter((c) => c.includes("upload")).length, toasts.pop()];
+  await press(flv.ui.trash); out.trash = up.hidden; await showPlace({ dir: "nowhere", file: "" }); await quiet(); out.nowhere = up.hidden;
+""")
+    twin = NAME.replace(".md", " (2).md")
+    assert got["button"] == ["Upload", "Upload into top folder on prod", False]
+    assert got["one"] == [[f"prod/files/upload?path=notes&name={NAME}", "prod/files?path=notes"], True, f"notes/{NAME}", [f"Uploaded {NAME}.", "ok", False], ""]
+    asked, names, said, focus = got["many"]
+    assert [a for a in asked if "big.png" in a] == [] and len(asked) == 4 and asked[-1] == "prod/files?path=notes"  # too large: never sent
+    assert {NAME, twin, "b.txt"} <= set(names) and "a.exe" not in names and focus == f"notes/{twin}"
+    assert said == [f"Uploaded 2 files: {twin}, b.txt.\na.exe: not a picture or a text file: 'a.exe'\n"
+                    "big.png: larger than 10 MB, the largest file she takes", "bad", True]  # it stays until it is dismissed
+    assert got["busy"] == [["Uploading 1 of 2…", True], "Upload", False, 2, ["Uploaded 2 files: c.md, d.md.", "ok", False]]
+    assert got["trash"] is True and got["nowhere"] is True
+
+
+def test_v5_10_a_file_is_renamed_in_its_row(tmp_path):
+    import json
+
+    got = _her_eval(tmp_path, "files", ACTIONS + f"""
+  const NAME = {json.dumps(NAME)};
+""" + """
+  out.offered = [acts("notes"), acts("readme.txt"), acts(".trash")];
+  await openDir("notes"); await openFile("notes/birds.md"); await act("birds.md", "Rename"); out.field = [field().value, field().selected, field().attrs["aria-label"], document.activeElement === field(), !!item("birds.md")];
+  out.esc = [await type("x.md", "Escape"), !!field(), names(), focused()];
+  n = calls.length; await act("birds.md", "Rename"); await type(null); out.same = [asks(), !!field(), focused()];
+  await act("birds.md", "Rename"); await type("дощ.md"); out.taken = [texts("fl-bad")[0], field().value, document.activeElement === field(), toasts.length];
+  await type("a/b"); out.slash = texts("fl-bad")[0];
+  n = calls.length; const before = flv.ui.page; flv.ui.page.scrollTop = 40; await type(NAME); out.done = [calls.slice(n).map((c) => [c[1], c[2] || null]), !!field(), names(), focused(), toasts.pop()];
+  out.open = [rdv.path, texts("p")[0], hash(), trail.length, flv.ui.page.scrollTop, rows().find((r) => r[2] === "true")[0]];
+  await openDir(""); await act("notes", "Rename"); out.folder = field().selected; await type("нотатки"); out.follows = [rdv.path, hash(), texts("p")[0], names().includes("нотатки")];
+  await act("readme.txt", "Rename"); await openDir("art"); out.left = [!!field(), flv.naming];
+  LOST = true; await openDir(""); await act("readme.txt", "Rename"); await type("lost.txt"); LOST = false; out.lost = [toasts.pop(), !!field(), names().includes("lost.txt")];
+""")
+    assert got["offered"] == [["Rename: notes", "Move to trash: notes"], ["Rename: readme.txt", "Move to trash: readme.txt"], []]
+    assert got["field"] == ["birds.md", [0, 5], "New name of birds.md", True, False]
+    assert got["esc"] == [True, False, ["birds.md", "дощ.md"], "notes/birds.md"]
+    assert got["same"] == [[], False, "notes/birds.md"]
+    assert got["taken"] == ["'notes/дощ.md' already exists", "дощ.md", True, 0] and "one segment" in got["slash"]
+    asked, field, names, focus, said = got["done"]
+    assert asked[0] == ["prod/files/rename", {"path": "notes/birds.md", "name": NAME}] and len(asked) == 3
+    assert field is False and NAME in names and focus == f"notes/{NAME}" and said == [f"Renamed to {NAME}.", "ok", False]
+    assert got["open"][:2] == [f"notes/{NAME}", f"notes/{NAME}"] and got["open"][3:] == [3, 40, NAME]
+    assert "birds" not in got["open"][2]  # the address follows, without a step of its own
+    assert got["folder"] == [0, 5] and got["follows"][0] == f"нотатки/{NAME}" == got["follows"][2] and got["follows"][3] is True
+    assert got["left"] == [False, None]
+    assert "prod didn't answer" in got["lost"][0][0] and got["lost"][1:] == [False, True]  # the list says what became of it
+
+
+def test_v5_10_the_trash_asks_first_and_gives_back(tmp_path):
+    got = _her_eval(tmp_path, "files", ACTIONS + """
+  await openDir("notes"); await openFile("notes/birds.md"); n = calls.length;
+  CONFIRM = null; await act("birds.md", "Move to trash"); out.no = [asks(), dialogs.pop(), focused()]; CONFIRM = "prod";
+  await act("birds.md", "Move to trash"); out.moved = [calls.slice(n).map((c) => [c[1], c[2] || null]), names(), focused(), toasts.pop(), rdv.path, page(), hash()];
+  await openDir(""); await press(flv.ui.trash); const day = names().find((x) => x !== "2026-11-09"); out.days = acts(day);
+  await press(row(day)); out.offered = acts("birds.md"); dialogs.length = 0; await act("birds.md", "Restore"); out.back = [[...dialogs], toasts.pop(), names(), focused()];
+  await openDir("notes"); out.home = names();
+  await openDir(""); await openFile("notes/дощ.md"); await act("notes", "Move to trash"); out.folder = [rdv.path, names().includes("notes")];
+  await openDir(`.trash/${day}/notes`); out.inside = acts("дощ.md");
+  await openDir(`.trash/${day}`); await openFile(`.trash/${day}/notes/дощ.md`); await act("notes", "Restore"); out.follows = [rdv.path, texts("p")[0], names().length];
+  await openDir("notes"); await act("birds.md", "Move to trash"); await openDir(`.trash/${day}`); await openDir("notes"); await send(file("birds.md", "new")); await openDir(`.trash/${day}`); toasts.length = 0;
+  await act("birds.md", "Restore"); out.taken = [toasts.pop(), names(), focused()];
+""")
+    day = "2026-11-10"
+    asked, dialog, focus = got["no"]
+    assert asked == [] and focus == "trash-notes/birds.md"
+    assert dialog == ["prod", "Move notes/birds.md to the trash?", "It goes to .trash/ in her sandbox and can be restored from there.", "Move to trash", False]
+    asked, names, focus, said, opened, page, address = got["moved"]
+    assert asked == [["prod/files/trash", {"path": "notes/birds.md"}], ["prod/files?path=notes", None]]
+    assert names == ["дощ.md"] and focus == "notes/дощ.md" and said == ["Moved birds.md to the trash.", "ok", False]
+    assert (opened, page, address) == ("", "Choose a file to read it here.", "#/agent/lili/files?dir=notes")
+    assert got["days"] == [] and got["offered"] == ["Restore: birds.md"] and got["inside"] == []
+    dialogs, said, names, focus = got["back"]
+    assert dialogs == [["prod", f"Restore .trash/{day}/birds.md?", "It goes back to the folder it came from.", "Restore", False]]
+    assert said == ["Restored to notes/birds.md.", "ok", False] and names == [] and focus == f"crumb-.trash/{day}"
+    assert got["home"] == ["birds.md", "дощ.md"] and got["folder"] == ["", False]
+    assert got["follows"] == ["notes/дощ.md", "notes/дощ.md", 0]
+    assert got["taken"] == [["birds.md: 'notes/birds.md' is taken", "bad", False], ["birds.md"], f".trash/{day}/birds.md"]
+
+
+def test_v5_10_an_action_belongs_to_the_instance_and_the_folder_it_was_asked_on(tmp_path):
+    got = _her_eval(tmp_path, "files", ACTIONS + """
+  const away = async () => { state.instance = "dev"; await Promise.race([renderFiles(), wait()]); }, home = async () => { state.instance = "prod"; await renderFiles(); await quiet(); };
+  await openDir("notes"); n = calls.length; await held(() => act("birds.md", "Move to trash"), away); out.trash = [toasts.pop(), asks(), texts("state-empty")[0]]; await home();
+  await openDir("notes"); await act("дощ.md", "Rename"); field().value = "злива.md"; await held(() => type(null), away); out.rename = [toasts.pop(), flv.dir, rdv.path]; await home();
+  await openDir("notes"); await act("злива.md", "Rename"); await held(() => type("plan/x"), away); out.refused = toasts.pop(); await home();
+  n = calls.length; await held(() => send(file("u.md", "u")), away); out.upload = [toasts.pop(), asks().filter((c) => c.startsWith("dev/files/"))]; await home();
+  await openDir("notes"); n = calls.length; await held(() => act("злива.md", "Move to trash"), async () => { openDir("art"); }); out.folder = [flv.dir, names(), asks().at(-1)];
+  await openDir("notes"); n = calls.length; const twice = item("злива.md"); out.gone = !!twice;
+  await openDir(""); n = calls.length; const b = byClass("fl-acts", item("readme.txt"))[0].children[1]; dialogs.length = 0; await held(async () => { b.on.click(); b.on.click(); }); out.once = [dialogs.length, asks().filter((c) => c.includes("trash")).length];
+""")
+    said, asked, dev = got["trash"]
+    assert said == ["prod · Moved birds.md to the trash.", "ok", False] and dev.startswith("dev’s server doesn’t serve this yet")
+    assert [a for a in asked if a.startswith("prod/")] == ["prod/files/trash"]  # nothing of prod is read again under dev
+    assert got["rename"] == [["prod · Renamed to злива.md.", "ok", False], "", ""]
+    assert got["refused"][0].startswith("prod · злива.md: ") and got["refused"][1] == "bad"
+    assert got["upload"] == [["prod · Uploaded u.md.", "ok", False], []]
+    assert got["folder"][0] == "art" and got["folder"][2] == "prod/files?path=art" and got["gone"] is False
+    assert got["once"] == [1, 1]
+
+
+def test_v5_10_a_file_is_saved_whatever_its_kind(tmp_path):
+    got = _her_eval(tmp_path, "files", ACTIONS + """
+  const get = () => button("Download", flv.ui.page); out.none = !!get();
+  await openFile("notes/дощ.md"); n = calls.length; await press(get()); out.note = [asks(), saved.pop(), toasts.pop(), get().disabled];
+  await openEntry({ name: "a.bin", kind: "file", type: "other" }); await quiet(); out.other = !!get(); await press(get()); out.missing = [saved.length, toasts.pop()];
+  await openFile("notes/none.md"); await quiet(); out.error = !!get();
+  await openFile("readme.txt"); n = calls.length; const b = get(); await held(async () => { b.on.click(); b.on.click(); }); out.once = [asks().length, saved.length];
+""")
+    assert got["none"] is False and got["error"] is False and got["other"] is True
+    assert got["note"][0] == ["prod/files/download?path=notes/дощ.md"] and got["note"][1][0] == "дощ.md" and got["note"][1][1] > 20
+    assert got["note"][2:] == [["Downloaded дощ.md.", "ok", False], False]
+    assert got["missing"] == [0, ["a.bin: no such file: 'a.bin'", "bad", False]] and got["once"] == [1, 1]
 
 
 def test_v5_9_review_a_large_picture_keeps_the_list_it_was_opened_from(tmp_path):

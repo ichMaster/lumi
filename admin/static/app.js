@@ -357,13 +357,13 @@ function confirmDialog({ instance, title, body = "", diff = [], action, typed = 
 
 function hideToast() { clearTimeout(toastTimer); $("#toast-root").replaceChildren(); }
 
-function showToast(message, tone = "ok") {  // "bad": a failure, with its own icon and color
+function showToast(message, tone = "ok", stays = false) {  // "bad": a failure, with its own icon and color; `stays`: until dismissed
   clearTimeout(toastTimer);
   $("#toast-root").replaceChildren(el("div", { class: `toast ${tone}`, role: "status" },
     icon(tone === "bad" ? "x-circle" : "check-circle-fill", 16),
     el("span", {}, message), el("button", { class: "btn btn-ghost", type: "button", "aria-label": t("common.dismiss"),
                                            onclick: hideToast }, icon("x", 14))));
-  toastTimer = setTimeout(hideToast, 4200);
+  if (!stays) toastTimer = setTimeout(hideToast, 4200);
 }
 
 // --- the frame: strip, rail, header ----------------------------------------------------------------------------
@@ -5618,14 +5618,110 @@ async function renderGallery() {
   await loadGallery();
 }
 
+// --- the actions on her files (v5.10 LUMI-389/390): the window's (v4.5), asked through the panel ------------------------------
+// Upload, download, rename, the move to the trash and back, for the Files view and an open picture. Her server decides (a taken
+// name, the caps, the sandbox) and its refusals are shown in its words. An action belongs to the instance it was asked on:
+// its answer names that instance when another one is on the screen by then.
+const UPLOAD_MAX = 10 * 1024 * 1024;  // the largest file her server takes
+const underWay = new Set();
+
+async function once(key, run) {  // a second press while the first is on its way does nothing (→ {})
+  if (underWay.has(key)) return {};
+  underWay.add(key);
+  try { return await run(); } finally { underWay.delete(key); }
+}
+
+function tellFiles(name, text, tone = "ok", stays = false) {
+  showToast(name === state.instance ? text : t("files.onInstance", { instance: name, text }), tone, stays);
+}
+
+async function sendFile(name, action, query, body) {  // → { done }, { error, lost } (lost: it may have been done), or {} on a sign-out
+  try {
+    return { done: await api(`/api/agents/${state.agent}/${name}/files/${action}${query}`, { method: "POST", body }) };
+  } catch (e) {
+    return e.message === "401" ? {} : { error: e.message, lost: !e.status || e.status === 502 };
+  }
+}
+
+const renameFile = (name, path, to) => once(`${name}|${path}`, async () => {
+  const got = await sendFile(name, "rename", "", JSON.stringify({ path, name: to }));
+  if (got.done) tellFiles(name, t("files.renamed", { name: nameOf(got.done.to) }));
+  return got;
+});
+
+const moveFile = (name, action, path) => once(`${name}|${path}`, async () => {  // "trash" or "restore", asked first in the window's words
+  const from = document.activeElement;
+  const ok = await confirmDialog({ instance: name, title: t(`files.${action}Title`, { path }), body: t(`files.${action}Body`),
+                                   action: t(action === "trash" ? "files.moveToTrash" : "files.restore"), typed: false });
+  if (ok === null) {
+    if (from) from.focus({ preventScroll: true });
+    return {};
+  }
+  const got = await sendFile(name, action, "", JSON.stringify({ path }));
+  if (got.done) tellFiles(name, t(`files.${action}Done`, { name: nameOf(path), path: got.done.to }));
+  if (got.error) tellFiles(name, t("files.refused", { name: nameOf(path), reason: got.error }), "bad");
+  return got;
+});
+
+const downloadFile = (name, path, button) => once(`get|${name}|${path}`, async () => {  // fetched with the token, saved as a blob
+  button.disabled = true;
+  try {
+    const r = await fetch(`/api/agents/${state.agent}/${name}/files/download?path=${encodeURIComponent(path)}`, { headers: { Authorization: `Bearer ${state.token}` } });
+    if (r.status === 401) { logout(t("signin.refused")); return; }
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+    const url = URL.createObjectURL(await r.blob()), a = el("a", { href: url, download: nameOf(path) });
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    tellFiles(name, t("files.downloaded", { name: nameOf(path) }));
+  } catch (e) {
+    tellFiles(name, t("files.refused", { name: nameOf(path), reason: e.message }), "bad");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function downloadButton(name, path) {
+  const b = el("button", { class: "btn btn-secondary", type: "button", "data-key": "download", onclick: () => downloadFile(name, path, b) }, icon("download-simple", 13), t("common.download"));
+  return b;
+}
+
+// A name changed in its place: the stem selected, Enter saves, Esc leaves it as it was. A refusal stays under it with what was
+// typed. `node` holds the field; `end(got)` is told what became of it ({}: left).
+function nameField({ instance, path, dir = false, end }) {
+  const name = nameOf(path), dot = dir ? -1 : name.lastIndexOf("."), said = el("p", { class: "fl-bad", role: "alert" });
+  const save = async () => {
+    if (input.readOnly) return;
+    if (input.value.trim() === name) { end({}); return; }
+    input.readOnly = true;
+    said.replaceChildren();
+    const got = await renameFile(instance, path, input.value);
+    input.readOnly = false;
+    if (got.error && !got.lost && input.isConnected) {
+      said.replaceChildren(got.error);
+      input.focus();
+    } else {
+      if (got.error) tellFiles(instance, t("files.refused", { name, reason: got.error }), "bad");
+      end(got);
+    }
+  };
+  const input = el("input", { class: "input", type: "text", autocomplete: "off", spellcheck: "false", "data-key": `name-${path}`, "aria-label": t("files.newName", { name }),
+                              onkeydown: (ev) => {
+                                const does = ev.isComposing ? null : { Enter: save, Escape: () => { if (!input.readOnly) end({}); } }[ev.key];
+                                if (does) { ev.preventDefault(); ev.stopPropagation(); does(); }
+                              } });
+  input.value = name;
+  return { path, input, node: el("div", { class: "fl-name" }, input, el("span", { class: "hint" }, t("files.nameKeys")), said),
+           start: () => { input.focus(); input.setSelectionRange(0, dot > 0 ? dot : name.length); } };
+}
+
 // --- the Files view (v5.9 LUMI-386, design/v5/handoff/prototype/Files.dc.html) ------------------------------------------------
 // Her sandbox on one instance: a folder (/api/agents/<agent>/<instance>/files) and beside it one text file in the reader
 // (…/files/text) — her markdown through /static/reader.js, or its raw lines. A link to her other file opens here, only
 // inside her sandbox; a picture opens large. What is open stands in the address (?dir=…&file=…), so the browser's Back and
-// Forward go through it. Read-only.
+// Forward go through it. v5.10 (LUMI-389): Upload into the open folder, and a row's rename, move to the trash and restore.
 const TRASH = ".trash";  // where the window's actions move a file (v4.5)
 const OUTLINE_FROM = 4;  // headings: a longer text lists its contents
-const flv = { instance: null, dir: "", listed: "", entries: [], truncated: false, missing: false, phase: "loading", error: "", seq: 0, ui: null };
+const flv = { instance: null, dir: "", listed: "", entries: [], truncated: false, missing: false, phase: "loading", error: "", seq: 0, ui: null, naming: null, sending: null };
 const rdv = { instance: null, path: "", doc: null, kind: "", raw: false, anchor: "", heads: [], phase: "none", error: "", seq: 0, pictures: pictureStore() };
 
 function parentOf(path) { return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : ""; }
@@ -5688,8 +5784,10 @@ function openFile(path, { kind = "", anchor = "" } = {}) {
 }
 
 function markOpen() {  // the open file's row
-  for (const n of flv.ui.rows.children) if (n.dataset.key) n.setAttribute("aria-current", String(n.dataset.key === rdv.path));
+  for (const n of fileRows()) n.setAttribute("aria-current", String(n.dataset.key === rdv.path));
 }
+
+function fileRows() { return [...flv.ui.rows.children].map((n) => n.row).filter(Boolean); }  // the entries' own buttons, without their actions
 
 function openEntry(e) {
   const path = inFolder(flv.listed, e.name);
@@ -5702,7 +5800,7 @@ function openPictures(path) {  // a picture of the folder listed goes with the f
   const here = flv.entries.filter((e) => e.type === "image").map((e) => ({ path: inFolder(flv.listed, e.name), size: e.size, modified: e.modified }));
   const items = here.some((x) => x.path === path) ? here : [{ path }], from = document.activeElement;
   openLightbox({ instance: flv.instance, items: () => items, at: items.findIndex((x) => x.path === path), total: items.length, later: null, thumb: null, since: null,
-                 back: (x) => (x.path === path && flv.ui.page.contains(from) ? from : [...flv.ui.rows.children].find((n) => n.dataset.key === x.path) || from) });
+                 back: (x) => (x.path === path && flv.ui.page.contains(from) ? from : fileRows().find((n) => n.dataset.key === x.path) || from) });
 }
 
 function jumpTo(slug) {
@@ -5718,12 +5816,96 @@ function fileHost() {
                       open: (path, isDir, anchor) => (isDir ? openDir(path) : PICTURE_EXT.test(path) ? openPictures(path) : openFile(path, { anchor: anchor || "" })) });
 }
 
+function rowActions(e, path) {  // what the window offers: nothing for the trash itself and its days, Restore for what was moved there
+  const parts = path.split("/"), act = (key, label, node, onclick) => el("button", { class: "btn btn-ghost", type: "button", "data-key": `${key}-${path}`, title: label, "aria-label": `${label}: ${e.name}`, onclick }, node);
+  if (parts[0] === TRASH) return parts.length === 3 ? [act("restore", t("files.restore"), t("files.restore"), () => moveEntry("restore", e, path))] : [];
+  return [act("rename", t("files.rename"), icon("pencil-simple", 14), () => startNaming(e, path)), act("trash", t("files.moveToTrash"), icon("trash", 14), () => moveEntry("trash", e, path))];
+}
+
 function folderRow(e) {
-  const dir = e.kind === "dir", path = inFolder(flv.listed, e.name);
-  const name = dir ? "folder-simple" : e.type === "image" ? "image" : e.type === "text" ? "file-text" : "file";
-  return el("button", { class: `fl-row ${dir ? "dir" : ""}`.trim(), type: "button", "data-key": path, "aria-current": String(path === rdv.path), title: e.name, onclick: () => openEntry(e) },
-    icon(name, 15), el("span", { class: "n" }, dir ? `${e.name}/` : e.name), el("span", { class: "s" }, dir ? (e.count == null ? "" : plural("files.items", e.count, { n: count(e.count) })) : fileSize(e.size)),
+  const dir = e.kind === "dir", path = inFolder(flv.listed, e.name), acts = rowActions(e, path);
+  const picture = icon(dir ? "folder-simple" : e.type === "image" ? "image" : e.type === "text" ? "file-text" : "file", 15);
+  if (flv.naming && flv.naming.path === path) return el("div", { class: "fl-item naming" }, picture, flv.naming.node);
+  const row = el("button", { class: `fl-row ${dir ? "dir" : ""}`.trim(), type: "button", "data-key": path, "aria-current": String(path === rdv.path), title: e.name, onclick: () => openEntry(e) },
+    picture, el("span", { class: "n" }, dir ? `${e.name}/` : e.name), el("span", { class: "s" }, dir ? (e.count == null ? "" : plural("files.items", e.count, { n: count(e.count) })) : fileSize(e.size)),
     el("span", { class: "m" }, minuteOf(e.modified)));
+  return Object.assign(el("div", { class: "fl-item" }, row, el("div", { class: "fl-acts" }, acts)), { row });
+}
+
+function startNaming(e, path) {
+  const name = flv.instance;
+  flv.naming = nameField({ instance: name, path, dir: e.kind === "dir", end: (got) => {
+    const mine = flv.naming && flv.naming.path === path && flv.instance === name;
+    if (mine) flv.naming = null;
+    if (got.done) return filesChanged(name, path, got.done.to, got.done.to);
+    if (got.lost) return rereadFolder(name, parentOf(path));
+    if (mine && filesShown(name)) { drawFolder(); focusRow(path); }
+    return null;
+  } });
+  drawFolder();
+  flv.naming.start();
+}
+
+async function moveEntry(action, e, path) {
+  const name = flv.instance, i = flv.entries.indexOf(e), next = flv.entries[i + 1] || flv.entries[i - 1], want = next ? inFolder(flv.listed, next.name) : "";
+  const got = await moveFile(name, action, path);
+  if (got.done) await filesChanged(name, path, got.done.to, want);
+  else if (got.lost) await rereadFolder(name, parentOf(path), path);
+  else if (got.error && filesShown(name)) focusRow(path);
+}
+
+function focusRow(path) {  // after an action: the entry, unless the owner is somewhere else by now
+  const on = document.activeElement, { rows, upload, crumbs } = flv.ui;
+  if (flv.naming || (on && on !== document.body && on !== upload && !rows.contains(on))) return;
+  const all = fileRows(), to = all.find((n) => n.dataset.key === path) || all[0] || [...crumbs.children].filter((n) => n.dataset.key).pop();
+  if (!to) return;
+  to.focus({ preventScroll: true });
+  to.scrollIntoView({ block: "nearest" });
+}
+
+function filesShown(name) { return flv.instance === name && name === state.instance && state.view === "files"; }
+
+async function rereadFolder(name, dir, want = "") {
+  if (filesShown(name) && flv.dir === dir) await loadFolder({ want });
+}
+
+// An entry stands at another path now: the open file and the open folder follow it (into the trash: they close), the address
+// too, and the list is read again.
+async function filesChanged(name, from, to, want) {
+  if (flv.instance !== name) return;
+  const file = rdv.path, dir = flv.dir, gone = to.split("/")[0] === TRASH, under = (p) => p === from || p.startsWith(`${from}/`);
+  if (under(file)) Object.assign(rdv, gone ? { path: "", kind: "", anchor: "" } : { path: to + file.slice(from.length) });
+  if (under(dir)) flv.dir = gone ? parentOf(from) : to + dir.slice(from.length);
+  if (!filesShown(name)) return;
+  history.replaceState({ on: name }, "", hashFor("files", "agent", state.agent) + filesQuery("files"));
+  await Promise.all([dir !== flv.dir || [parentOf(from), parentOf(to)].includes(dir) ? loadFolder({ want }) : null, file !== rdv.path ? loadFile({ keep: true }) : null]);
+}
+
+async function uploadFiles(files) {  // one at a time into the folder that is open now, then one message
+  const name = flv.instance, dir = flv.dir, landed = [], refused = [];
+  if (flv.sending || !files.length) return;
+  for (const [i, f] of files.entries()) {
+    flv.sending = { i: i + 1, n: files.length };
+    drawUpload();
+    const got = f.size > UPLOAD_MAX ? { error: t("files.tooLarge") } : await sendFile(name, "upload", `?${new URLSearchParams({ path: dir, name: f.name })}`, f);
+    if (got.done) landed.push(got.done.path);
+    else if (got.error) refused.push(t("files.refused", { name: f.name, reason: got.error }));
+    else break;  // signed out
+  }
+  flv.sending = null;
+  drawUpload();
+  if (!landed.length && !refused.length) return;
+  const done = landed.length ? [plural("files.uploaded", landed.length, { n: landed.length, names: landed.map(nameOf).join(", ") })] : [];
+  tellFiles(name, [...done, ...refused].join("\n"), refused.length ? "bad" : "ok", refused.length > 0);
+  await rereadFolder(name, dir, landed[0]);
+}
+
+function drawUpload() {  // offered where a file can land: a folder that is here, out of the trash
+  const { upload } = flv.ui, s = flv.sending;
+  upload.disabled = !!s;
+  upload.hidden = flv.dir.split("/")[0] === TRASH || ["old", "error"].includes(flv.phase);
+  upload.setAttribute("title", t("files.uploadTo", { folder: folderName(flv.dir), instance: flv.instance }));
+  upload.replaceChildren(icon("upload-simple", 13), s ? t("files.uploading", s) : t("files.upload"));
 }
 
 function drawPath() {
@@ -5734,14 +5916,15 @@ function drawPath() {
   const files = flv.entries.filter((e) => e.kind !== "dir");
   sum.replaceChildren(flv.phase !== "ok" ? "" : [plural("files.items", flv.entries.length, { n: count(flv.entries.length) }), files.length ? fileSize(files.reduce((n, e) => n + e.size, 0)) : ""].filter(Boolean).join(" · "));
   trash.setAttribute("aria-pressed", String(parts[0] === TRASH));
+  drawUpload();
 }
 
 function drawFolder() {
   if (!flv.ui || state.view !== "files" || flv.instance !== state.instance) return;
-  const { rows, side, crumbs } = flv.ui, keyed = (root) => [...root.children].filter((n) => n.dataset.key);
+  const { rows, crumbs } = flv.ui;
   rows.removeAttribute("aria-busy");
   drawPath();
-  const show = (...nodes) => keepFocus(rows, () => rows.replaceChildren(...nodes), () => keyed(rows)[0] || keyed(crumbs).pop());
+  const show = (...nodes) => keepFocus(rows, () => rows.replaceChildren(...nodes), () => fileRows()[0] || [...crumbs.children].filter((n) => n.dataset.key).pop());
   const say = (name, title, sub) => show(emptyState(name, title, sub));
   if (flv.phase === "old") { show(herOld("folder-simple", flv.instance)); return; }
   if (flv.phase === "error") {
@@ -5752,12 +5935,12 @@ function drawFolder() {
   if (!flv.entries.length) { say("folder-simple", t("files.empty"), t("files.emptySub")); return; }
   show(el("div", { class: "fl-head", "aria-hidden": "true" }, el("span", {}), ["name", "size", "modified"].map((k) => el("span", { class: k[0] }, t(`files.${k}`)))),
     ...flv.entries.map(folderRow), ...(flv.truncated ? [el("p", { class: "note" }, t("files.truncated", { n: count(flv.entries.length) }))] : []));
-  side.scrollTop = 0;
 }
 
-async function loadFolder() {
+async function loadFolder({ want = null } = {}) {  // `want`: after an action, the entry that takes the focus; the list keeps its place
   flv.seq += 1;
   flv.phase = "loading";
+  if (flv.naming && parentOf(flv.naming.path) !== flv.dir) flv.naming = null;
   flv.ui.rows.setAttribute("aria-busy", "true");
   drawPath();
   const got = await askHer(flv, "files", new URLSearchParams({ path: flv.dir }));
@@ -5765,6 +5948,7 @@ async function loadFolder() {
   const page = got.page || { entries: [], truncated: false };
   Object.assign(flv, { listed: flv.dir, entries: page.entries, truncated: page.truncated, missing: got.status === 404, phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
   drawFolder();
+  if (want === null) flv.ui.side.scrollTop = 0; else if (filesShown(flv.instance)) focusRow(want);
 }
 
 function rawText(text) {  // the lines as they are, with their numbers
@@ -5791,20 +5975,21 @@ function drawFile() {
   if (rdv.phase === "none") { page.replaceChildren(el("p", { class: "note" }, t("files.choose"))); return; }
   const mode = (raw) => el("label", { class: "seg-opt" }, el("input", { type: "radio", name: "file-mode", checked: rdv.raw === raw ? "" : null, "data-key": `raw-${raw}`, onchange: () => { rdv.raw = raw; if (rdv.phase !== "loading") drawFile(); } }), t(raw ? "files.raw" : "files.formatted"));
   const head = el("div", { class: "fl-title" }, el("span", { class: "p" }, rdv.path), doc ? el("span", { class: "s" }, fileSize(doc.size)) : "",
-    doc && doc.type === "markdown" ? el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("files.mode") }, mode(false), mode(true)) : "");
+    el("div", { class: "fl-tools" }, doc && doc.type === "markdown" ? el("div", { class: "seg log-seg", role: "radiogroup", "aria-label": t("files.mode") }, mode(false), mode(true)) : "",
+      rdv.phase === "error" ? "" : downloadButton(rdv.instance, rdv.path)));
   const body = rdv.phase === "other" ? [emptyState("file", t("files.notShown"), t("files.notShownSub"))]
     : rdv.phase === "error" ? [errorState(nameOf(rdv.path), rdv.error)] : fileBody(doc);
   keepFocus(page, () => page.replaceChildren(el("article", { class: "fl-file" }, head,
     doc && doc.cut ? el("p", { class: "fl-cut" }, t("files.cut", { size: fileSize(doc.size) })) : "", ...body)));
 }
 
-async function loadFile({ pressed = false } = {}) {
+async function loadFile({ pressed = false, keep = false } = {}) {  // `keep`: the same text under a new path, the reader stays where it is
   rdv.seq += 1;
   rdv.instance = state.instance;
   const { page, side } = flv.ui, draw = (patch) => {
     Object.assign(rdv, { doc: null, error: "" }, patch);
     drawFile();
-    page.scrollTop = 0;
+    if (!keep) page.scrollTop = 0;
     if (pressed && page.offsetTop > side.offsetTop) page.scrollIntoView({ block: "start" });  // a narrow window: the reader is under the list
   };
   if (!rdv.path) { draw({ phase: "none" }); return; }
@@ -5822,14 +6007,16 @@ async function loadFile({ pressed = false } = {}) {
 function filesFrame() {
   const crumbs = el("nav", { class: "fl-path", "aria-label": t("files.path") }), sum = el("span", { class: "th-total", role: "status" });
   const trash = el("button", { class: "btn btn-secondary fl-trash", type: "button", onclick: () => openDir(flv.dir.split("/")[0] === TRASH ? "" : TRASH) }, icon("trash", 13), t("files.trash"));
+  const chosen = el("input", { type: "file", multiple: "", hidden: "", "aria-hidden": "true", onchange: () => { const files = [...chosen.files]; chosen.value = ""; uploadFiles(files); } });
+  const upload = el("button", { class: "btn btn-primary fl-up", type: "button", onclick: () => chosen.click() });
   const rows = el("div", { class: "fl-rows" }, loadingState(t("nav.views.files"), flv.instance)), side = el("div", { class: "fl-side" }, rows), page = el("div", { class: "fl-page" });
-  flv.ui = { crumbs, sum, trash, rows, side, page };
-  $("#files").replaceChildren(el("div", { class: "tk-bar" }, crumbs, sum, el("div", { class: "tk-jump" }, trash, againButton(() => Promise.all([loadFolder(), loadFile()])))), el("div", { class: "fl" }, side, page));
+  flv.ui = { crumbs, sum, trash, upload, chosen, rows, side, page };
+  $("#files").replaceChildren(el("div", { class: "tk-bar" }, crumbs, sum, el("div", { class: "tk-jump" }, trash, upload, chosen, againButton(() => Promise.all([loadFolder(), loadFile()])))), el("div", { class: "fl" }, side, page));
 }
 
 async function renderFiles() {
   if (flv.instance && flv.instance !== state.instance) {  // the other instance has files of its own
-    Object.assign(flv, { dir: "" });
+    Object.assign(flv, { dir: "", naming: null });
     Object.assign(rdv, { path: "", kind: "", anchor: "" });
     history.replaceState({ on: state.instance }, "", hashFor("files", "agent", state.agent));
   }
