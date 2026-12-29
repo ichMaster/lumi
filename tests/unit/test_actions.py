@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -60,6 +61,14 @@ def test_names_are_trimmed_and_capped_keeping_the_extension():
     assert clean_name("  мій кіт.png ") == "мій кіт.png"
     long = clean_name("я" * 300 + ".png")
     assert len(long) == actions.NAME_MAX and long.endswith(".png")
+
+
+def test_v5_10_review_a_name_from_a_mac_is_stored_as_she_writes_it(tmp_path):
+    root, name = _sandbox(tmp_path), "мій йогурт.md"
+    apart = unicodedata.normalize("NFD", name)  # «й» as two characters, as macOS may keep it
+    assert apart != name and upload(root, "notes", apart, b"1")["path"] == f"notes/{name}"
+    assert upload(root, "notes", name, b"2")["path"] == "notes/мій йогурт (2).md"  # the same name to the eye
+    assert rename(root, "notes/ideas.md", unicodedata.normalize("NFD", "її думки.md"))["to"] == "notes/її думки.md"
 
 
 def test_a_taken_name_gets_the_next_number(tmp_path):

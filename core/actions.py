@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import unicodedata
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
@@ -50,10 +51,10 @@ class Conflict(BrowseError):
 
 def clean_name(name: object) -> str:
     """A file or folder name the owner gave, made safe: one path segment, no leading dot, no control characters, at
-    most :data:`NAME_MAX` characters (the extension kept). Anything that can't be made one is :class:`BadPath`."""
+    most :data:`NAME_MAX` characters (the extension kept), its letters composed (NFC). Anything that can't be made one is :class:`BadPath`."""
     if not isinstance(name, str):
         raise BadPath("a name is required")
-    clean = name.strip()
+    clean = unicodedata.normalize("NFC", name.strip())  # a Mac may keep «й» as two characters; she writes one
     if not clean or clean in (".", "..") or clean.startswith("."):
         raise BadPath("a name can't be empty or start with a dot")
     if "/" in clean or "\\" in clean or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
