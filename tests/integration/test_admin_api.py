@@ -652,20 +652,21 @@ def test_v5_3_the_download_is_the_filtered_lines(world, tmp_path):
                                    "    KeyError: 'kettle'"]
 
 
-def test_v5_3_the_live_tail_sends_a_line_written_after_it_opened(world, tmp_path):
-    import threading
-    import time
+def test_v5_3_the_live_tail_sends_a_line_written_after_it_opened(world, tmp_path, monkeypatch):
+    from admin import logs as lg
 
     client, *_ = world
-    log = tmp_path / "dev" / "data" / "lumi.log"
+    log, poll, wrote = tmp_path / "dev" / "data" / "lumi.log", lg.Follower.poll, []
 
-    def write_later():
-        time.sleep(0.15)
-        with log.open("a", encoding="utf-8") as fh:
-            fh.write(f"2026-11-10 15:00:05 ERROR lumi.brain: a fresh kettle {SECRETS['dev']['server.token']}\n")
-            fh.write("2026-11-10 15:00:06 INFO lumi.brain: quiet\n")
+    def written_first(self, **kw):  # the stream is open and hasn't read yet: no pause to get wrong on a busy computer
+        if not wrote:
+            wrote.append(True)
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write(f"2026-11-10 15:00:05 ERROR lumi.brain: a fresh kettle {SECRETS['dev']['server.token']}\n")
+                fh.write("2026-11-10 15:00:06 INFO lumi.brain: quiet\n")
+        return poll(self, **kw)
 
-    threading.Thread(target=write_later).start()
+    monkeypatch.setattr(lg.Follower, "poll", written_first)
     r = client.get("/api/logs/stream?src=dev-lumi&level=ERROR", headers=AUTH)
     assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
     events = [line for line in r.text.splitlines() if line.startswith("data: ")]
