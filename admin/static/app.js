@@ -5156,10 +5156,10 @@ function drawReview() {
   if (now !== rev.drawn) keepFocus(bars, () => bars.replaceChildren(...reviewLines()));  // the same words aren't said twice
   rev.drawn = now;
   bars.hidden = !bars.children.length;
-  const fresh = rev.open && prop.hidden;
+  const fresh = rev.open && (prop.hidden || rev.ui.drawn !== rev.id);  // another proposal took its place: its own lines, not the old ones
   prop.hidden = !rev.open;
   pane.hidden = rev.open;
-  if (!rev.open) prop.replaceChildren(); else if (fresh) drawProposal(); else syncProposal();
+  if (!rev.open) prop.replaceChildren(); else if (fresh) keepFocus(prop, drawProposal); else syncProposal();
 }
 
 // One line of the proposal: its tick box, the fact, the one that stays in its place, the reason in the model's words.
@@ -5203,7 +5203,7 @@ function proposalSection(key, items, set) {  // a list with its tick box for all
 
 function drawProposal() {
   const r = rev.view.review, p = r.proposal, ui = rev.ui;
-  Object.assign(ui, { boxes: {}, heads: {}, leaves: el("section", { class: "rv-sec leaves" }), sum: el("span", { class: "rv-sum", role: "status" }),
+  Object.assign(ui, { drawn: rev.id, boxes: {}, heads: {}, leaves: el("section", { class: "rv-sec leaves" }), sum: el("span", { class: "rv-sum", role: "status" }),
                       told: el("span", { class: "rv-told", role: "alert" }), apply: el("button", { class: "btn btn-primary", type: "button", onclick: applyReview }, t("facts.review.apply")) });
   const sections = REVIEW_LISTS.filter((k) => p[k].length).map((k) => proposalSection(k, p[k], rev.drop));
   const facts = [t("facts.review.of", { at: reviewAt(r.finished), model: r.model, n: count(r.facts) }), t("facts.review.cost", { cost: usd(r.usage.cost), estimate: reviewAbout(r.estimate) }),
@@ -5263,7 +5263,13 @@ async function reviewWrite(busy, path, body, done) {  // one write: its refusal 
   } catch (e) {
     if (rev.instance === name) rev.busy = "";
     if (e.message === "401") return false;
-    if (reviewHere(name)) { rev.note = e.status === 409 && busy !== "start" ? t("facts.refused") : e.message; drawReview(); } else showToast(e.message, "bad");
+    if (!reviewHere(name)) { showToast(e.message, "bad"); return false; }
+    const lost = !e.status || e.status === 502;  // the answer alone may be lost, or another review took this one's place: read how it is
+    await Promise.all([loadReview(), lost && busy !== "start" ? loadFacts() : null]);
+    if (!reviewHere(name)) return false;
+    rev.note = e.message;
+    drawReview();
+    if (rev.open && busy === "apply") rev.ui.apply.focus({ preventScroll: true });
   }
   return false;
 }

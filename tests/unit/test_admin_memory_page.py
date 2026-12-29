@@ -587,7 +587,7 @@ def test_what_is_ticked_is_what_is_applied_and_an_undo_gives_it_back(tmp_path):
   button("Undo").on.click(); await until(() => DIALOGS.children.length); out.asks = words(DIALOGS); answerProd("prod"); button("Undo", DIALOGS).on.click(); await until(() => rev.view.state === "ready"); await quiet();
   Object.assign(out, { back: rows().map((r) => r[0]), toast: toasts.at(-1), after: lines(), last: calls.filter((c) => c[0] === "POST").at(-1) });
 """)
-    assert got["refused"] == ["Refused — she is in the middle of a turn. Try again in a moment.", [["працює вночі", False]],
+    assert got["refused"] == ["prod is busy — a turn is running; try again", [["працює вночі", False]],
                               [["п'є чай, не каву", True]], False]
     assert got["cancelled"] == [1, True, [["п'є чай, не каву", True]]]  # the start alone; the ticks stay
     assert "Apply the review on prod" in got["applies"] and "2 facts become obsolete · 2 in the core" in got["applies"]
@@ -653,6 +653,31 @@ def test_the_line_says_how_a_review_goes_and_why_it_failed(tmp_path):
     assert re.fullmatch(f"The review of {at} failed: the answer of m was cut, twice. Nothing was changed · \\$1.25 spent", failed)
     assert re.fullmatch(f"Last review applied {at} · 1 marked obsolete · the core stays as it is 1 had changed and stayed любить чай Undo", applied)
     assert got["empty"] == 0 and got["hidden"] is True
+
+
+def test_another_proposal_takes_the_place_of_the_open_one_with_its_own_lines(tmp_path):  # code review
+    """A second review (the script, another tab) while a proposal is open: what is shown and what is sent are the same one."""
+    got, _ = _review_eval(tmp_path, VIEW + """
+  await renderFacts();
+  const p = (n) => ({ duplicates: [fact(n)], outdated: [], irrelevant: [], calls: [], core: [], leaves: [] });
+  takeReview(view({}, { proposal: p(1) })); rev.open = true; drawReview();
+  tick(boxOf("duplicates", "факт 1"), false); button("Back to the facts").focus();
+  takeReview(view({}, { proposal: p(1) })); out.same = facts("duplicates");
+  takeReview(view({}, { id: "r2", proposal: p(2) }));
+  Object.assign(out, { other: facts("duplicates"), sum: texts("rv-sum")[0], focus: document.activeElement.dataset.key, open: rev.open });
+""")
+    assert got["same"] == [["факт 1", False]] and got["other"] == [["факт 2", True]]
+    assert got["sum"] == "1 fact becomes obsolete · the core stays as it is" and (got["focus"], got["open"]) == ("review-back", True)
+
+
+def test_a_lost_answer_reads_the_review_and_the_list_again(tmp_path):  # code review
+    got, servers = _review_eval(tmp_path, """
+  await renderFacts(); await reviewed(); button("Look at it").on.click();
+  LOST = true; await sure(() => rev.ui.apply.on.click(), "Apply"); await quiet();  // applied, and the answer never came
+  Object.assign(out, { open: rev.open, lines: lines(), rows: rows().length, state: rev.view.state });
+""")
+    assert got["open"] is False and got["state"] == "applied" and got["rows"] == 3
+    assert got["lines"][0].startswith("Last review applied") and "didn't answer" in got["lines"][1]
 
 
 def test_an_older_server_shows_no_review_and_a_refused_start_says_why(tmp_path):
