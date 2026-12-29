@@ -2594,7 +2594,7 @@ contract — no token in any page response.
 
 ### v5.10 — Edits of her files from the panel
 
-**Status:** 🔲 Planned.
+**Status:** 🟡 In progress — issues generated (LUMI-387…390).
 
 **Goal:** the window's edits of her files from the panel: upload (create-only, capped), download, rename, move to
 `.trash/` and restore.
