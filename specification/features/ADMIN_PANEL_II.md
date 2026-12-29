@@ -3,7 +3,7 @@
 **Status:** v5.1 built (2026-11-21: the usage origin and channel, the media and tool ledgers, the panel's
 rollups, the new shell, the Usage and Tools views); v5.2 built (2026-12-06: the health history and its uptime, the
 incidents, the containers and the box, the thirteen checks with their thresholds, the model probe, the Health,
-Incidents and Containers views); v5.3–v5.9 released; v5.10 built (2026-12-29); v5.11 planned. Placed as **v5** (the owner, 2026-11-20); the
+Incidents and Containers views); v5.3–v5.10 released; v5.11 planned. Placed as **v5** (the owner, 2026-11-20); the
 old v5–v9 moved to v6–v10. Ten phases, operations first (the owner's choice), then Лілі in the panel:
 
 | Phase | Area | What | Release |

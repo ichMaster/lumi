@@ -1,6 +1,16 @@
 Lumi — Release notes
 ====================
 
+Version 5.10.0 (2026-12-29)
+---------------------------
+- v5.10 — the edits of her files from the panel, for both instances: upload, download, rename, move to the trash and restore; the tenth phase of v5, the admin panel II. Her server decides and writes, with the window's v4.5 rules: nothing is overwritten, nothing is deleted.
+- Each line of an instance's actions.jsonl says where the action came from: admin for the panel, else the client's own channel (LUMI-387).
+- The panel's routes for the five actions; each one is one entry of the audit, done, refused or failed, with the path and never the content (LUMI-388).
+- The Files view: Upload into the open folder, Rename in the row, Move to trash, Restore, Download beside an open file (LUMI-389).
+- The open picture, from the Gallery, its Trash and Files: Download, Rename, Move to trash, Restore; the grid and the counts follow, and a renamed picture keeps its model and its sendings (LUMI-390).
+- Code review: a question over an open picture closes with it; a file's name from a Mac is stored with its letters composed, so she finds it; nothing in the trash is renamed and nothing is uploaded into it.
+- A stop of a container could leave a Telegram daemon waiting until it was killed: SIGTERM now stops a process the way Ctrl+C does.
+
 Version 5.9.2 (2026-12-28)
 ---------------------------
 - The server keeps its logs to 10 days: at its start and every 6 hours it cuts the older lines of lumi.log, mood.log, cache-log.jsonl, tool-log.jsonl and the two Telegram logs. The ledgers of the paid media calls and of the tool calls keep 400 days, because the panel's Gallery and History read them. Her memory, the message bus and the actions log are never cut.

@@ -12,7 +12,14 @@ ROADMAP, EMOTION) and [docs/](docs/) for implementation references
 
 ## Current version
 
-**5.9.2 — Her thoughts, gallery, journal and files in the panel** (version 5; version 4 complete, last 4.8.1).
+**5.10.0 — Edits of her files from the panel** (version 5; version 4 complete, last 4.8.1).
+- **Files:** upload into the open folder, rename in the row, move to the trash and restore, download any file.
+- **An open picture:** the same actions in the Gallery, its Trash and Files; a renamed picture keeps its model and the times it
+  went to Telegram.
+- Nothing is overwritten and nothing is deleted. Each action is in the panel's audit, and in the instance's own record as the
+  panel's.
+
+**5.9.2 — Her thoughts, gallery, journal and files in the panel** (version 5).
 - **Thoughts:** her thought stream by day, with the kinds and their counts, spoken or silent, and what each thought started from.
 - **Gallery:** her pictures and the trash's, each whole in a lightbox with its size, pixels, time, and — for the ones made since
   v5.1 — the model and when it went to Telegram.
