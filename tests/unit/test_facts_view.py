@@ -7,6 +7,7 @@ nothing; the list's orders, filters, search and paging."""
 
 from __future__ import annotations
 
+import json
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -113,6 +114,43 @@ def test_an_added_fact_and_a_pinned_one():
     assert "має кота" not in _core(rows) and len(rows) == len(FACTS)
     rows, _ = _change("add", [], text="перший", core=True)
     assert _core(rows) == ["перший"]
+
+
+def test_the_mark_of_a_hand_pin_follows_the_correction_that_made_it():  # v5.11 LUMI-391
+    def pinned(action, facts=FACTS, **kw):
+        rows, change = _change(action, facts, **kw)
+        return rows, change.after.pinned
+
+    assert not any(f.pinned for f in FACTS)  # the core mark alone never says it
+    rows, by_hand = pinned("pin", fact="працює вночі")
+    assert by_hand and [f.fact for f in rows if f.pinned] == ["працює вночі"]
+    assert pinned("add", text="грає на гітарі", core=True)[1] and not pinned("add", text="грає на гітарі")[1]
+    assert pinned("correct", fact="має кота", core=True)[1]  # put into the core in the dialog
+    assert not pinned("correct", fact="працює вночі", confidence=0.9)[1]  # in the core already: nobody pinned it
+    assert not pinned("correct", fact="працює вночі", core=True, text="працює вдень")[1]
+    rows, by_hand = pinned("correct", rows, fact="працює вночі", text="працює вдень")  # another wording of the pinned one
+    assert by_hand
+    assert not pinned("correct", rows, fact="працює вдень", core=False)[1] and not pinned("unpin", rows, fact="працює вдень")[1]
+    gone, _ = pinned("obsolete", rows, fact="працює вдень")
+    assert pinned("restore", gone, fact="працює вдень")[1]  # it comes back as it was
+
+
+@pytest.mark.parametrize("store", STORES)
+def test_a_store_written_before_the_mark_loads_and_the_mark_survives_a_reopen(tmp_path, store):  # v5.11 LUMI-391
+    path = tmp_path / "store.json"
+    repo = store(path)
+    for f in FACTS:
+        repo.add_fact(f)
+    getattr(repo, "close", lambda: None)()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for row in data["facts"]["owner"]:
+        del row["pinned"]
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    again = store(path)
+    assert again.facts("owner") == FACTS
+    again.edit_facts("owner", lambda facts: _change("pin", facts, fact="має кота"))
+    getattr(again, "close", lambda: None)()
+    assert [f.fact for f in store(path).facts("owner") if f.pinned] == ["має кота"]
 
 
 def test_an_added_text_that_was_kept_as_obsolete_comes_back():

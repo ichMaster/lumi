@@ -277,7 +277,7 @@ def test_the_facts_are_listed_with_their_source_and_what_is_in_her_prompt(tmp_pa
     assert got["calls"] == ["prod/facts?show=all"]
     assert [r[0] for r in got["rows"]] == ["ходить пішки", "працює вночі", "живе з котом", "любить дощ", "п'є чай, не каву"]
     assert [r[1] for r in got["rows"]] == ["", "", "core", "core", "core"]
-    assert got["pins"] == [["false", False], ["false", False], ["true", False], ["true", True], ["true", True]]
+    assert got["pins"] == [["false", False], ["false", False], ["false", False], ["false", True], ["false", True]]  # none by hand
     assert got["count"] == "5 facts · 3 in the core · 2 in her prompt · 1 obsolete" and got["src"] == 4 and got["langs"] is True
     assert got["conf"] == "0.55" and got["when"] == "2026-10-15" and got["line"] == []
     assert got["core"] == ["п'є чай, не каву", "любить дощ", "живе з котом"]  # her prompt's order
@@ -296,7 +296,7 @@ def test_a_fact_is_marked_obsolete_restored_and_pinned_where_it_stands(tmp_path)
   out.restore = [await press("живе з котом", "Restore"), rows()[2][1], words(fcv.ui.counted)];
   out.pin = [await press("ходить пішки", "Pin in the identity core"), rows()[0], byClass("fc-pin")[0].className];
   await setFacts({ show: "core" }); out.core = rows().map((r) => r[0]); fcv.ui.pane.scrollTop = 30;
-  out.unpin = [await press("ходить пішки", "In the identity core and in her prompt — unpin"), rows().map((r) => r[0]), texts("fc-line").length, fcv.ui.pane.scrollTop, calls.at(-1)[1]];
+  out.unpin = [await press("ходить пішки", "Pinned by you, in her prompt — unpin"), rows().map((r) => r[0]), texts("fc-line").length, fcv.ui.pane.scrollTop, calls.at(-1)[1]];
   out.posts = calls.filter((c) => c[0] === "POST").map((c) => [c[1], c[2]]);
 """)
     said, rows, count, place, focus = got["obsolete"]
@@ -308,6 +308,29 @@ def test_a_fact_is_marked_obsolete_restored_and_pinned_where_it_stands(tmp_path)
     assert got["unpin"] == [["Unpinned from the core"], ["п'є чай, не каву", "любить дощ", "живе з котом"], 1, 30, "prod/facts?show=core&limit=50"]
     assert got["posts"] == [[f"prod/facts/{a}", {"fact": f}] for a, f in (("obsolete", "живе з котом"), ("restore", "живе з котом"),
                                                                           ("pin", "ходить пішки"), ("unpin", "ходить пішки"))]
+
+
+def test_a_fact_of_the_core_is_pinned_by_hand_with_one_press_and_leaves_the_core_in_its_dialog(tmp_path):  # v5.11 LUMI-391
+    got, _ = _memory_eval(tmp_path, "facts", FACTS + """
+  const pin = (text) => { const b = byClass("fc-pin", row(text))[0]; return [b.attrs.title, b.attrs["aria-pressed"], b.className.includes(" in")]; };
+  await renderFacts();
+  out.before = ["любить дощ", "живе з котом", "ходить пішки"].map(pin);
+  await press("любить дощ", "In her prompt — pin it: first in the core, and a review keeps it there"); out.after = pin("любить дощ");
+  await setFacts({ show: "core" }); out.order = rows().map((r) => r[0]);
+  await press("любить дощ", "Correct the fact"); const box = all(dialog()).find((x) => x.tag === "input" && x.attrs.type === "checkbox");
+  out.label = texts("fc-check", dialog()); out.checked = box.attrs.checked;
+  box.on.change({ target: { checked: false } }); await button("Save", dialog()).on.click(); out.left = rows().map((r) => r[0]);
+  out.posts = calls.filter((c) => c[0] === "POST").map((c) => [c[1], c[2]]);
+  // a server older than v5.11 doesn't say who pinned it: the button is as it was
+  fcv.items = fcv.items.map(({ pinned, ...f }) => f); drawFacts(); out.old = pin("п'є чай, не каву").slice(0, 2);
+""")
+    assert got["before"] == [["In her prompt — pin it: first in the core, and a review keeps it there", "false", True],
+                             ["In the core, but after the 2 her prompt holds — pin it first", "false", False],
+                             ["Pin in the identity core", "false", False]]
+    assert got["after"] == ["Pinned by you, in her prompt — unpin", "true", True] and got["order"][0] == "любить дощ"
+    assert got["label"] == ["In the identity core"] and got["checked"] == "" and "любить дощ" not in got["left"]
+    assert got["posts"] == [["prod/facts/pin", {"fact": "любить дощ"}], ["prod/facts/correct", {"fact": "любить дощ", "core": False}]]
+    assert got["old"] == ["Pinned by you, in her prompt — unpin", "true"]
 
 
 def test_a_correction_stands_in_the_old_ones_place_and_the_old_one_is_kept(tmp_path):
@@ -425,7 +448,7 @@ def test_the_marks_of_her_prompt_follow_a_change_of_the_core(tmp_path):  # code 
   const held = () => byClass("fc-row", byClass("fc-list")[0]).filter((r) => byClass("fc-pin", r)[0].className.includes(" in")).map((r) => words(byClass("t", r)[0]));
   await renderFacts(); out.start = held();
   await press("ходить пішки", "Pin in the identity core"); out.pin = [held(), rows().map((r) => r[0]), calls.at(-1)[1]];
-  await press("ходить пішки", "In the identity core and in her prompt — unpin"); out.unpin = held();
+  await press("ходить пішки", "Pinned by you, in her prompt — unpin"); out.unpin = held();
   await press("любить дощ", "Obsolete"); out.gone = [held(), words(fcv.ui.counted)];  // three were kept, two are left: both are in it now
   await press("ходить пішки", "Obsolete"); out.plain = calls.at(-1)[0];
 """)

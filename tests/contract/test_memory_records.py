@@ -81,13 +81,16 @@ def test_long_term_fact_shape():
     # v0.36: core (identity-core) + obsolete (hygiene) are additive — old records default False.
     fields = set(LongTermFact.__dataclass_fields__)
     # v5.8: the owner's corrections — the text that took this one's place and when; None on older rows.
-    assert fields == {"user_id", "fact", "meta", "confidence", "ts", "core", "obsolete", "replaced_by", "obsolete_ts"}
+    # v5.11: pinned — the owner put it into the core by hand; False on older rows.
+    assert fields == {"user_id", "fact", "meta", "confidence", "ts", "core", "obsolete", "replaced_by", "obsolete_ts",
+                      "pinned"}
 
 
 def test_long_term_fact_flags_default_false():
     f = LongTermFact(user_id="owner", fact="loves tea", meta="", confidence=0.5,
                      ts="2026-06-06T00:00:00+00:00")
     assert f.core is False and f.obsolete is False and f.replaced_by is None and f.obsolete_ts is None
+    assert f.pinned is False
 
 
 def test_long_term_fact_is_per_user():

@@ -10,6 +10,9 @@ list once.
 
 The order of the list matters: her prompt takes the first ``memory.facts_core_max`` current facts of the identity core in
 the store's order (:func:`prompt_facts`). So a correction takes the corrected row's place, and a pinned fact goes first.
+
+v5.11 (LUMI-391): ``pinned`` marks what the owner put into the core by hand, whichever correction did it; a review keeps
+it there. A fact that leaves the core loses the mark.
 """
 
 from __future__ import annotations
@@ -133,14 +136,16 @@ def change_facts(facts: Sequence[LongTermFact], action: str, *, user_id: str, no
         if any(f.fact == line and not f.obsolete for f in rows):
             raise FactRefused("she already keeps this fact")
         new = LongTermFact(user_id=user_id, fact=line, meta=SOURCE_ADDED,
-                           confidence=_confidence(0.8 if confidence is None else confidence), ts=now, core=bool(core))
+                           confidence=_confidence(0.8 if confidence is None else confidence), ts=now, core=bool(core),
+                           pinned=bool(core))
         return rows, FactChange(None, _place(rows, new, _core_start(rows) if new.core else len(rows)))
     if action == "correct":
         i = _current(rows, fact)
         old = rows[i]
         line = old.fact if text is None or text == old.fact else _clean(text)  # a text not touched stays as kept (review #2)
-        new = _as_current(old, confidence=old.confidence if confidence is None else _confidence(confidence),
-                          core=old.core if core is None else bool(core))
+        inside = old.core if core is None else bool(core)
+        new = _as_current(old, confidence=old.confidence if confidence is None else _confidence(confidence), core=inside,
+                          pinned=inside and (old.pinned or not old.core))  # put into the core here: by hand
         if line == old.fact:
             if (new.confidence, new.core) == (old.confidence, old.core):
                 raise FactRefused("nothing is changed")
@@ -172,9 +177,9 @@ def change_facts(facts: Sequence[LongTermFact], action: str, *, user_id: str, no
     if action == "unpin":
         if not old.core:
             raise FactRefused("the fact is not in the identity core")
-        rows[i] = _as_current(old, core=False)
+        rows[i] = _as_current(old, core=False, pinned=False)
         return rows, FactChange(old, rows[i])
-    new = _as_current(old, core=True)  # pin: also one that is in the core already, but below what her prompt takes
+    new = _as_current(old, core=True, pinned=True)  # pin: also one that is in the core already, but below what her prompt takes
     rows.pop(i)
     rows.insert(_core_start(rows), new)
     return rows, FactChange(old, new)
@@ -190,8 +195,9 @@ def fact_view(f: LongTermFact, *, in_prompt: bool, zone: tzinfo | None = None) -
     def local(ts: str | None) -> str | None:
         return _instant(ts).astimezone(zone).isoformat(timespec="seconds") if ts else None
 
-    return {"text": f.fact, "source": f.meta, "confidence": f.confidence, "core": f.core, "in_prompt": in_prompt,
-            "obsolete": f.obsolete, "replaced_by": f.replaced_by, "obsolete_when": local(f.obsolete_ts), "when": local(f.ts)}
+    return {"text": f.fact, "source": f.meta, "confidence": f.confidence, "core": f.core, "pinned": f.pinned,
+            "in_prompt": in_prompt, "obsolete": f.obsolete, "replaced_by": f.replaced_by, "obsolete_when": local(f.obsolete_ts),
+            "when": local(f.ts)}
 
 
 def facts_counts(facts: Sequence[LongTermFact], core_max: int) -> dict[str, int]:
@@ -206,7 +212,7 @@ def facts_page(facts: Sequence[LongTermFact], *, core_max: int = 0, show: str = 
                zone: tzinfo | None = None) -> dict[str, Any]:
     """One page of one user's facts: ``{items, next, matches, counts, core_max}``.
 
-    - ``items`` — ``[{text, source, confidence, core, in_prompt, obsolete, replaced_by, obsolete_when, when}]``;
+    - ``items`` — ``[{text, source, confidence, core, pinned, in_prompt, obsolete, replaced_by, obsolete_when, when}]``;
     - ``show`` — ``all`` (newest first), ``core`` (the identity core in the order her prompt takes it) or ``obsolete`` (the
       last marked first); ``obsolete`` adds the obsolete ones to the first two;
     - ``query`` — a substring of the text or the source in any case; ``matches`` — how many facts the question finds;

@@ -952,8 +952,11 @@
     "obsolete": "Obsolete",
     "restore": "Restore",
     "pin": "Pin in the identity core",
-    "pinned": "In the identity core and in her prompt — unpin",
-    "pinnedBelow": "In the identity core, but after the {n} her prompt holds — unpin",
+    "pinned": "Pinned by you, in her prompt — unpin",
+    "pinInPrompt": "In her prompt — pin it: first in the core, and a review keeps it there",
+    "pinBelow": "In the core, but after the {n} her prompt holds — pin it first",
+    "inCore": "In the identity core",
+    "pinnedBelow": "Pinned by you, but after the {n} her prompt holds — unpin",
     "pinObsolete": "Obsolete: restore it first",
     "filter": "Which facts",
     "filters": {

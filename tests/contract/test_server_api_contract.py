@@ -1868,8 +1868,8 @@ def test_v58_facts_shape_and_paging(tmp_path):
     assert answer.status_code == 200 and answer.headers["cache-control"] == "no-store"
     page = answer.json()
     assert set(page) == {"items", "next", "matches", "counts", "core_max", "embedder"}
-    assert set(page["items"][0]) == {"text", "source", "confidence", "core", "in_prompt", "obsolete", "replaced_by",
-                                     "obsolete_when", "when"}
+    assert set(page["items"][0]) == {"text", "source", "confidence", "core", "pinned", "in_prompt", "obsolete", "replaced_by",
+                                     "obsolete_when", "when"}  # v5.11: `pinned` — put into the core by hand
     assert page["counts"] == {"current": 3, "core": 1, "in_prompt": 1, "obsolete": 0} and page["embedder"] is None
     first = client.get("/v1/facts?limit=2", headers=AUTH).json()
     rest = client.get("/v1/facts", params={"before": first["next"]}, headers=AUTH).json()

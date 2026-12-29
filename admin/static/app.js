@@ -4780,11 +4780,13 @@ function factNote(f) {  // "corrected 2026-11-18 → «…»", "marked obsolete 
 
 function factRow(f, i) {
   const off = fcv.acting.has(f.text) ? "true" : null, marks = (text) => (fcv.q ? markParts(text, fcv.q, false).map((x) => (x.hit ? el("mark", {}, x.t) : x.t)) : text);
-  const pin = t(f.obsolete ? "facts.pinObsolete" : !f.core ? "facts.pin" : f.in_prompt ? "facts.pinned" : "facts.pinnedBelow", { n: fcv.counts.in_prompt });
+  const byHand = f.pinned ?? f.core;  // v5.11: pinned by the owner; a server older than that says only "in the core"
+  const pin = t(f.obsolete ? "facts.pinObsolete" : byHand ? (f.in_prompt ? "facts.pinned" : "facts.pinnedBelow") : !f.core ? "facts.pin"
+    : f.in_prompt ? "facts.pinInPrompt" : "facts.pinBelow", { n: fcv.counts.in_prompt });
   const act = (action) => (ev) => (ev && ev.detail > 1 ? null : changeFact(action, f));  // a double click is one change
   return el("div", { class: `fc-row ${f.obsolete ? "gone" : ""} ${f.core && !f.obsolete ? "core" : ""}`.replace(/\s+/g, " ").trim(), "data-i": i },
-    el("button", { class: `fc-pin ${f.in_prompt ? "in" : ""}`.trim(), type: "button", "aria-pressed": String(f.core), title: pin, "aria-label": pin,
-                   "data-key": `pin-${i}`, disabled: f.obsolete ? "" : null, "aria-disabled": off, onclick: act(f.core ? "unpin" : "pin") }, icon(f.core ? "push-pin-fill" : "push-pin", 15)),
+    el("button", { class: `fc-pin ${f.in_prompt ? "in" : ""}`.trim(), type: "button", "aria-pressed": String(byHand), title: pin, "aria-label": pin,
+                   "data-key": `pin-${i}`, disabled: f.obsolete ? "" : null, "aria-disabled": off, onclick: act(byHand ? "unpin" : "pin") }, icon(byHand ? "push-pin-fill" : "push-pin", 15)),
     el("div", { class: "fc-text" }, el("span", { class: "t", lang: "uk" }, marks(f.text)),
       f.source ? el("span", { class: "src", lang: "uk", title: f.source }, marks(f.source)) : "",
       f.obsolete ? el("span", { class: "note", lang: "uk" }, factNote(f)) : ""),
@@ -5014,7 +5016,7 @@ function openFact(f, i) {  // the dialog: a new fact (none given), or a correcti
     el("div", { class: "dialog-head" }, el("span", { class: `inst-tag ${name === "prod" ? "prod" : ""}`.trim() }, name), el("div", { class: "dialog-title" }, t(f ? "facts.correct" : "facts.add"))),
     el("div", { class: "field" }, el("label", { for: "fact-text" }, t("facts.text")), text),
     el("div", { class: "field" }, el("label", { for: "fact-confidence" }, `${t("facts.confidence")} · `, shown), range),
-    el("label", { class: "fc-check" }, core, t("facts.pin")), told, acts);
+    el("label", { class: "fc-check" }, core, t("facts.inCore")), told, acts);
   let pressed = false;  // a drag from the text that ends outside is no click outside
   const backdrop = el("div", { class: "dialog-backdrop", onmousedown: (ev) => { pressed = ev.target === backdrop; },
                                onclick: (ev) => { if (pressed && ev.detail < 2) leave(); } }, box);

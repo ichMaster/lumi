@@ -160,8 +160,8 @@ class LongTermFact:
 
     ``core`` (v0.36, additive — old records default ``False``) marks the **identity-core**: the
     facts always injected into the prompt (name, key relationships, hard boundaries, standing
-    agreements). It is curated by a one-off backfill + an initial guess at extraction, then
-    re-ranked to ``LUMI_FACTS_CORE_MAX`` at session start (boundaries pinned). See ROADMAP §v0.36.
+    agreements). The extraction's first guess, the owner's corrections (v5.8) and the review of the facts
+    (v5.11) set it; her prompt takes the first ``LUMI_FACTS_CORE_MAX`` in the store's order.
     """
 
     user_id: str
@@ -172,9 +172,12 @@ class LongTermFact:
     core: bool = False
     obsolete: bool = False  # v0.36: marked stale/duplicate/irrelevant → excluded from every fact path (kept for audit)
     # v5.8 (LUMI-377): the owner's corrections — the text that took this one's place, and when this row became obsolete.
-    # ``None`` on current rows and on the ones marked before v5.8 or by the review-facts skill.
+    # ``None`` on current rows and on the ones marked before v5.8.
     replaced_by: str | None = None
     obsolete_ts: str | None = None
+    # v5.11 (LUMI-391): the owner put this one into the identity core by hand — ``core`` alone doesn't say so (the extraction
+    # and a review set it too). A review keeps it in the core, first.
+    pinned: bool = False
 
 
 @dataclass(frozen=True)
