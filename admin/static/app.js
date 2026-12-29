@@ -316,12 +316,13 @@ function confirmDialog({ instance, title, body = "", diff = [], action, typed = 
                       el("span", { class: "esc" }, t("common.confirm.esc")));
     const canConfirm = () => !needsType || input.value.trim() === "prod";
     const sync = () => { ok.disabled = !canConfirm(); };
+    const under = dialogClose;  // v5.10: an open picture, which holds the page again after the question
     let backdrop = null;
     let settled = false;
     const close = (value) => {
       if (settled) return;
       settled = true;
-      holdPage(null);
+      holdPage(under);
       document.removeEventListener("keydown", onKey, true);
       backdrop.remove();
       resolve(value);
@@ -5329,7 +5330,8 @@ async function renderJournal() {  // the days again, and the day it showed; the 
 // --- the Gallery view (v5.9 LUMI-385, design/v5/handoff/prototype/Gallery.dc.html) --------------------------------------------
 // Her pictures on one instance (/api/agents/<agent>/<instance>/images), the newest first, and those in her trash: a grid
 // whose thumbnails are asked for as they come near the screen, and one picture large with how it was made, as far as the
-// ledgers say. Read-only. The pictures come through fetch (the token stays in a header) and live as blob: addresses.
+// ledgers say. The pictures come through fetch (the token stays in a header) and live as blob: addresses. v5.10 (LUMI-390): an
+// open picture is saved, renamed, moved to the trash and restored; the grid and its counts follow in their place.
 const GALLERY_PAGE = 60;
 
 function pictureStore() {  // pictures as blob: addresses, each asked for once; clear() gives their memory back
@@ -5356,7 +5358,7 @@ function pictureStore() {  // pictures as blob: addresses, each asked for once; 
   };
 }
 
-const gav = { instance: null, trash: false, folder: null, items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, since: null, counts: {},
+const gav = { instance: null, trash: false, folder: null, set: {}, items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, since: null, counts: {},
               phase: "loading", error: "", seq: 0, busy: null, ui: null, thumbs: pictureStore(), watch: null };
 let lightbox = null;  // closes the open picture
 
@@ -5392,15 +5394,19 @@ function pictureFacts(item) {  // [label, value] of one picture: what is known; 
   return rows;
 }
 
-// One picture over the page. `items()` is the list it was opened from (it may grow, never change), `later.is()` whether it has a
-// next page and `later.load()` loads it (→ whether the list grew), `thumb(item)` the small picture to show meanwhile,
-// `back(item)` the node the focus returns to.
-function openLightbox({ instance, items, at, total, later, thumb, back, since }) {
+const inTrash = (path) => path.split("/")[0] === TRASH;
+
+// One picture over the page. `items()` is the list it was opened from (it may grow; v5.10: a picture moved away leaves it),
+// `later.is()` whether it has a next page and `later.load()` loads it (→ whether the list grew), `thumb(item)` the small picture
+// to show meanwhile, `back(item)` the node the focus returns to, `changed(item, done)` tells the opener what an action did
+// (`done` null: the answer was lost), so that its list and its view follow.
+function openLightbox({ instance, items, at, total, later, thumb, back, since, changed }) {
   const full = pictureStore();
-  let shown = 0, stepping = false, open = true;
+  let shown = 0, stepping = false, open = true, naming = null;
   const button = (key, name, onclick) => el("button", { class: "btn btn-secondary btn-icon", type: "button", "aria-label": t(`gallery.${key}`), title: t(`gallery.${key}`), onclick }, icon(name, 15));
   const prev = button("prev", "arrow-left", () => step(-1)), next = button("next", "arrow-right", () => step(1)), shut = button("close", "x", () => close());
   const place = el("span", { class: "kicker", role: "status" }), stage = el("div", { class: "lb-stage" }), about = el("div", { class: "lb-about" });
+  const title = el("div", { class: "lb-title" }), acts = el("div", { class: "lb-acts" });
   const close = () => {
     open = false;
     lightbox = null;
@@ -5417,24 +5423,70 @@ function openLightbox({ instance, items, at, total, later, thumb, back, since })
     next.disabled = at + 1 >= items().length && !(later && later.is());
     if ((on === prev && prev.disabled) || (on === next && next.disabled)) shut.focus();
   };
+  const where = () => {
+    place.replaceChildren(t("gallery.place", { i: count(at + 1), n: count(Math.max(total, items().length)) }));
+    steps();
+  };
+  const named = () => {  // the name, or the field that changes it, and what can be done with the picture
+    const item = items()[at], parts = item.path.split("/"), gone = inTrash(item.path);
+    const act = (key, name, label, onclick, cls = "btn-secondary") => el("button", { class: `btn btn-block ${cls}`, type: "button", "data-key": `lb-${key}`, onclick }, icon(name, 14), label);
+    const save = downloadButton(instance, item.path);
+    save.classList.add("btn-block");
+    title.replaceChildren(naming ? naming.node : el("span", { class: "name" }, nameOf(item.path)), parts.length > 1 ? el("span", { class: "path" }, item.path) : "");
+    acts.replaceChildren(gone && parts.length > 3 ? el("p", { class: "note" }, t("gallery.withFolder", { folder: parts[2] })) : "",
+      gone && parts.length === 3 ? act("restore", "arrow-counter-clockwise", t("gallery.restore"), () => move(item, "restore"), "btn-primary") : "", save,
+      ...(gone ? [] : [act("rename", "pencil-simple", t("gallery.rename"), () => rename(item)), act("trash", "trash", t("gallery.moveToTrash"), () => move(item, "trash"), "btn-secondary danger")]));
+  };
+  const rename = (item) => {
+    const mine = nameField({ instance, path: item.path, end: (got) => {
+      if (naming === mine) naming = null;
+      acted(item, got);
+      if (!open || items()[at] !== item) return;
+      named();
+      [...acts.querySelectorAll("[data-key]")].find((n) => n.dataset.key === "lb-rename").focus();
+    } });
+    naming = mine;
+    named();
+    mine.start();
+  };
+  const move = async (item, action) => acted(item, await moveFile(instance, action, item.path));
+  const acted = async (item, got) => {  // the opener's list first, then what is shown: the next picture, else the one before, else nothing
+    if (got.lost) changed(item, null);
+    if (!got.done) return;
+    const was = items().indexOf(item);
+    changed(item, got.done);
+    if (!open || was < 0 || items().includes(item)) return;
+    total -= 1;
+    if (was < at) at -= 1;
+    else if (was === at) {
+      if (at >= items().length && later && later.is()) await later.load();
+      if (!open) return;
+      if (!items().length) { close(); return; }
+      at = Math.min(at, items().length - 1);
+      draw();
+      shut.focus();
+      return;
+    }
+    where();
+  };
   const draw = () => {
     const item = items()[at], turn = shown += 1, here = () => open && turn === shown;
     full.clear();
     const img = el("img", { class: "lb-img", alt: item.path }), note = el("div", { class: "lb-note", role: "status" }, t("gallery.opening"));
-    const facts = () => about.replaceChildren(el("span", { class: "name" }, nameOf(item.path)), item.path.includes("/") ? el("span", { class: "path" }, item.path) : "",
-      el("dl", {}, pictureFacts(item).flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+    const facts = () => about.replaceChildren(el("dl", {}, pictureFacts(item).flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
       item.recorded === false ? el("p", { class: "note" }, since ? t("gallery.since", { day: since.slice(0, 10) }) : t("gallery.noLedger"))
         : item.recorded && !item.made ? el("p", { class: "note" }, t("gallery.noCall")) : "",
-      item.trashed ? el("p", { class: "note" }, t("gallery.trashNote")) : "");
+      inTrash(item.path) ? el("p", { class: "note" }, t("gallery.trashNote")) : "");
     img.addEventListener("load", () => {  // the first load may be the thumbnail's
       if (!here() || !img.dataset.full || item.width) return;
       Object.assign(item, { width: img.naturalWidth, height: img.naturalHeight });
       facts();
     });
     stage.replaceChildren(img, note);
+    naming = null;
+    named();
     facts();
-    place.replaceChildren(t("gallery.place", { i: count(at + 1), n: count(Math.max(total, items().length)) }));
-    steps();
+    where();
     if (thumb) thumb(item).then((url) => { if (here() && !img.dataset.full) img.setAttribute("src", url); }, () => {});
     full.url(instance, "files/raw", item.path).then((url) => {
       if (!here()) return;
@@ -5457,13 +5509,14 @@ function openLightbox({ instance, items, at, total, later, thumb, back, since })
     draw();
   };
   const onKey = (ev) => {
-    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey) return;
+    if (ev.metaKey || ev.ctrlKey || ev.altKey || ev.shiftKey || dialogClose !== close) return;  // a question over it has its own keys
+    if (naming && ev.target === naming.input) return;  // so has the field of the name
     const does = { Escape: close, ArrowLeft: () => step(-1), ArrowRight: () => step(1) }[ev.key];
     if (does) { ev.preventDefault(); ev.stopPropagation(); does(); }
   };
   const root = el("div", { class: "lightbox", role: "dialog", "aria-modal": "true", "aria-label": t("gallery.about") },
     el("div", { class: "lb-pic", onclick: (ev) => { if (ev.target.tagName !== "IMG") close(); } }, stage),
-    el("aside", { class: "lb-side" }, el("div", { class: "lb-head" }, place, prev, next, shut), about, el("div", { class: "lb-keys" }, el("span", {}, t("gallery.keys")), el("span", {}, t("gallery.esc")))));
+    el("aside", { class: "lb-side" }, el("div", { class: "lb-head" }, place, prev, next, shut), title, about, acts, el("div", { class: "lb-keys" }, el("span", {}, t("gallery.keys")), el("span", {}, t("gallery.esc")))));
   lightbox = close;
   holdPage(close);
   document.addEventListener("keydown", onKey, true);
@@ -5494,18 +5547,44 @@ function pictureTile(item) {
 }
 
 function openTile(item) {  // the list it stands in stays the picture's, whatever the grid asks for meanwhile
+  const set = gav.set, name = gav.instance;
   let list = gav.items;
-  const grown = () => gav.items[0] === list[0] && gav.items.length > list.length;
+  const grown = () => gav.set === set && gav.items.length > list.length;
   const load = async () => {
     if (!grown()) await loadGalleryEarlier();
     if (!grown()) return false;
     list = gav.items;
     return true;
   };
-  openLightbox({ instance: gav.instance, items: () => list, at: list.indexOf(item), total: galleryTotal(), since: gav.since,
+  const again = () => { if (gav.instance === name && state.view === "gallery") loadGallery(); };
+  const changed = (x, done) => {
+    if (!done) { again(); return; }  // its answer was lost: the pictures as they are now
+    const from = x.path, same = gav.items === list, gone = inTrash(done.to) !== inTrash(from);
+    if (gone) list = list.filter((y) => y !== x); else x.path = done.to;
+    if (gav.set !== set || gav.phase !== "ok") { again(); return; }  // the grid was read anew since: once more, with this in it
+    if (gone) gav.items = same ? list : gav.items.filter((y) => y !== x);
+    galleryFollows(x, from, gone);
+  };
+  openLightbox({ instance: name, items: () => list, at: list.indexOf(item), total: galleryTotal(), since: gav.since, changed,
                  later: { is: () => grown() || (gav.items === list && !!gav.next), load },
-                 thumb: (x) => gav.thumbs.url(gav.instance, "thumb", x.path),
-                 back: (x) => [...gav.ui.grid.children].find((n) => n.dataset.key === x.path) });
+                 thumb: (x) => gav.thumbs.url(name, "thumb", x.path),
+                 back: (x) => { const tiles = [...gav.ui.grid.children]; return (x && tiles.find((n) => n.dataset.key === x.path)) || tiles[0]; } });
+}
+
+function galleryFollows(x, from, gone) {  // one picture renamed, or moved away: its tile and the sums, the rest of the grid stays as it is
+  const tile = [...gav.ui.grid.children].find((n) => n.dataset.key === from), f = gav.folders.find((y) => y.folder === x.folder);
+  if (!gone) {
+    const next = pictureTile(x);
+    if (tile) { tile.replaceWith(next); watchTiles([next]); }
+    return;
+  }
+  if (tile) tile.remove();
+  gav.total -= 1;
+  if (gav.bytes != null) gav.bytes -= x.size;
+  if (f) Object.assign(f, { count: f.count - 1, bytes: f.bytes - x.size });
+  gav.folders = gav.folders.filter((y) => y.count > 0);
+  for (const [tab, by] of [[gav.trash ? "trash" : "pictures", -1], [gav.trash ? "pictures" : "trash", 1]]) if (gav.counts[tab] != null) gav.counts[tab] += by;
+  if (gav.items.length || gav.next) drawGalleryBar(); else drawGallery();
 }
 
 function drawGalleryBar() {
@@ -5566,7 +5645,7 @@ async function loadGallery() {
   const got = await askHer(gav, "images", galleryParams());
   if (got.stop) return;
   const page = got.page || { items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, recorded_from: null };
-  Object.assign(gav, { items: page.items, next: page.next, total: page.total, bytes: page.bytes, folders: page.folders, truncated: page.truncated, since: page.recorded_from,
+  Object.assign(gav, { set: {}, items: page.items, next: page.next, total: page.total, bytes: page.bytes, folders: page.folders, truncated: page.truncated, since: page.recorded_from,
                        counts: { ...gav.counts, [gav.trash ? "trash" : "pictures"]: got.page ? page.total : null }, phase: got.old ? "old" : got.error ? "error" : "ok", error: got.error || "" });
   drawGallery();
   const rest = await other;
@@ -5613,7 +5692,7 @@ function galleryFrame() {
 
 async function renderGallery() {
   if (gav.instance !== state.instance) Object.assign(gav, { folder: null, counts: {} });
-  Object.assign(gav, { instance: state.instance, items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, since: null, phase: "loading" });
+  Object.assign(gav, { instance: state.instance, set: {}, items: [], next: null, total: 0, bytes: 0, folders: [], truncated: false, since: null, phase: "loading" });
   galleryFrame();
   await loadGallery();
 }
@@ -5798,9 +5877,15 @@ function openEntry(e) {
 
 function openPictures(path) {  // a picture of the folder listed goes with the folder's others, any other one alone
   const here = flv.entries.filter((e) => e.type === "image").map((e) => ({ path: inFolder(flv.listed, e.name), size: e.size, modified: e.modified }));
-  const items = here.some((x) => x.path === path) ? here : [{ path }], from = document.activeElement;
-  openLightbox({ instance: flv.instance, items: () => items, at: items.findIndex((x) => x.path === path), total: items.length, later: null, thumb: null, since: null,
-                 back: (x) => (x.path === path && flv.ui.page.contains(from) ? from : fileRows().find((n) => n.dataset.key === x.path) || from) });
+  const items = here.some((x) => x.path === path) ? here : [{ path }], from = document.activeElement, name = flv.instance;
+  const changed = (x, done) => {
+    if (!done) { rereadFolder(name, parentOf(x.path), x.path); return; }
+    const was = x.path;
+    if (inTrash(done.to) !== inTrash(was)) items.splice(items.indexOf(x), 1); else x.path = done.to;
+    filesChanged(name, was, done.to, done.to);
+  };
+  openLightbox({ instance: name, items: () => items, at: items.findIndex((x) => x.path === path), total: items.length, later: null, thumb: null, since: null, changed,
+                 back: (x) => (x && x.path === path && flv.ui.page.contains(from) ? from : (x && fileRows().find((n) => n.dataset.key === x.path)) || (from && from.isConnected ? from : fileRows()[0])) });
 }
 
 function jumpTo(slug) {

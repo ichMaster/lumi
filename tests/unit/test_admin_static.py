@@ -957,7 +957,7 @@ Object.defineProperty(N.prototype, "dataset", { get() { return Object.fromEntrie
 Object.defineProperty(N.prototype, "isConnected", { get() {
   let n = this;
   for (; n.parent; n = n.parent) if (!n.parent.children.includes(n)) return false;
-  return n === SECTION; } });
+  return n === SECTION || n.tag === "dialogs"; } });  // the page's view, or the layer over it
 """
 
 

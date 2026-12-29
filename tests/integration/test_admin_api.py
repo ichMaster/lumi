@@ -1813,6 +1813,29 @@ def test_v5_9_a_picture_says_how_it_was_made_as_far_as_it_is_recorded(her_world)
     assert _her(client, "images", folder="notes").json()["page"]["items"] == []
 
 
+def test_v5_10_a_picture_renamed_and_brought_back_from_the_panel_keeps_its_model_and_sendings(her_world, tmp_path):
+    client, _servers = her_world
+
+    def known(path, **params):
+        # the panel reads the same record the server wrote: the fixture keeps the two apart
+        (tmp_path / "prod" / "data" / "actions.jsonl").write_bytes((tmp_path / "server-prod" / "actions.jsonl").read_bytes())
+        item = next(i for i in _her(client, "images", **params).json()["page"]["items"] if i["path"] == path)
+        return item["made"] and item["made"]["model"], item["sent"], item["recorded"]
+
+    def act(action, **body):
+        r = client.post(FILES + action, headers=AUTH, json=body)
+        assert r.status_code == 200, r.text
+        return r.json()["to"]
+
+    was = known("art/window.png")
+    assert was == ("gemini-2.5-flash-image", ["2026-11-10T14:41:00+02:00"], True)
+    new = act("rename", path="art/window.png", name="вікно.png")
+    assert known(new) == was
+    gone = act("trash", path=new)
+    assert known(gone, trash="true") == was
+    assert known(act("restore", path=gone)) == was
+
+
 def test_v5_9_review_a_server_before_v5_9_has_no_trash_to_show(her_world, monkeypatch):
     """v5.8 doesn't know ``trash=true`` and answers with her pictures: never shown as thrown away."""
     from admin.client import InstanceClient

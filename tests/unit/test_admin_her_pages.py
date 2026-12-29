@@ -246,7 +246,7 @@ def test_a_picture_large_says_how_it_was_made(tmp_path):
   await key("ArrowRight"); out.last = [name(), all(box()).find((n) => n.attrs["aria-label"] === "Next picture").disabled, lists().length];
   out.browser = await key("ArrowLeft", { metaKey: true }); await key("ArrowLeft"); out.left = name();
   await key("Escape"); out.shut = [DIALOGS.children.length || !!box(), APP.inert, live(), document.activeElement === tile("night.png"), lightbox, !!document.on.keydown];
-  gav.ui.tabs[1].input.on.change(); await quiet(); await press(tile("lost.png")); out.lost = [facts(), notes(), all(box()).filter((n) => n.tag === "button").map((n) => n.attrs["aria-label"])];
+  gav.ui.tabs[1].input.on.change(); await quiet(); await press(tile("lost.png")); out.lost = [facts(), notes(), all(box()).filter((n) => n.tag === "button").map((n) => n.attrs["aria-label"] || words(n))];
 """)
     assert got["asked"] == ["prod/files/raw?path=art/window.png"] and got["place"] == "1 of 3" and got["name"] == "window.png"
     facts = got["facts"]
@@ -263,7 +263,7 @@ def test_a_picture_large_says_how_it_was_made(tmp_path):
     assert got["shut"] == [False, False, 3, True, None, False]
     facts, notes, buttons = got["lost"]
     assert facts["it was"] == "art/lost.png" and facts["moved"] == "2026-11-09 10:00" and "nothing is ever deleted" in notes[-1]
-    assert buttons == ["Previous picture", "Next picture", "Close"]  # nothing acts on it
+    assert buttons == ["Previous picture", "Next picture", "Close", "Restore from trash", "Download"]
 
 
 def test_the_next_page_comes_at_the_end_of_the_grid_and_of_the_pictures(tmp_path):
@@ -604,6 +604,111 @@ def test_v5_10_a_file_is_saved_whatever_its_kind(tmp_path):
     assert got["note"][0] == ["prod/files/download?path=notes/дощ.md"] and got["note"][1][0] == "дощ.md" and got["note"][1][1] > 20
     assert got["note"][2:] == [["Downloaded дощ.md.", "ok", False], False]
     assert got["missing"] == [0, ["a.bin: no such file: 'a.bin'", "bad", False]] and got["once"] == [1, 1]
+
+
+# --- v5.10 LUMI-390: the window's actions on an open picture --------------------------------------------------------------
+
+
+PICTURE = GALLERY + """
+  const does = () => byClass("lb-acts", box())[0].children.filter((b) => b.tag === "button").map(words), act = (label) => press(button(label, box()));
+  const field = () => all(box()).find((x) => x.tag === "input"), focused = () => document.activeElement.attrs["aria-label"] || document.activeElement.dataset.key || words(document.activeElement);
+  const type = async (value, k = "Enter") => { const i = field(); if (value !== null) i.value = value; i.on.keydown({ key: k, target: i, preventDefault() {}, stopPropagation() {} }); await quiet(); };
+  const bar = () => [gav.ui.tabs.map((x) => words(x.n)), words(gav.ui.sum)], posts = () => calls.filter((c) => c[0] === "POST").map((c) => c.slice(1)), names = () => tiles().map((x) => x[0]);
+"""
+
+
+def test_v5_10_an_open_picture_is_renamed_in_its_place(tmp_path):
+    got = _her_eval(tmp_path, "gallery", PICTURE + """
+  const night = tile("night.png"); gav.ui.pane.scrollTop = 33; await press(tile("window.png")); out.does = does();
+  await act("Rename"); out.field = [field().value, field().selected, focused(), name()];
+  const inField = { target: field() }; out.keys = [await key("ArrowRight", inField), await key("Escape", inField), !!box(), !!field()];  // they are the field's
+  await type(null, "Escape"); out.esc = [!!box(), name(), focused()];
+  await act("Rename"); await type("night.png"); out.taken = [texts("fl-bad", box())[0], field().value, focused(), toasts.length];
+  const asked = raws().length, listed = lists().length; await type("вікно #1.png");
+  out.done = [name(), texts("path", box())[0], place(), focused(), facts().model, facts()["sent to Telegram"].slice(0, 10), toasts.pop(), raws().length - asked, lists().length - listed];
+  out.grid = [names(), tile("night.png") === night, gav.ui.pane.scrollTop, bar(), tile("вікно #1.png").attrs.title];
+  await act("Rename"); await key("ArrowRight"); out.stepped = [name(), !!field()]; await key("ArrowLeft"); await act("Download"); out.saved = [saved.pop()[0], toasts.pop()];
+  await key("Escape"); out.focus = document.activeElement === tile("вікно #1.png");
+  await renderGallery(); await quiet(); await press(tile("вікно #1.png")); out.again = [facts().model, names()];
+""")
+    assert got["does"] == ["Download", "Rename", "Move to trash"]
+    assert got["field"] == ["window.png", [0, 6], "New name of window.png", None]
+    assert got["keys"] == [False, False, True, True] and got["esc"] == [True, "window.png", "lb-rename"]
+    assert got["taken"] == ["'art/night.png' already exists", "night.png", "New name of window.png", 0]
+    assert got["done"] == ["вікно #1.png", "art/вікно #1.png", "1 of 3", "lb-rename", "gemini-2.5-flash-image", "2026-11-10",
+                           ["Renamed to вікно #1.png.", "ok", False], 0, 0]  # nothing is loaded again
+    names, kept, scroll, (tabs, total), title = got["grid"]
+    assert names == ["вікно #1.png", "night.png", "june.png"] and kept is True and scroll == 33 and title == "art/вікно #1.png"
+    assert tabs == ["· 3", "· 1"] and total.startswith("3 pictures")
+    assert got["stepped"] == ["night.png", False] and got["saved"] == ["вікно #1.png", ["Downloaded вікно #1.png.", "ok", False]]
+    assert got["focus"] is True and got["again"] == ["gemini-2.5-flash-image", names]
+
+
+def test_v5_10_an_open_picture_goes_to_the_trash_and_back(tmp_path):
+    got = _her_eval(tmp_path, "gallery", PICTURE + """
+  await press(tile("night.png")); CONFIRM = null; await act("Move to trash"); out.no = [dialogs.pop(), posts(), name(), focused()]; CONFIRM = "prod";
+  await act("Move to trash"); out.next = [name(), place(), focused(), toasts.pop(), names(), bar(), APP.inert];
+  await act("Move to trash"); out.before = [name(), place(), all(box()).find((n) => n.attrs["aria-label"] === "Next picture").disabled];
+  await act("Move to trash"); out.last = [!!box(), APP.inert, texts("state-empty")[0], bar()[0], posts().length];
+  gav.ui.tabs[1].input.on.change(); await quiet(); out.trash = names(); await press(tile("lost.png")); out.does = does();
+  await act("Restore from trash"); out.first = [toasts.pop(), name(), dialogs.pop().slice(1, 4)];
+  await press(byClass("btn-icon", box())[2]); await press(tile("window.png")); const at = place(); await act("Restore from trash"); out.back = [toasts.pop(), names(), !!box(), bar()[0], at];
+  await key("Escape"); gav.ui.tabs[0].input.on.change(); await quiet(); out.home = names();
+""")
+    dialog, posts, name, focus = got["no"]
+    assert dialog == ["prod", "Move art/night.png to the trash?", "It goes to .trash/ in her sandbox and can be restored from there.", "Move to trash", False]
+    assert (posts, name, focus) == ([], "night.png", "lb-trash")
+    name, place, focus, said, names, (tabs, total), inert = got["next"]
+    assert (name, place, focus, inert) == ("june.png", "2 of 2", "Close", True) and said == ["Moved night.png to the trash.", "ok", False]
+    assert names == ["window.png", "june.png"] and tabs == ["· 2", "· 2"] and total.startswith("2 pictures")
+    assert got["before"] == ["window.png", "1 of 1", True]  # no next one: the one before
+    assert got["last"] == [False, False, "No pictures yet She has kept no picture on prod so far.", ["· 0", "· 4"], 3]
+    assert sorted(got["trash"]) == ["june.png", "lost.png", "night.png", "window.png"] and got["does"] == ["Restore from trash", "Download"]
+    assert got["first"] == [["Restored to art/lost.png.", "ok", False], "window.png", ["Restore .trash/2026-11-09/lost.png?", "It goes back to the folder it came from.", "Restore"]]
+    assert got["back"] == [["Restored to art/window.png.", "ok", False], ["june.png", "night.png"], True, ["· 2", "· 2"], "3 of 3"]
+    assert got["home"] == ["window.png", "lost.png"]
+
+
+def test_v5_10_the_next_page_opens_when_the_listed_pictures_are_gone(tmp_path):
+    got = _her_eval(tmp_path, "gallery", "LIMIT = 1;" + PICTURE + """
+  await press(tile("window.png")); await act("Move to trash"); out.first = [name(), place(), names(), bar()[0]];
+  LOST = true; await act("Move to trash"); LOST = false; out.lost = [toasts.pop(), names(), name()];
+  await act("Rename"); await type("вона.png"); out.refused = [texts("fl-bad", box())[0], names()]; await type(null, "Escape"); await key("ArrowRight"); out.end = name();
+  await key("Escape"); await press(tile("june.png")); LOST = true; await act("Rename"); await type("червень.png"); LOST = false; out.again = [toasts.pop()[1], names(), name()];
+  calls.length = 0; await act("Rename"); await type("липень.png"); out.gone = [texts("fl-bad", box())[0], lists().length];
+""")
+    assert got["first"] == ["night.png", "1 of 2", ["night.png"], ["· 2", "· 2"]]
+    assert got["lost"] == [["night.png: prod didn't answer — look at the list before trying again", "bad", False], ["june.png"], "night.png"]
+    assert got["refused"] == ["no such file or folder: 'art/night.png'", ["june.png"]] and got["end"] == "night.png"  # opened from the old list
+    assert got["again"] == ["bad", ["червень.png"], "june.png"] and got["gone"] == ["no such file or folder: 'art/june.png'", 0]
+
+
+def test_v5_10_the_grid_follows_an_action_asked_after_it_was_read_anew(tmp_path):
+    got = _her_eval(tmp_path, "gallery", PICTURE + """
+  await press(tile("window.png")); LOST = true; await act("Rename"); await type("перша.png"); LOST = false; out.lost = names();
+  await key("ArrowRight"); await act("Rename"); await type("друга.png"); out.renamed = [name(), names()];
+  await key("ArrowRight"); await act("Move to trash"); out.moved = [name(), names(), bar()[0]];
+""")
+    assert got["lost"] == ["перша.png", "night.png", "june.png"]
+    assert got["renamed"] == ["друга.png", ["перша.png", "друга.png", "june.png"]]
+    assert got["moved"] == ["друга.png", ["перша.png", "друга.png"], ["· 2", "· 2"]]
+
+
+def test_v5_10_a_picture_opened_from_files_has_the_same_actions(tmp_path):
+    got = _her_eval(tmp_path, "files", ACTIONS + """
+  const name = () => texts("name", box())[0], does = () => byClass("lb-acts", box())[0].children.filter((b) => b.tag === "button").map(words), press2 = (label) => press(button(label, box()));
+  await openDir("art"); await press(row("night.png")); out.does = does(); await press2("Rename"); const i = all(box()).find((x) => x.tag === "input"); i.value = "ніч.png"; i.on.keydown({ key: "Enter", target: i, preventDefault() {}, stopPropagation() {} }); await quiet();
+  out.renamed = [name(), names().includes("ніч.png"), toasts.pop()]; await key("Escape"); out.focus = focused();
+  await press(row("ніч.png")); await press2("Move to trash"); out.moved = [name(), texts("kicker", box())[0], names()]; await key("Escape");
+  await openDir(""); await act("art", "Move to trash"); await press(flv.ui.trash); const day = names().find((x) => x !== "2026-11-09"); await openDir(`.trash/${day}/art`); await press(row("june.png")); out.inside = [does(), texts("note", box())]; await key("Escape");
+  await openDir(`.trash/${day}`); await press(row("ніч.png")); await press2("Restore from trash"); out.gone = [toasts.pop(), !!box()];
+""")
+    assert got["does"] == ["Download", "Rename", "Move to trash"] and got["renamed"] == ["ніч.png", True, ["Renamed to ніч.png.", "ok", False]]
+    assert got["focus"] == "art/ніч.png"
+    assert got["moved"] == ["window.png", "2 of 2", ["june.png", "window.png"]]
+    does, notes = got["inside"]
+    assert does == ["Download"] and "It was moved with its folder art/ and comes back with it: restore the folder in Files." in notes
+    assert got["gone"] == [["ніч.png: its folder is gone: 'art'", "bad", False], True]
 
 
 def test_v5_9_review_a_large_picture_keeps_the_list_it_was_opened_from(tmp_path):

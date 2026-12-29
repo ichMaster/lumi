@@ -1598,8 +1598,10 @@ button.ct-row:hover { background-color: color-mix(in srgb, var(--color-text) 5%,
 .lb-note { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); padding: 4px 10px; border-radius: 4px; background: var(--color-surface); font-size: 12px; } .lb-note:empty { display: none; }
 .lb-side { display: flex; flex-direction: column; gap: 14px; min-height: 0; padding: 20px; overflow-y: auto; background: var(--color-surface); box-shadow: var(--shadow-lg); font-size: 13px; }
 .lb-head { display: flex; align-items: center; gap: 6px; } .lb-head .kicker { margin-right: auto; } .lb-head .btn { width: 30px; height: 30px; min-height: 30px; padding: 0; }
-.lb-about { display: flex; flex-direction: column; gap: 10px; } .lb-about .name { font: 500 15px var(--mono); overflow-wrap: anywhere; }
-.lb-about .path { font: 11.5px var(--mono); color: var(--color-neutral-500); overflow-wrap: anywhere; } .lb-about .note { margin: 0; font-size: 12px; color: var(--color-neutral-400); text-wrap: pretty; }
+.lb-title { display: flex; flex-direction: column; gap: 10px; } .lb-title .fl-name { grid-template-columns: minmax(0, 1fr); }
+.lb-acts { display: flex; flex-direction: column; gap: 8px; } .lb-acts .btn { margin: 0; } .lb-acts .danger { color: var(--bad); }
+.lb-about { display: flex; flex-direction: column; gap: 10px; } .lb-title .name { font: 500 15px var(--mono); overflow-wrap: anywhere; }
+.lb-title .path { font: 11.5px var(--mono); color: var(--color-neutral-500); overflow-wrap: anywhere; } .lb-about .note, .lb-acts .note { margin: 0; font-size: 12px; color: var(--color-neutral-400); text-wrap: pretty; }
 .lb-about dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; margin: 4px 0; font-size: 12.5px; } .lb-about dt { color: var(--color-neutral-500); }
 .lb-about dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
 .lb-keys { display: flex; justify-content: space-between; margin-top: auto; font: 11px var(--mono); color: var(--color-neutral-500); }

@@ -1057,6 +1057,7 @@
     "moveToTrash": "Move to trash",
     "restore": "Restore from trash",
     "trashNote": "In the trash · nothing is ever deleted",
+    "withFolder": "It was moved with its folder {folder}/ and comes back with it: restore the folder in Files.",
     "which": "Pictures or trash",
     "folder": "Folder",
     "allFolders": "All folders",
